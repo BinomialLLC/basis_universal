@@ -6,8 +6,8 @@ A WebGL port of this sample is [here](https://github.com/BinomialLLC/basis_unive
 
 This is a native C++ port (using GLFW + OpenGL) of the Python+GLSL shader deblocking
 sample. It demonstrates how to use a simple pixel shader to greatly reduce ASTC
-texture block artifacts in a temporally stable and entirely mipmap compatible manner, which can be quite noticeable when the block size goes beyond
-roughly 6x6. The basic idea: instead of always sampling the texture with a single tap,
+texture block artifacts, which can be quite noticeable when the block size goes beyond
+roughly 6x6. The filter is temporally stable and entirely mipmap compatible. The basic idea: instead of always sampling the texture with a single tap,
 you sample either once or several times with a simple low-pass filter, depending on
 whether the sample location is near a block edge. The extra taps blur across the block
 boundaries. There are two independent filters, for horizontal and vertical boundaries.
