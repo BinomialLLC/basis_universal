@@ -1216,7 +1216,7 @@ namespace basist
 	};
 #endif // BASISD_SUPPORT_DXT1
 
-#if BASISD_SUPPORT_DXT1 || BASISD_SUPPORT_UASTC
+#if BASISD_SUPPORT_DXT1 || BASISD_SUPPORT_UASTC || BASISD_SUPPORT_XUASTC
 	// First saw the idea for optimal BC1 single-color block encoding using lookup tables in ryg_dxt.
 	struct bc1_match_entry
 	{
@@ -1421,7 +1421,9 @@ namespace basist
 	}
 #endif
 
-#if BASISD_SUPPORT_UASTC || BASISD_SUPPORT_ETC2_EAC_A8 || BASISD_SUPPORT_ETC2_EAC_RG11
+#if BASISD_SUPPORT_UASTC || BASISD_SUPPORT_XUASTC || BASISD_SUPPORT_ETC2_EAC_A8 || BASISD_SUPPORT_ETC2_EAC_RG11
+	const uint32_t ETC2_EAC_MIN_VALUE_SELECTOR = 3, ETC2_EAC_MAX_VALUE_SELECTOR = 7;
+
 	static const int8_t g_eac_modifier_table[16][8] =
 	{
 		{ -3, -6, -9, -15, 2, 5, 8, 14 },
@@ -1497,7 +1499,7 @@ namespace basist
 		}
 	};
 
-#endif // #if BASISD_SUPPORT_UASTC BASISD_SUPPORT_ETC2_EAC_A8 || BASISD_SUPPORT_ETC2_EAC_RG11
+#endif // BASISD_SUPPORT_UASTC || BASISD_SUPPORT_XUASTC || BASISD_SUPPORT_ETC2_EAC_A8 || BASISD_SUPPORT_ETC2_EAC_RG11
 
 #if BASISD_SUPPORT_ETC2_EAC_A8 || BASISD_SUPPORT_ETC2_EAC_RG11
 	static const dxt_selector_range s_etc2_eac_selector_ranges[] =
@@ -2081,7 +2083,7 @@ namespace basist
 	static void transcoder_init_pvrtc2();
 #endif
 
-#if BASISD_SUPPORT_UASTC
+#if BASISD_SUPPORT_UASTC || BASISD_SUPPORT_XUASTC
 	void uastc_init();
 #endif
 
@@ -2119,7 +2121,7 @@ namespace basist
          
 		BASISU_DEVEL_ERROR("basisu_transcoder::basisu_transcoder_init: Initializing (this is not an error)\n");      
 
-#if BASISD_SUPPORT_UASTC
+#if BASISD_SUPPORT_UASTC || BASISD_SUPPORT_XUASTC
 		uastc_init();
 #endif
 
@@ -2168,7 +2170,7 @@ namespace basist
 		exit(0);
 #endif
 
-#if BASISD_SUPPORT_DXT1 || BASISD_SUPPORT_UASTC
+#if BASISD_SUPPORT_DXT1 || BASISD_SUPPORT_UASTC || BASISD_SUPPORT_XUASTC
 		uint8_t bc1_expand5[32];
 		for (int i = 0; i < 32; i++)
 			bc1_expand5[i] = static_cast<uint8_t>((i << 3) | (i >> 2));
@@ -2996,7 +2998,7 @@ namespace basist
 
 	// PVRTC
 
-#if BASISD_SUPPORT_PVRTC1 || BASISD_SUPPORT_UASTC
+#if BASISD_SUPPORT_PVRTC1 || BASISD_SUPPORT_UASTC || BASISD_SUPPORT_XUASTC
 	static const  uint16_t g_pvrtc_swizzle_table[256] =
 	{
 		0x0000, 0x0001, 0x0004, 0x0005, 0x0010, 0x0011, 0x0014, 0x0015, 0x0040, 0x0041, 0x0044, 0x0045, 0x0050, 0x0051, 0x0054, 0x0055, 0x0100, 0x0101, 0x0104, 0x0105, 0x0110, 0x0111, 0x0114, 0x0115, 0x0140, 0x0141, 0x0144, 0x0145, 0x0150, 0x0151, 0x0154, 0x0155,
@@ -4778,7 +4780,7 @@ namespace basist
 	}
 #endif // BASISD_SUPPORT_BC7_MODE5
 
-#if BASISD_SUPPORT_ETC2_EAC_A8 || BASISD_SUPPORT_UASTC
+#if BASISD_SUPPORT_ETC2_EAC_A8 || BASISD_SUPPORT_UASTC || BASISD_SUPPORT_XUASTC
 	static const uint8_t g_etc2_eac_a8_sel4[6] = { 0x92, 0x49, 0x24, 0x92, 0x49, 0x24 };
 #endif
 
@@ -14349,7 +14351,7 @@ namespace basist
 	// UASTC LDR 4x4
 	// ------------------------------------------------------------------------------------------------------ 
 
-#if BASISD_SUPPORT_UASTC
+#if BASISD_SUPPORT_UASTC || BASISD_SUPPORT_XUASTC
 	const astc_bc7_common_partition2_desc g_astc_bc7_common_partitions2[TOTAL_ASTC_BC7_COMMON_PARTITIONS2] =
 	{
 		{ 0, 28, false  }, { 1, 20, false }, { 2, 16, true }, { 3, 29, false },
@@ -14382,6 +14384,9 @@ namespace basist
 
 	const uint8_t g_bc7_to_astc_partition_index_perm_tables[6][3] = { { 0, 1, 2 }, { 2, 0, 1 }, { 1, 2, 0 },	{ 2, 1, 0 }, { 0, 2, 1 }, { 1, 0, 2 } };
 
+#endif // BASISD_SUPPORT_UASTC || BASISD_SUPPORT_XUASTC
+
+#if BASISD_SUPPORT_UASTC
 	uint32_t bc7_convert_partition_index_3_to_2(uint32_t p, uint32_t k)
 	{
 		assert(k < 6);
@@ -14660,6 +14665,9 @@ namespace basist
 			return unquant_astc_endpoint(packed_val & ((1 << bits) - 1), 0, packed_val >> bits, range);
 	}
 
+#endif // BASISD_SUPPORT_UASTC
+
+#if BASISD_SUPPORT_UASTC || BASISD_SUPPORT_XUASTC
 	// BC7 - Various BC7 tables/helpers
 	const uint32_t g_bc7_weights1[2] = { 0, 64 };
 	const uint32_t g_bc7_weights2[4] = { 0, 21, 43, 64 };
@@ -14718,8 +14726,12 @@ namespace basist
 
 	const uint8_t g_bc7_alpha_index_bitcount[8] = { 0, 0, 0, 0, 3, 2, 4, 2 }; // note mode 6 has 4 and mode 7 has 2, not really correct as they have a single plane
 
-	endpoint_err g_bc7_mode_6_optimal_endpoints[256][2]; // [c][pbit]
 	endpoint_err g_bc7_mode_5_optimal_endpoints[256]; // [c]
+
+#endif // BASISD_SUPPORT_UASTC || BASISD_SUPPORT_XUASTC
+
+#if BASISD_SUPPORT_UASTC
+	endpoint_err g_bc7_mode_6_optimal_endpoints[256][2]; // [c][pbit]
 
 	static inline void bc7_set_block_bits(uint8_t* pBytes, uint32_t val, uint32_t num_bits, uint32_t* pCur_ofs)
 	{
@@ -17706,8 +17718,6 @@ namespace basist
 		return true;
 	}
 
-	const uint32_t ETC2_EAC_MIN_VALUE_SELECTOR = 3, ETC2_EAC_MAX_VALUE_SELECTOR = 7;
-
 	void transcode_uastc_to_etc2_eac_a8(unpacked_uastc_block& unpacked_src_blk, color32 block_pixels[4][4], void* pDst)
 	{
 		eac_block& dst = *static_cast<eac_block*>(pDst);
@@ -17816,6 +17826,9 @@ namespace basist
 	static const uint8_t s_uastc1_to_bc1[2] = { 0, 1 };
 	const uint8_t* s_uastc_to_bc1_weights[6] = { nullptr, s_uastc1_to_bc1, s_uastc2_to_bc1, s_uastc3_to_bc1, s_uastc4_to_bc1, s_uastc5_to_bc1 };
 				
+#endif // BASISD_SUPPORT_UASTC
+
+#if BASISD_SUPPORT_UASTC || BASISD_SUPPORT_XUASTC
 	void encode_bc4(void* pDst, const uint8_t* pPixels, uint32_t stride)
 	{
 		uint32_t min0_v, max0_v, min1_v, max1_v,min2_v, max2_v, min3_v, max3_v;
@@ -18356,6 +18369,9 @@ namespace basist
 		}
 	}
 		
+#endif // BASISD_SUPPORT_UASTC || BASISD_SUPPORT_XUASTC
+
+#if BASISD_SUPPORT_UASTC
 	void encode_bc1_alt(void* pDst, const uint8_t* pPixels, uint32_t flags)
 	{
 		const color32* pSrc_pixels = (const color32*)pPixels;
@@ -18945,6 +18961,9 @@ namespace basist
 		return true;
 	}
 
+#endif // BASISD_SUPPORT_UASTC
+
+#if BASISD_SUPPORT_UASTC || BASISD_SUPPORT_XUASTC
 	static const uint8_t s_etc2_eac_bit_ofs[16] = { 45, 33, 21, 9, 42, 30, 18, 6, 39, 27, 15, 3,	36, 24, 12,	0 };
 
 	static void pack_eac_solid_block(eac_block& blk, uint32_t a)
@@ -19236,6 +19255,9 @@ namespace basist
 		blk.set_selector_bits(packed_sels);
 	}
 
+#endif // BASISD_SUPPORT_UASTC || BASISD_SUPPORT_XUASTC
+
+#if BASISD_SUPPORT_UASTC
 	bool transcode_uastc_to_etc2_eac_r11(const uastc_block& src_blk, void* pDst, bool high_quality, uint32_t chan0)
 	{
 		unpacked_uastc_block unpacked_src_blk;
@@ -19724,8 +19746,12 @@ namespace basist
 		return true;
 	}
 
+#endif // BASISD_SUPPORT_UASTC
+
+#if BASISD_SUPPORT_UASTC || BASISD_SUPPORT_XUASTC
 	void uastc_init()
 	{
+#if BASISD_SUPPORT_UASTC
 		for (uint32_t range = 0; range < BC7ENC_TOTAL_ASTC_RANGES; range++)
 		{
 			if (!astc_is_valid_endpoint_range(range))
@@ -19783,6 +19809,7 @@ namespace basist
 			} // lp
 
 		} // c
+#endif // BASISD_SUPPORT_UASTC
 
 		// BC7 777
 		for (int c = 0; c < 256; c++)
@@ -19815,7 +19842,7 @@ namespace basist
 		} // c
 	}
 
-#endif // #if BASISD_SUPPORT_UASTC
+#endif // BASISD_SUPPORT_UASTC || BASISD_SUPPORT_XUASTC
 
 // ------------------------------------------------------------------------------------------------------ 
 // KTX2
