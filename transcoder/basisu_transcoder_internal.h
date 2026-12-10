@@ -2179,7 +2179,7 @@ namespace basist
 			cFullArith = 0,
 			cHybridArithZStd = 1,
 			cFullZStd = 2,
-			cCustom = 3, // A custom payload.
+			cCustom = 3, // A custom payload, including the optional uncompressed reference layout.
 
 			cTotal
 		};
@@ -2189,7 +2189,8 @@ namespace basist
 			return (uint32_t)syntax < (uint32_t)xuastc_ldr_syntax::cTotal;
 		}
 
-		// Called for cCustom mips only. Return a complete mip in a native syntax.
+		// Called for cCustom mips only. Return a complete mip in a native syntax or the uncompressed
+		// reference layout. An empty output leaves the input for the reference reader.
 		typedef bool (*xuastc_custom_unpack_func)(const uint8_t* pSlice, size_t size, basisu::uint8_vec& unpacked);
 		void set_xuastc_custom_unpacker(xuastc_custom_unpack_func unpacker);
 

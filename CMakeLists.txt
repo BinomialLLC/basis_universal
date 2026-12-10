@@ -46,6 +46,7 @@ else()
 endif()
 
 option(BASISU_ZSTD "ZSTD support for KTX2 transcoding/encoding" TRUE)
+option(BASISU_XUASTC_PACK_NONE "Support uncompressed container packing of mips" OFF)
 option(BASISU_OPENCL "OpenCL support in encoder" FALSE)
 
 # Old option to new (BASISU_ prefixed) automatic remapping
@@ -355,6 +356,12 @@ endif()
 
 # Create the static library
 add_library(basisu_encoder STATIC ${ENCODER_LIB_SRC_LIST})
+
+if (BASISU_XUASTC_PACK_NONE)
+    # The standalone transcoder targets compile their own copy of basisu_transcoder.cpp.
+    add_compile_definitions(BASISD_SUPPORT_XUASTC_PACK_NONE=1)
+    target_compile_definitions(basisu_encoder INTERFACE BASISD_SUPPORT_XUASTC_PACK_NONE=1)
+endif()
 
 if (BASISU_SUPPORT_ASTCENC)
     target_compile_definitions(basisu_encoder PRIVATE BASISU_SUPPORT_ASTCENC=1)

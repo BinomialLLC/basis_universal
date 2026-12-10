@@ -3,6 +3,7 @@ project(basisu_encoder_js)
 
 # Toggle Zstd support for KTX2 (ON by default).
 option(KTX2_ZSTANDARD "Enable KTX2 Zstandard support" TRUE)
+option(BASISU_XUASTC_PACK_NONE "Support uncompressed container packing of mips" OFF)
 option(SUPPORT_ASTCENC "Enable astcenc support" FALSE)
 option(BASISU_USE_WUFFS_LDR_LOADER "Load .PNG/.JPG/.QOI source images with Wuffs; OFF = the older built-in decoders" TRUE)
 
@@ -145,6 +146,7 @@ if(EMSCRIPTEN)
     BASISU_SUPPORT_ENCODING=1
     BASISU_SUPPORT_SSE=0
     BASISD_SUPPORT_XUASTC=1
+    $<$<BOOL:${BASISU_XUASTC_PACK_NONE}>:BASISD_SUPPORT_XUASTC_PACK_NONE=1>
     ${ZSTD_DEFINITION}
 	${ASTCENC_DEFINITION}
     ${WUFFS_LDR_DEFINITION}

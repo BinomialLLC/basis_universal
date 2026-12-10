@@ -19,6 +19,10 @@
 #define BASISD_SUPPORT_XUASTC 1
 #endif
 
+#ifndef BASISD_SUPPORT_XUASTC_PACK_NONE
+#define BASISD_SUPPORT_XUASTC_PACK_NONE 0
+#endif
+
 #ifdef _MSC_VER
 
 	#pragma warning (disable : 4201)

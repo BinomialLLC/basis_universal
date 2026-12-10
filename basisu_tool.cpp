@@ -2130,7 +2130,7 @@ public:
 	bool m_benchmark_linear;
 	// -benchmark_xubc7_encoder [0,7]: XUBC7-only BC7 base encoder selection. 0 = bc7f (default), 1-7 = bc7e_scalar level 0-6.
 	uint32_t m_benchmark_xubc7_encoder;
-	// -benchmark_xuastc_profile [0,2]: XUASTC LDR entropy syntax/profile. 0 = full arith (default), 1 = hybrid, 2 = full zstd.
+	// XUASTC benchmark profile: 0 = full arith (default), 1 = hybrid, 2 = full zstd, 3 = uncompressed reference.
 	uint32_t m_benchmark_xuastc_profile;
 	// -benchmark_sweep axis ranges (cBenchmarkSweep). Block index [0,5] (4x4..12x12 squares), effort [0,10], quality [0,10] (x10 -> [1,100]).
 	bool m_benchmark_sweep_block_set;

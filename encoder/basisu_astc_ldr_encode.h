@@ -12,12 +12,15 @@ namespace astc_ldr {
 	const int DCT_QUALITY_MIN = 1, DCT_QUALITY_MAX = 100;
 		
 	// The packer is called after block fitting for each 2D slice at each mip level (one per face or layer).
-	// Call write_mip once to emit a native slice.
+	// Call write_mip once to emit a native slice, or request cCustom for the uncompressed reference slice.
 	// A custom payload starts with cCustom and is read by the matching set_xuastc_custom_unpacker() callback.
 	typedef std::function<bool(basist::astc_ldr_t::xuastc_ldr_syntax, uint8_vec&)> xuastc_mip_writer;
 	typedef bool (*xuastc_pack_func)(basist::astc_ldr_t::xuastc_ldr_syntax requested, const xuastc_mip_writer& write_mip, uint8_vec& slice);
 
 	bool pack_xuastc_mip(basist::astc_ldr_t::xuastc_ldr_syntax requested, const xuastc_mip_writer& write_mip, uint8_vec& slice);
+
+	// Assign this packer to write uncompressed mips. Requires BASISU_XUASTC_PACK_NONE.
+	bool pack_uncompressed_mip(basist::astc_ldr_t::xuastc_ldr_syntax, const xuastc_mip_writer& write_mip, uint8_vec& slice);
 
 	struct astc_ldr_encode_config
 	{

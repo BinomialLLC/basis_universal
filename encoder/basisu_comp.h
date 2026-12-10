@@ -1243,10 +1243,11 @@ namespace basisu
 		
 		cFlagValidateOutput = 1 << 22,	// transcode the output after encoding for testing
 				
-		// XUASTC LDR profile: full arith, hybrid or full zstd (see basist::astc_ldr_t::xuastc_ldr_syntax)
+		// XUASTC LDR profile (see basist::astc_ldr_t::xuastc_ldr_syntax). Custom selects the optional uncompressed reference packer.
 		cFlagXUASTCLDRSyntaxFullArith	= 0 << 23,
 		cFlagXUASTCLDRSyntaxHybrid		= 1 << 23,
 		cFlagXUASTCLDRSyntaxFullZStd	= 2 << 23,
+		cFlagXUASTCLDRSyntaxCustom		= 3 << 23,
 		
 		cFlagXUASTCLDRSyntaxShift		= 23,
 		cFlagXUASTCLDRSyntaxMask		= 3,

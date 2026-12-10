@@ -56,7 +56,7 @@ namespace basisu
 
 	xuastc_ldr_syntax_param::xuastc_ldr_syntax_param() :
 		param<int>((int)cMaxNativeXUASTCLDRSyntax, (int)xuastc_ldr_syntax::cFullArith,
-			(int)cMaxNativeXUASTCLDRSyntax)
+			(int)(BASISD_SUPPORT_XUASTC_PACK_NONE ? xuastc_ldr_syntax::cCustom : cMaxNativeXUASTCLDRSyntax))
 	{
 		// m_max describes the built-in packers. Preserve the requested ID for validation and custom packers.
 		m_clamp_on_assign = false;
@@ -64,6 +64,8 @@ namespace basisu
 
 	bool xuastc_ldr_syntax_param::is_builtin_supported(int syntax)
 	{
+		if (syntax == (int)xuastc_ldr_syntax::cCustom)
+			return BASISD_SUPPORT_XUASTC_PACK_NONE != 0;
 		return (uint32_t)syntax <= (uint32_t)cMaxNativeXUASTCLDRSyntax;
 	}
 
