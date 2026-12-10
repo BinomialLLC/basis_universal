@@ -252,6 +252,7 @@ namespace basist
 #endif
 	}
 	
+#if BASISD_SUPPORT_XUASTC && BASISD_SUPPORT_XUASTC_ARITH
 	// Used by arith encoder/decoder
 	namespace arith_fastbits_f32
 	{
@@ -259,6 +260,7 @@ namespace basist
 		float g_lut_edge[TABLE_SIZE + 1]; // samples at m = 1 + i/TABLE_SIZE (for linear)
 
 	} // namespace arith_fastbits_f32
+#endif
 
 	inline uint16_t byteswap_uint16(uint16_t v)
 	{
@@ -2260,8 +2262,10 @@ namespace basist
 		
 		astc_ldr_t::init_transcoding_tables();
 
+#if BASISD_SUPPORT_XUASTC_ARITH
 		// Used by arith encoder/decoder
 		arith_fastbits_f32::init();
+#endif
 								
 		// Used by astc ldr transcoding
 		bc7f::init();
@@ -28728,6 +28732,7 @@ namespace astc_ldr_t
 				pBlock_callback, pBlock_callback_data);
 		}
 
+#if BASISD_SUPPORT_XUASTC_ARITH
 		if (first_comp_byte != (uint8_t)xuastc_ldr_syntax::cFullArith && first_comp_byte != (uint8_t)xuastc_ldr_syntax::cHybridArithZStd)
 			return false;
 
@@ -29905,6 +29910,9 @@ namespace astc_ldr_t
 			basisu::debug_printf("astc_ldr_t::decompress_image: Decode sync OK\n");
 
 		return true;
+#else
+		return false;
+#endif // BASISD_SUPPORT_XUASTC_ARITH
 	}
 
 } // namespace astc_ldr_t

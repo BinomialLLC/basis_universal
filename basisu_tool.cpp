@@ -1168,7 +1168,7 @@ public:
 		m_benchmark_range_set(false),
 		m_benchmark_linear(false),
 		m_benchmark_xubc7_encoder(0),
-		m_benchmark_xuastc_profile(0),
+		m_benchmark_xuastc_profile((uint32_t)m_comp_params.m_xuastc_ldr_syntax.m_min),
 		m_benchmark_sweep_block_set(false),
 		m_benchmark_sweep_block_lo(0), m_benchmark_sweep_block_hi(0),
 		m_benchmark_sweep_effort_lo(3), m_benchmark_sweep_effort_hi(3),
@@ -1548,8 +1548,9 @@ public:
 			{
 				REMAINING_ARGS_CHECK(1);
 				const long requested = strtol(arg_v[arg_index + 1], nullptr, 10);
-				int profile = (int)clamp<long>(requested, 0, m_comp_params.m_xuastc_ldr_syntax.m_max);
-				while (!xuastc_ldr_syntax_param::is_builtin_supported(profile))
+				const auto& range = m_comp_params.m_xuastc_ldr_syntax;
+				int profile = (int)clamp<long>(requested, range.m_min, range.m_max);
+				while (profile > range.m_min && !xuastc_ldr_syntax_param::is_builtin_supported(profile))
 					--profile;
 				m_benchmark_xuastc_profile = (uint32_t)profile;
 				arg_count++;

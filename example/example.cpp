@@ -1109,7 +1109,8 @@ bool random_compress_test()
             // ASTC/XUASTC LDR 4x4-12x12
 
             // Choose random profile
-            uint32_t xuastc_ldr_syntax = rnd.irand(0, (uint32_t)basist::astc_ldr_t::xuastc_ldr_syntax::cFullZStd);
+            const xuastc_ldr_syntax_param profiles;
+            const int xuastc_ldr_syntax = rnd.irand(profiles.m_min, (int)profiles);
             flags |= (xuastc_ldr_syntax << cFlagXUASTCLDRSyntaxShift);
 
             // Choose random effort
@@ -1600,10 +1601,11 @@ static bool test_compress_xuastc_ldr_6x6()
     return true;
 }
 
-// Store an arithmetic mip inside a custom payload. This also runs without the reference packer.
+// Wrap a mip from an available built-in packer in an external tag 3 payload.
 static bool test_xuastc_custom_pack()
 {
     using syntax = basist::astc_ldr_t::xuastc_ldr_syntax;
+    static const syntax inner = astc_ldr::get_first_xuastc_syntax();
     static_assert((int)syntax::cCustom == 3 && (int)syntax::cTotal == 4, "XUASTC profile IDs");
     static_assert(std::is_trivially_copyable<param<float>>::value && std::is_trivially_copyable<param<uint32_t>>::value,
         "Ordinary floating-point and unsigned parameters must remain trivially copyable");
@@ -1619,7 +1621,7 @@ static bool test_xuastc_custom_pack()
     params.m_xuastc_pack = [](syntax requested, const astc_ldr::xuastc_mip_writer& write_mip, uint8_vec& output)
     {
         uint8_vec native;
-        if (requested != syntax::cCustom || !write_mip(syntax::cFullArith, native))
+        if (requested != syntax::cCustom || !write_mip(inner, native))
             return false;
         output.push_back((uint8_t)syntax::cCustom);
         return output.try_append(native);
@@ -1646,7 +1648,7 @@ static bool test_xuastc_custom_pack()
     image decoded(src.get_width(), src.get_height());
     basist::astc_ldr_t::set_xuastc_custom_unpacker([](const uint8_t* data, size_t size, uint8_vec& native)
     {
-        return size > 1 && data[0] == (uint8_t)syntax::cCustom && data[1] == (uint8_t)syntax::cFullArith &&
+        return size > 1 && data[0] == (uint8_t)syntax::cCustom && data[1] == (uint8_t)inner &&
             native.try_append(data + 1, size - 1);
     });
     const bool ok = transcoder.transcode_image_level(file.data(), file.size_u32(), 0, 0,

@@ -19,6 +19,11 @@
 #define BASISD_SUPPORT_XUASTC 1
 #endif
 
+// Set to 0 to omit the XUASTC arithmetic and hybrid mip syntaxes.
+#ifndef BASISD_SUPPORT_XUASTC_ARITH
+#define BASISD_SUPPORT_XUASTC_ARITH 1
+#endif
+
 #ifndef BASISD_SUPPORT_XUASTC_PACK_NONE
 #define BASISD_SUPPORT_XUASTC_PACK_NONE 0
 #endif

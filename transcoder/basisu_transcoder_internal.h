@@ -2307,6 +2307,7 @@ namespace basist
 		
 	} // namespace astc_ldr_t
 
+#if BASISD_SUPPORT_XUASTC_ARITH
 	namespace arith_fastbits_f32
 	{
 		enum { TABLE_BITS = 8 };               // 256..1024 entries typical (8..10)
@@ -3225,6 +3226,7 @@ namespace basist
 		};
 
 	} // namespace arith
+#endif // BASISD_SUPPORT_XUASTC_ARITH
 #endif // BASISD_SUPPORT_XUASTC
 
 #if BASISD_SUPPORT_XUASTC

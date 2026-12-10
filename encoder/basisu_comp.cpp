@@ -52,11 +52,14 @@ using namespace buminiz;
 namespace basisu
 {
 	using basist::astc_ldr_t::xuastc_ldr_syntax;
-	static constexpr xuastc_ldr_syntax cMaxNativeXUASTCLDRSyntax = BASISD_SUPPORT_KTX2_ZSTD ? xuastc_ldr_syntax::cFullZStd : xuastc_ldr_syntax::cFullArith;
+	static xuastc_ldr_syntax default_xuastc_syntax()
+	{
+		return BASISD_SUPPORT_KTX2_ZSTD ? xuastc_ldr_syntax::cFullZStd : astc_ldr::get_first_xuastc_syntax();
+	}
 
 	xuastc_ldr_syntax_param::xuastc_ldr_syntax_param() :
-		param<int>((int)cMaxNativeXUASTCLDRSyntax, (int)xuastc_ldr_syntax::cFullArith,
-			(int)(BASISD_SUPPORT_XUASTC_PACK_NONE ? xuastc_ldr_syntax::cCustom : cMaxNativeXUASTCLDRSyntax))
+		param<int>((int)default_xuastc_syntax(), (int)astc_ldr::get_first_xuastc_syntax(),
+			(int)(BASISD_SUPPORT_XUASTC_PACK_NONE ? xuastc_ldr_syntax::cCustom : default_xuastc_syntax()))
 	{
 		// m_max describes the built-in packers. Preserve the requested ID for validation and custom packers.
 		m_clamp_on_assign = false;
@@ -64,9 +67,14 @@ namespace basisu
 
 	bool xuastc_ldr_syntax_param::is_builtin_supported(int syntax)
 	{
-		if (syntax == (int)xuastc_ldr_syntax::cCustom)
-			return BASISD_SUPPORT_XUASTC_PACK_NONE != 0;
-		return (uint32_t)syntax <= (uint32_t)cMaxNativeXUASTCLDRSyntax;
+		switch (syntax)
+		{
+		case (int)xuastc_ldr_syntax::cFullArith:       return BASISD_SUPPORT_XUASTC_ARITH != 0;
+		case (int)xuastc_ldr_syntax::cHybridArithZStd: return BASISD_SUPPORT_XUASTC_ARITH && BASISD_SUPPORT_KTX2_ZSTD;
+		case (int)xuastc_ldr_syntax::cFullZStd:        return BASISD_SUPPORT_KTX2_ZSTD != 0;
+		case (int)xuastc_ldr_syntax::cCustom:          return BASISD_SUPPORT_XUASTC_PACK_NONE != 0;
+		default:                                      return false;
+		}
 	}
 
 	static float uastc_ldr_4x4_lambda_from_quality(float q) 
@@ -766,7 +774,7 @@ namespace basisu
 				if (basis_tex_format_is_astc_ldr(m_fmt_mode))
 				{
 					auto& syntax = m_params.m_xuastc_ldr_syntax;
-					const int native_syntax = clamp<int>(syntax, (int)xuastc_ldr_syntax::cFullArith, (int)cMaxNativeXUASTCLDRSyntax);
+					const int native_syntax = clamp<int>(syntax, (int)astc_ldr::get_first_xuastc_syntax(), (int)default_xuastc_syntax());
 					if (syntax != native_syntax)
 						syntax = native_syntax;
 				}

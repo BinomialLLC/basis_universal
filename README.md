@@ -174,6 +174,10 @@ make
 
 To build with SSE 4.1 support on x86/x64 systems (ETC1S encoding is roughly 15-30% faster), add `-DBASISU_SSE=TRUE` to the cmake command line. Add `-DBASISU_OPENCL=TRUE` to build with (optional) OpenCL support. Use `-DCMAKE_BUILD_TYPE=Debug` to build in debug. To build 32-bit executables, add `-DBASISU_BUILD_X64=FALSE`.
 
+XUASTC arithmetic packing and unpacking are enabled by default. Set `-DBASISU_XUASTC_PACK_ARITHMETIC=OFF` to omit both the arithmetic and hybrid profiles. The full Zstandard profile then writes Zstandard at every mip level. Files produced with arithmetic enabled can still require it for small mips, even when encoded with the full Zstandard profile.
+
+To build with only the uncompressed tag 3 reference packer for XUASTC, set `-DBASISU_XUASTC_PACK_ARITHMETIC=OFF`, `-DBASISU_ZSTD=OFF`, and `-DBASISU_XUASTC_PACK_NONE=ON`. For the WebGL CMake projects, use `-DKTX2_ZSTANDARD=OFF` to disable Zstandard.
+
 After building, the native command line tool used to create, validate, and transcode/unpack .KTX2/.basis files is `bin/basisu`.
 
 *Note we use C++17 for compiling the software. Anything later is too new for us. Compiling the software with a newer C++ version is not supported by us yet.*

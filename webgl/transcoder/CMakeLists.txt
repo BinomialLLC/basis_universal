@@ -10,6 +10,7 @@ option(KTX2 "KTX2" TRUE)
 # If you know you'll never be transcoding KTX2 files using this feature you can set KTX2_ZSTANDARD to 0.
 option(KTX2_ZSTANDARD "KTX2_ZSTANDARD" TRUE)
 option(BASISD_SUPPORT_UASTC "Enable legacy UASTC LDR 4x4 decoding" ON)
+option(BASISU_XUASTC_PACK_ARITHMETIC "Support XUASTC arithmetic and hybrid mip packing and unpacking" ON)
 option(BASISU_XUASTC_PACK_NONE "Support uncompressed container packing of mips" OFF)
 
 # Use "cmake -DNO_DYNAMIC_EXECUTION=TRUE" to build JavaScript glue that never calls eval() or new Function().
@@ -63,6 +64,7 @@ if (EMSCRIPTEN)
 	BASISD_SUPPORT_FXT1=0
 	BASISD_SUPPORT_ETC2_EAC_RG11=0
 	BASISU_SUPPORT_ENCODING=0
+	BASISD_SUPPORT_XUASTC_ARITH=$<BOOL:${BASISU_XUASTC_PACK_ARITHMETIC}>
 	$<$<BOOL:${BASISU_XUASTC_PACK_NONE}>:BASISD_SUPPORT_XUASTC_PACK_NONE=1>
 	BASISD_ENABLE_DEBUG_FLAGS=1
 	${KTX2_DEFINITION}

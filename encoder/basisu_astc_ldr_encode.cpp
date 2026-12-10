@@ -14820,6 +14820,13 @@ static bool cross_check_dct(
 	return true;
 }
 
+basist::astc_ldr_t::xuastc_ldr_syntax get_first_xuastc_syntax()
+{
+	using basist::astc_ldr_t::xuastc_ldr_syntax;
+	return BASISD_SUPPORT_XUASTC_ARITH ? xuastc_ldr_syntax::cFullArith :
+		(BASISD_SUPPORT_KTX2_ZSTD ? xuastc_ldr_syntax::cFullZStd : xuastc_ldr_syntax::cCustom);
+}
+
 bool pack_xuastc_mip(basist::astc_ldr_t::xuastc_ldr_syntax requested, const xuastc_mip_writer& write_mip, uint8_vec& slice)
 {
 	return write_mip(requested, slice);
@@ -15157,6 +15164,7 @@ static bool pack_xuastc_blocks(
 	ldr_astc_block_encode_image_output& enc_out, basist::astc_ldr_t::xuastc_ldr_syntax syntax)
 {
 	using basist::astc_ldr_t::xuastc_ldr_syntax;
+#if BASISD_SUPPORT_XUASTC_ARITH
 	const uint32_t num_blocks_x = enc_out.m_image_block_info.get_width(), num_blocks_y = enc_out.m_image_block_info.get_height();
 	const uint32_t total_blocks = num_blocks_x * num_blocks_y;
 
@@ -15165,12 +15173,18 @@ static bool pack_xuastc_blocks(
 	if ((syntax == xuastc_ldr_syntax::cFullZStd || syntax == xuastc_ldr_syntax::cHybridArithZStd) &&
 		total_blocks <= DISABLE_FASTER_FORMAT_TOTAL_BLOCKS_THRESH)
 		syntax = xuastc_ldr_syntax::cFullArith;
+#endif
 
 	switch (syntax)
 	{
 	case xuastc_ldr_syntax::cFullArith:
 	case xuastc_ldr_syntax::cHybridArithZStd:
+#if BASISD_SUPPORT_XUASTC_ARITH
 		break;
+#else
+		fmt_error_printf("XUASTC arithmetic packing requires BASISU_XUASTC_PACK_ARITHMETIC\n");
+		return false;
+#endif
 	case xuastc_ldr_syntax::cFullZStd:
 #if BASISD_SUPPORT_KTX2_ZSTD
 		return compress_image_streams(orig_img, comp_data, coded_blocks, global_cfg, enc_cfg, enc_out, syntax);
@@ -15186,6 +15200,7 @@ static bool pack_xuastc_blocks(
 		return false;
 	}
 
+#if BASISD_SUPPORT_XUASTC_ARITH
 	const uint32_t width = orig_img.get_width(), height = orig_img.get_height();
 	const uint32_t block_width = enc_cfg.m_block_width, block_height = enc_cfg.m_block_height;
 	const uint32_t total_block_pixels = block_width * block_height, total_pixels = width * height;
@@ -16750,6 +16765,7 @@ static bool pack_xuastc_blocks(
 	}
 		
 	return true;
+#endif // BASISD_SUPPORT_XUASTC_ARITH
 }
 
 void encoder_init()

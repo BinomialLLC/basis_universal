@@ -17,6 +17,8 @@ namespace astc_ldr {
 	typedef std::function<bool(basist::astc_ldr_t::xuastc_ldr_syntax, uint8_vec&)> xuastc_mip_writer;
 	typedef bool (*xuastc_pack_func)(basist::astc_ldr_t::xuastc_ldr_syntax requested, const xuastc_mip_writer& write_mip, uint8_vec& slice);
 
+	// Lowest built-in profile, or cCustom when both entropy coders are disabled.
+	basist::astc_ldr_t::xuastc_ldr_syntax get_first_xuastc_syntax();
 	bool pack_xuastc_mip(basist::astc_ldr_t::xuastc_ldr_syntax requested, const xuastc_mip_writer& write_mip, uint8_vec& slice);
 
 	// Assign this packer to write uncompressed mips. Requires BASISU_XUASTC_PACK_NONE.
@@ -45,7 +47,7 @@ namespace astc_ldr {
 		// If false, favor highest compression, but slower decompression.
 		//bool m_use_faster_format = true;
 		
-		basist::astc_ldr_t::xuastc_ldr_syntax m_compressed_syntax = basist::astc_ldr_t::xuastc_ldr_syntax::cFullArith;
+		basist::astc_ldr_t::xuastc_ldr_syntax m_compressed_syntax = get_first_xuastc_syntax();
 		xuastc_pack_func m_pack = pack_xuastc_mip;
 
 		// Encoder CPU effort vs. quality. [0,10], higher=better.
