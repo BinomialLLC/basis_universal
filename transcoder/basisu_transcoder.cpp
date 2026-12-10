@@ -14,6 +14,9 @@
 // limitations under the License.
 
 #include "basisu_transcoder.h"
+#if BASISD_SUPPORT_XUASTC
+#include <atomic>
+#endif
 #include "basisu_containers_impl.h"
 
 #include "basisu_astc_hdr_core.h"
@@ -249,6 +252,7 @@ namespace basist
 #endif
 	}
 	
+#if BASISD_SUPPORT_XUASTC && BASISD_SUPPORT_XUASTC_ARITH
 	// Used by arith encoder/decoder
 	namespace arith_fastbits_f32
 	{
@@ -256,6 +260,7 @@ namespace basist
 		float g_lut_edge[TABLE_SIZE + 1]; // samples at m = 1 + i/TABLE_SIZE (for linear)
 
 	} // namespace arith_fastbits_f32
+#endif
 
 	inline uint16_t byteswap_uint16(uint16_t v)
 	{
@@ -1216,7 +1221,7 @@ namespace basist
 	};
 #endif // BASISD_SUPPORT_DXT1
 
-#if BASISD_SUPPORT_DXT1 || BASISD_SUPPORT_UASTC
+#if BASISD_SUPPORT_DXT1 || BASISD_SUPPORT_UASTC || BASISD_SUPPORT_XUASTC
 	// First saw the idea for optimal BC1 single-color block encoding using lookup tables in ryg_dxt.
 	struct bc1_match_entry
 	{
@@ -1421,7 +1426,9 @@ namespace basist
 	}
 #endif
 
-#if BASISD_SUPPORT_UASTC || BASISD_SUPPORT_ETC2_EAC_A8 || BASISD_SUPPORT_ETC2_EAC_RG11
+#if BASISD_SUPPORT_UASTC || BASISD_SUPPORT_XUASTC || BASISD_SUPPORT_ETC2_EAC_A8 || BASISD_SUPPORT_ETC2_EAC_RG11
+	const uint32_t ETC2_EAC_MIN_VALUE_SELECTOR = 3, ETC2_EAC_MAX_VALUE_SELECTOR = 7;
+
 	static const int8_t g_eac_modifier_table[16][8] =
 	{
 		{ -3, -6, -9, -15, 2, 5, 8, 14 },
@@ -1497,7 +1504,7 @@ namespace basist
 		}
 	};
 
-#endif // #if BASISD_SUPPORT_UASTC BASISD_SUPPORT_ETC2_EAC_A8 || BASISD_SUPPORT_ETC2_EAC_RG11
+#endif // BASISD_SUPPORT_UASTC || BASISD_SUPPORT_XUASTC || BASISD_SUPPORT_ETC2_EAC_A8 || BASISD_SUPPORT_ETC2_EAC_RG11
 
 #if BASISD_SUPPORT_ETC2_EAC_A8 || BASISD_SUPPORT_ETC2_EAC_RG11
 	static const dxt_selector_range s_etc2_eac_selector_ranges[] =
@@ -2081,7 +2088,7 @@ namespace basist
 	static void transcoder_init_pvrtc2();
 #endif
 
-#if BASISD_SUPPORT_UASTC
+#if BASISD_SUPPORT_UASTC || BASISD_SUPPORT_XUASTC
 	void uastc_init();
 #endif
 
@@ -2119,7 +2126,7 @@ namespace basist
          
 		BASISU_DEVEL_ERROR("basisu_transcoder::basisu_transcoder_init: Initializing (this is not an error)\n");      
 
-#if BASISD_SUPPORT_UASTC
+#if BASISD_SUPPORT_UASTC || BASISD_SUPPORT_XUASTC
 		uastc_init();
 #endif
 
@@ -2168,7 +2175,7 @@ namespace basist
 		exit(0);
 #endif
 
-#if BASISD_SUPPORT_DXT1 || BASISD_SUPPORT_UASTC
+#if BASISD_SUPPORT_DXT1 || BASISD_SUPPORT_UASTC || BASISD_SUPPORT_XUASTC
 		uint8_t bc1_expand5[32];
 		for (int i = 0; i < 32; i++)
 			bc1_expand5[i] = static_cast<uint8_t>((i << 3) | (i >> 2));
@@ -2255,8 +2262,10 @@ namespace basist
 		
 		astc_ldr_t::init_transcoding_tables();
 
+#if BASISD_SUPPORT_XUASTC_ARITH
 		// Used by arith encoder/decoder
 		arith_fastbits_f32::init();
+#endif
 								
 		// Used by astc ldr transcoding
 		bc7f::init();
@@ -2996,7 +3005,7 @@ namespace basist
 
 	// PVRTC
 
-#if BASISD_SUPPORT_PVRTC1 || BASISD_SUPPORT_UASTC
+#if BASISD_SUPPORT_PVRTC1 || BASISD_SUPPORT_UASTC || BASISD_SUPPORT_XUASTC
 	static const  uint16_t g_pvrtc_swizzle_table[256] =
 	{
 		0x0000, 0x0001, 0x0004, 0x0005, 0x0010, 0x0011, 0x0014, 0x0015, 0x0040, 0x0041, 0x0044, 0x0045, 0x0050, 0x0051, 0x0054, 0x0055, 0x0100, 0x0101, 0x0104, 0x0105, 0x0110, 0x0111, 0x0114, 0x0115, 0x0140, 0x0141, 0x0144, 0x0145, 0x0150, 0x0151, 0x0154, 0x0155,
@@ -4778,7 +4787,7 @@ namespace basist
 	}
 #endif // BASISD_SUPPORT_BC7_MODE5
 
-#if BASISD_SUPPORT_ETC2_EAC_A8 || BASISD_SUPPORT_UASTC
+#if BASISD_SUPPORT_ETC2_EAC_A8 || BASISD_SUPPORT_UASTC || BASISD_SUPPORT_XUASTC
 	static const uint8_t g_etc2_eac_a8_sel4[6] = { 0x92, 0x49, 0x24, 0x92, 0x49, 0x24 };
 #endif
 
@@ -14349,7 +14358,7 @@ namespace basist
 	// UASTC LDR 4x4
 	// ------------------------------------------------------------------------------------------------------ 
 
-#if BASISD_SUPPORT_UASTC
+#if BASISD_SUPPORT_UASTC || BASISD_SUPPORT_XUASTC
 	const astc_bc7_common_partition2_desc g_astc_bc7_common_partitions2[TOTAL_ASTC_BC7_COMMON_PARTITIONS2] =
 	{
 		{ 0, 28, false  }, { 1, 20, false }, { 2, 16, true }, { 3, 29, false },
@@ -14382,6 +14391,9 @@ namespace basist
 
 	const uint8_t g_bc7_to_astc_partition_index_perm_tables[6][3] = { { 0, 1, 2 }, { 2, 0, 1 }, { 1, 2, 0 },	{ 2, 1, 0 }, { 0, 2, 1 }, { 1, 0, 2 } };
 
+#endif // BASISD_SUPPORT_UASTC || BASISD_SUPPORT_XUASTC
+
+#if BASISD_SUPPORT_UASTC
 	uint32_t bc7_convert_partition_index_3_to_2(uint32_t p, uint32_t k)
 	{
 		assert(k < 6);
@@ -14660,6 +14672,9 @@ namespace basist
 			return unquant_astc_endpoint(packed_val & ((1 << bits) - 1), 0, packed_val >> bits, range);
 	}
 
+#endif // BASISD_SUPPORT_UASTC
+
+#if BASISD_SUPPORT_UASTC || BASISD_SUPPORT_XUASTC
 	// BC7 - Various BC7 tables/helpers
 	const uint32_t g_bc7_weights1[2] = { 0, 64 };
 	const uint32_t g_bc7_weights2[4] = { 0, 21, 43, 64 };
@@ -14718,8 +14733,12 @@ namespace basist
 
 	const uint8_t g_bc7_alpha_index_bitcount[8] = { 0, 0, 0, 0, 3, 2, 4, 2 }; // note mode 6 has 4 and mode 7 has 2, not really correct as they have a single plane
 
-	endpoint_err g_bc7_mode_6_optimal_endpoints[256][2]; // [c][pbit]
 	endpoint_err g_bc7_mode_5_optimal_endpoints[256]; // [c]
+
+#endif // BASISD_SUPPORT_UASTC || BASISD_SUPPORT_XUASTC
+
+#if BASISD_SUPPORT_UASTC
+	endpoint_err g_bc7_mode_6_optimal_endpoints[256][2]; // [c][pbit]
 
 	static inline void bc7_set_block_bits(uint8_t* pBytes, uint32_t val, uint32_t num_bits, uint32_t* pCur_ofs)
 	{
@@ -17706,8 +17725,6 @@ namespace basist
 		return true;
 	}
 
-	const uint32_t ETC2_EAC_MIN_VALUE_SELECTOR = 3, ETC2_EAC_MAX_VALUE_SELECTOR = 7;
-
 	void transcode_uastc_to_etc2_eac_a8(unpacked_uastc_block& unpacked_src_blk, color32 block_pixels[4][4], void* pDst)
 	{
 		eac_block& dst = *static_cast<eac_block*>(pDst);
@@ -17814,6 +17831,9 @@ namespace basist
 	static const uint8_t s_uastc1_to_bc1[2] = { 0, 1 };
 	const uint8_t* s_uastc_to_bc1_weights[6] = { nullptr, s_uastc1_to_bc1, s_uastc2_to_bc1, s_uastc3_to_bc1, s_uastc4_to_bc1, s_uastc5_to_bc1 };
 				
+#endif // BASISD_SUPPORT_UASTC
+
+#if BASISD_SUPPORT_UASTC || BASISD_SUPPORT_XUASTC
 	void encode_bc4(void* pDst, const uint8_t* pPixels, uint32_t stride)
 	{
 		uint32_t min0_v, max0_v, min1_v, max1_v,min2_v, max2_v, min3_v, max3_v;
@@ -18354,6 +18374,9 @@ namespace basist
 		}
 	}
 		
+#endif // BASISD_SUPPORT_UASTC || BASISD_SUPPORT_XUASTC
+
+#if BASISD_SUPPORT_UASTC
 	void encode_bc1_alt(void* pDst, const uint8_t* pPixels, uint32_t flags)
 	{
 		const color32* pSrc_pixels = (const color32*)pPixels;
@@ -18943,6 +18966,9 @@ namespace basist
 		return true;
 	}
 
+#endif // BASISD_SUPPORT_UASTC
+
+#if BASISD_SUPPORT_UASTC || BASISD_SUPPORT_XUASTC
 	static const uint8_t s_etc2_eac_bit_ofs[16] = { 45, 33, 21, 9, 42, 30, 18, 6, 39, 27, 15, 3,	36, 24, 12,	0 };
 
 	static void pack_eac_solid_block(eac_block& blk, uint32_t a)
@@ -19234,6 +19260,9 @@ namespace basist
 		blk.set_selector_bits(packed_sels);
 	}
 
+#endif // BASISD_SUPPORT_UASTC || BASISD_SUPPORT_XUASTC
+
+#if BASISD_SUPPORT_UASTC
 	bool transcode_uastc_to_etc2_eac_r11(const uastc_block& src_blk, void* pDst, bool high_quality, uint32_t chan0)
 	{
 		unpacked_uastc_block unpacked_src_blk;
@@ -19722,8 +19751,12 @@ namespace basist
 		return true;
 	}
 
+#endif // BASISD_SUPPORT_UASTC
+
+#if BASISD_SUPPORT_UASTC || BASISD_SUPPORT_XUASTC
 	void uastc_init()
 	{
+#if BASISD_SUPPORT_UASTC
 		for (uint32_t range = 0; range < BC7ENC_TOTAL_ASTC_RANGES; range++)
 		{
 			if (!astc_is_valid_endpoint_range(range))
@@ -19781,6 +19814,7 @@ namespace basist
 			} // lp
 
 		} // c
+#endif // BASISD_SUPPORT_UASTC
 
 		// BC7 777
 		for (int c = 0; c < 256; c++)
@@ -19813,7 +19847,7 @@ namespace basist
 		} // c
 	}
 
-#endif // #if BASISD_SUPPORT_UASTC
+#endif // BASISD_SUPPORT_UASTC || BASISD_SUPPORT_XUASTC
 
 // ------------------------------------------------------------------------------------------------------ 
 // KTX2
@@ -27710,7 +27744,17 @@ namespace astc_ldr_t
 		return true;
 	}
 
-	bool xuastc_ldr_decompress_image_full_zstd(
+#if BASISD_SUPPORT_XUASTC_PACK_NONE
+	static bool read_uncompressed_stream(const uint8_t*& pData, size_t size, basisu::uint8_vec&, simplified_bitwise_decoder& dec)
+	{
+		// The caller checked the combined stream lengths against the mip size.
+		const uint8_t* pStream = pData;
+		pData += size;
+		return dec.init(pStream, size);
+	}
+#endif
+
+	static bool xuastc_ldr_decompress_image_streams(
 		const uint8_t* pComp_data_all, size_t comp_data_size_all,
 		uint32_t& astc_block_width, uint32_t& astc_block_height,
 		uint32_t& actual_width, uint32_t& actual_height, bool& has_alpha, bool& uses_srgb_astc_decode_mode,
@@ -27755,6 +27799,11 @@ namespace astc_ldr_t
 		basisu::uint8_vec uncomp_mean0_bits, uncomp_mean1_bytes, uncomp_run_bytes, uncomp_coeff_bytes, uncomp_weight2_bytes, uncomp_weight3_bytes, uncomp_weight4_bytes, uncomp_weight8_bytes;
 		simplified_bitwise_decoder mean0_bits, mean1_bytes, run_bytes, coeff_bytes, sign_bits, weight2_bits, weight3_bits, weight4_bits, weight8_bytes;
 
+		auto read_stream = zstd_decompress_and_advance;
+#if BASISD_SUPPORT_XUASTC_PACK_NONE
+		if (pHdr->m_flags == (uint8_t)xuastc_ldr_syntax::cCustom)
+			read_stream = read_uncompressed_stream;
+#endif
 		const uint8_t* pCur_buf = pComp_data_all + sizeof(xuastc_ldr_full_zstd_header);
 
 		// raw bits
@@ -27763,34 +27812,34 @@ namespace astc_ldr_t
 			pCur_buf += pHdr->m_raw_bits_len;
 		}
 
-		if (!zstd_decompress_and_advance(pCur_buf, pHdr->m_mode_bytes_len, uncomp_mode_bytes, comp_mode_dec)) 
+		if (!read_stream(pCur_buf, pHdr->m_mode_bytes_len, uncomp_mode_bytes, comp_mode_dec))
 			return false;
-		if (!zstd_decompress_and_advance(pCur_buf, pHdr->m_solid_dpcm_bytes_len, uncomp_solid_dpcm_bytes, solid_dpcm_dec)) 
+		if (!read_stream(pCur_buf, pHdr->m_solid_dpcm_bytes_len, uncomp_solid_dpcm_bytes, solid_dpcm_dec))
 			return false;
-		if (!zstd_decompress_and_advance(pCur_buf, pHdr->m_endpoint_dpcm_reuse_indices_len, uncomp_endpoint_dpcm_reuse_indices, endpoint_dpcm_reuse_indices_dec)) 
+		if (!read_stream(pCur_buf, pHdr->m_endpoint_dpcm_reuse_indices_len, uncomp_endpoint_dpcm_reuse_indices, endpoint_dpcm_reuse_indices_dec))
 			return false;
-		if (!zstd_decompress_and_advance(pCur_buf, pHdr->m_use_bc_bits_len, uncomp_use_bc_bits, use_bc_bits_dec)) 
+		if (!read_stream(pCur_buf, pHdr->m_use_bc_bits_len, uncomp_use_bc_bits, use_bc_bits_dec))
 			return false;
-		if (!zstd_decompress_and_advance(pCur_buf, pHdr->m_endpoint_dpcm_3bit_len, uncomp_endpoint_dpcm_3bit, endpoint_dpcm_3bit_dec)) 
+		if (!read_stream(pCur_buf, pHdr->m_endpoint_dpcm_3bit_len, uncomp_endpoint_dpcm_3bit, endpoint_dpcm_3bit_dec))
 			return false;
-		if (!zstd_decompress_and_advance(pCur_buf, pHdr->m_endpoint_dpcm_4bit_len, uncomp_endpoint_dpcm_4bit, endpoint_dpcm_4bit_dec)) 
+		if (!read_stream(pCur_buf, pHdr->m_endpoint_dpcm_4bit_len, uncomp_endpoint_dpcm_4bit, endpoint_dpcm_4bit_dec))
 			return false;
-		if (!zstd_decompress_and_advance(pCur_buf, pHdr->m_endpoint_dpcm_5bit_len, uncomp_endpoint_dpcm_5bit, endpoint_dpcm_5bit_dec)) 
+		if (!read_stream(pCur_buf, pHdr->m_endpoint_dpcm_5bit_len, uncomp_endpoint_dpcm_5bit, endpoint_dpcm_5bit_dec))
 			return false;
-		if (!zstd_decompress_and_advance(pCur_buf, pHdr->m_endpoint_dpcm_6bit_len, uncomp_endpoint_dpcm_6bit, endpoint_dpcm_6bit_dec)) 
+		if (!read_stream(pCur_buf, pHdr->m_endpoint_dpcm_6bit_len, uncomp_endpoint_dpcm_6bit, endpoint_dpcm_6bit_dec))
 			return false;
-		if (!zstd_decompress_and_advance(pCur_buf, pHdr->m_endpoint_dpcm_7bit_len, uncomp_endpoint_dpcm_7bit, endpoint_dpcm_7bit_dec)) 
+		if (!read_stream(pCur_buf, pHdr->m_endpoint_dpcm_7bit_len, uncomp_endpoint_dpcm_7bit, endpoint_dpcm_7bit_dec))
 			return false;
-		if (!zstd_decompress_and_advance(pCur_buf, pHdr->m_endpoint_dpcm_8bit_len, uncomp_endpoint_dpcm_8bit, endpoint_dpcm_8bit_dec)) 
+		if (!read_stream(pCur_buf, pHdr->m_endpoint_dpcm_8bit_len, uncomp_endpoint_dpcm_8bit, endpoint_dpcm_8bit_dec))
 			return false;
 		
-		if (!zstd_decompress_and_advance(pCur_buf, pHdr->m_mean0_bits_len, uncomp_mean0_bits, mean0_bits)) 
+		if (!read_stream(pCur_buf, pHdr->m_mean0_bits_len, uncomp_mean0_bits, mean0_bits))
 			return false;
-		if (!zstd_decompress_and_advance(pCur_buf, pHdr->m_mean1_bytes_len, uncomp_mean1_bytes, mean1_bytes)) 
+		if (!read_stream(pCur_buf, pHdr->m_mean1_bytes_len, uncomp_mean1_bytes, mean1_bytes))
 			return false;
-		if (!zstd_decompress_and_advance(pCur_buf, pHdr->m_run_bytes_len, uncomp_run_bytes, run_bytes)) 
+		if (!read_stream(pCur_buf, pHdr->m_run_bytes_len, uncomp_run_bytes, run_bytes))
 			return false;
-		if (!zstd_decompress_and_advance(pCur_buf, pHdr->m_coeff_bytes_len, uncomp_coeff_bytes, coeff_bytes)) 
+		if (!read_stream(pCur_buf, pHdr->m_coeff_bytes_len, uncomp_coeff_bytes, coeff_bytes))
 			return false;
 
 		// sign
@@ -27799,13 +27848,13 @@ namespace astc_ldr_t
 			pCur_buf += pHdr->m_sign_bits_len;
 		}
 
-		if (!zstd_decompress_and_advance(pCur_buf, pHdr->m_weight2_bits_len, uncomp_weight2_bytes, weight2_bits)) 
+		if (!read_stream(pCur_buf, pHdr->m_weight2_bits_len, uncomp_weight2_bytes, weight2_bits))
 			return false;
-		if (!zstd_decompress_and_advance(pCur_buf, pHdr->m_weight3_bits_len, uncomp_weight3_bytes, weight3_bits)) 
+		if (!read_stream(pCur_buf, pHdr->m_weight3_bits_len, uncomp_weight3_bytes, weight3_bits))
 			return false;
-		if (!zstd_decompress_and_advance(pCur_buf, pHdr->m_weight4_bits_len, uncomp_weight4_bytes, weight4_bits)) 
+		if (!read_stream(pCur_buf, pHdr->m_weight4_bits_len, uncomp_weight4_bytes, weight4_bits))
 			return false;
-		if (!zstd_decompress_and_advance(pCur_buf, pHdr->m_weight8_bytes_len, uncomp_weight8_bytes, weight8_bytes)) 
+		if (!read_stream(pCur_buf, pHdr->m_weight8_bytes_len, uncomp_weight8_bytes, weight8_bytes))
 			return false;
 
 		// sanity check
@@ -27848,13 +27897,13 @@ namespace astc_ldr_t
 		const float dct_q = (float)int_q / 2.0f;
 		if ((use_dct) && ((dct_q <= 0.0f) || (dct_q > 100.0f)))
 		{
-			BASISU_DEVEL_ERROR("astc_ldr_t::xuastc_ldr_decompress_image_full_zstd::Invalid DCT global quality factor\n");
+			BASISU_DEVEL_ERROR("astc_ldr_t::xuastc_ldr_decompress_image_streams::Invalid DCT global quality factor\n");
 			return false;
 		}
 
 		if (debug_output)
 		{
-			basisu::fmt_debug_printf("astc_ldr_t::xuastc_ldr_decompress_image_full_zstd: block dim: {}x{}, image dim: {}x{}, sRGB decode profile: {}, has_alpha: {}, dct: {} dct_q: {}\n",
+			basisu::fmt_debug_printf("astc_ldr_t::xuastc_ldr_decompress_image_streams: block dim: {}x{}, image dim: {}x{}, sRGB decode profile: {}, has_alpha: {}, dct: {} dct_q: {}\n",
 				astc_block_width, astc_block_height,
 				actual_width, actual_height,
 				uses_srgb_astc_decode_mode, has_alpha,
@@ -27880,7 +27929,7 @@ namespace astc_ldr_t
 		basisu::vector2D<astc_helpers::log_astc_block> log_blocks;
 		if (!log_blocks.try_resize(num_blocks_x, 8))
 		{
-			BASISU_DEVEL_ERROR("astc_ldr_t::xuastc_ldr_decompress_image_full_zstd: out of memory\n");
+			BASISU_DEVEL_ERROR("astc_ldr_t::xuastc_ldr_decompress_image_streams: out of memory\n");
 			return false;
 		}
 
@@ -27889,7 +27938,7 @@ namespace astc_ldr_t
 		basisu::vector2D<prev_block_state_full_zstd> prev_block_states;
 		if (!prev_block_states.try_resize(num_blocks_x, 2))
 		{
-			BASISU_DEVEL_ERROR("astc_ldr_t::xuastc_ldr_decompress_image_full_zstd: out of memory\n");
+			BASISU_DEVEL_ERROR("astc_ldr_t::xuastc_ldr_decompress_image_streams: out of memory\n");
 			return false;
 		}
 
@@ -27950,14 +27999,14 @@ namespace astc_ldr_t
 
 					if (!bx && !by)
 					{
-						BASISU_DEVEL_ERROR("astc_ldr_t::xuastc_ldr_decompress_image_full_zstd::Invalid run command\n");
+						BASISU_DEVEL_ERROR("astc_ldr_t::xuastc_ldr_decompress_image_streams::Invalid run command\n");
 						return false;
 					}
 
 					const uint32_t max_possible_run_len = num_blocks_x - bx;
 					if (cur_run_len > max_possible_run_len)
 					{
-						BASISU_DEVEL_ERROR("astc_ldr_t::xuastc_ldr_decompress_image_full_zstd::Invalid run len\n");
+						BASISU_DEVEL_ERROR("astc_ldr_t::xuastc_ldr_decompress_image_streams::Invalid run len\n");
 						return false;
 					}
 
@@ -28068,7 +28117,7 @@ namespace astc_ldr_t
 							((cfg_dy + (int)by) < 0)) ||
 							(!pCfg_state))
 						{
-							BASISU_DEVEL_ERROR("astc_ldr_t::xuastc_ldr_decompress_image_full_zstd::Invalid config reuse\n");
+							BASISU_DEVEL_ERROR("astc_ldr_t::xuastc_ldr_decompress_image_streams::Invalid config reuse\n");
 							return false;
 						}
 
@@ -28078,7 +28127,7 @@ namespace astc_ldr_t
 						
 						if (pCfg_state->m_tm_index < 0)
 						{
-							BASISU_DEVEL_ERROR("astc_ldr_t::xuastc_ldr_decompress_image_full_zstd::Invalid config reuse\n");
+							BASISU_DEVEL_ERROR("astc_ldr_t::xuastc_ldr_decompress_image_streams::Invalid config reuse\n");
 							return false;
 						}
 
@@ -28104,7 +28153,7 @@ namespace astc_ldr_t
 
 						if (tm_index >= encoder_trial_modes.size())
 						{
-							BASISU_DEVEL_ERROR("astc_ldr_t::xuastc_ldr_decompress_image_full_zstd::Invalid tm_index\n");
+							BASISU_DEVEL_ERROR("astc_ldr_t::xuastc_ldr_decompress_image_streams::Invalid tm_index\n");
 							return false;
 						}
 
@@ -28151,7 +28200,7 @@ namespace astc_ldr_t
 
 							if (unique_pat_index >= get_total_unique_patterns(astc_block_size_index, tm.m_num_parts))
 							{
-								BASISU_DEVEL_ERROR("astc_ldr_t::xuastc_ldr_decompress_image_full_zstd: invalid unique_pat_index, decompression failed (file corrupt)\n");
+								BASISU_DEVEL_ERROR("astc_ldr_t::xuastc_ldr_decompress_image_streams: invalid unique_pat_index, decompression failed (file corrupt)\n");
 								return false;
 							}
 
@@ -28163,7 +28212,7 @@ namespace astc_ldr_t
 
 					if (tm_index >= encoder_trial_modes.size())
 					{
-						BASISU_DEVEL_ERROR("astc_ldr_t::xuastc_ldr_decompress_image_full_zstd: invalid tm_index, decompression failed (file corrupt)\n");
+						BASISU_DEVEL_ERROR("astc_ldr_t::xuastc_ldr_decompress_image_streams: invalid tm_index, decompression failed (file corrupt)\n");
 						return false;
 					}
 
@@ -28197,7 +28246,7 @@ namespace astc_ldr_t
 						uint32_t reuse_delta_index = endpoint_dpcm_reuse_indices_dec.get_bits8();
 						if (reuse_delta_index >= NUM_REUSE_XY_DELTAS)
 						{
-							BASISU_DEVEL_ERROR("astc_ldr_t::xuastc_ldr_decompress_image_full_zstd::Invalid reuse delta\n");
+							BASISU_DEVEL_ERROR("astc_ldr_t::xuastc_ldr_decompress_image_streams::Invalid reuse delta\n");
 							return false;
 						}
 
@@ -28206,14 +28255,14 @@ namespace astc_ldr_t
 
 						if ((reuse_bx < 0) || (reuse_by < 0) || (reuse_bx >= (int)num_blocks_x) || (reuse_by >= (int)num_blocks_y))
 						{
-							BASISU_DEVEL_ERROR("astc_ldr_t::xuastc_ldr_decompress_image_full_zstd::Invalid reuse delta\n");
+							BASISU_DEVEL_ERROR("astc_ldr_t::xuastc_ldr_decompress_image_streams::Invalid reuse delta\n");
 							return false;
 						}
 
 						const astc_helpers::log_astc_block* pEndpoint_pred_log_blk = &log_blocks(reuse_bx, reuse_by & 7);
 						if (pEndpoint_pred_log_blk->m_solid_color_flag_ldr)
 						{
-							BASISU_DEVEL_ERROR("astc_ldr_t::xuastc_ldr_decompress_image_full_zstd::Invalid reuse delta\n");
+							BASISU_DEVEL_ERROR("astc_ldr_t::xuastc_ldr_decompress_image_streams::Invalid reuse delta\n");
 							return false;
 						}
 
@@ -28242,7 +28291,7 @@ namespace astc_ldr_t
 
 							if (!conv_status)
 							{
-								BASISU_DEVEL_ERROR("astc_ldr_t::xuastc_ldr_decompress_image_full_zstd::Failed predicting endpoints\n");
+								BASISU_DEVEL_ERROR("astc_ldr_t::xuastc_ldr_decompress_image_streams::Failed predicting endpoints\n");
 								return false;
 							}
 						}
@@ -28342,7 +28391,7 @@ namespace astc_ldr_t
 					{
 						if (!decode_values(raw_bits, tm.m_num_parts * total_endpoint_vals, log_blk.m_endpoint_ise_range, log_blk.m_endpoints))
 						{
-							BASISU_DEVEL_ERROR("astc_ldr_t::xuastc_ldr_decompress_image_full_zstd: decode_values() failed\n");
+							BASISU_DEVEL_ERROR("astc_ldr_t::xuastc_ldr_decompress_image_streams: decode_values() failed\n");
 							return false;
 						}
 					}
@@ -28367,7 +28416,7 @@ namespace astc_ldr_t
 						((cfg_dy + (int)by) < 0)) ||
 						(!pCfg_state))
 					{
-						BASISU_DEVEL_ERROR("astc_ldr_t::xuastc_ldr_decompress_image_full_zstd::Invalid config reuse\n");
+						BASISU_DEVEL_ERROR("astc_ldr_t::xuastc_ldr_decompress_image_streams::Invalid config reuse\n");
 						return false;
 					}
 
@@ -28375,7 +28424,7 @@ namespace astc_ldr_t
 
 					if (pCfg_state->m_tm_index < 0)
 					{
-						BASISU_DEVEL_ERROR("astc_ldr_t::xuastc_ldr_decompress_image_full_zstd::Invalid config reuse\n");
+						BASISU_DEVEL_ERROR("astc_ldr_t::xuastc_ldr_decompress_image_streams::Invalid config reuse\n");
 						return false;
 					}
 
@@ -28402,7 +28451,7 @@ namespace astc_ldr_t
 				else
 				{
 					// shouldn't actually get here
-					BASISU_DEVEL_ERROR("astc_ldr_t::xuastc_ldr_decompress_image_full_zstd: decompression failed\n");
+					BASISU_DEVEL_ERROR("astc_ldr_t::xuastc_ldr_decompress_image_streams: decompression failed\n");
 					return false;
 				}
 
@@ -28410,7 +28459,7 @@ namespace astc_ldr_t
 
 				if (tm_index >= encoder_trial_modes.size())
 				{
-					BASISU_DEVEL_ERROR("astc_ldr_t::xuastc_ldr_decompress_image_full_zstd: invalid tm_index, decompression failed (file corrupt)\n");
+					BASISU_DEVEL_ERROR("astc_ldr_t::xuastc_ldr_decompress_image_streams: invalid tm_index, decompression failed (file corrupt)\n");
 					return false;
 				}
 
@@ -28449,7 +28498,7 @@ namespace astc_ldr_t
 
 							if (cur_zig_ofs >= total_weights)
 							{
-								BASISU_DEVEL_ERROR("astc_ldr_t::xuastc_ldr_decompress_image_full_zstd::DCT decode error\n");
+								BASISU_DEVEL_ERROR("astc_ldr_t::xuastc_ldr_decompress_image_streams::DCT decode error\n");
 								return false;
 							}
 
@@ -28466,7 +28515,7 @@ namespace astc_ldr_t
 						// weight grid IDCT
 						if (!grid_dct.decode_block_weights(dct_q, plane_iter, log_blk, nullptr, nullptr, dct_work, &syms))
 						{
-							BASISU_DEVEL_ERROR("astc_ldr_t::xuastc_ldr_decompress_image_full_zstd::DCT decode failed\n");
+							BASISU_DEVEL_ERROR("astc_ldr_t::xuastc_ldr_decompress_image_streams::DCT decode failed\n");
 							return false;
 						}
 
@@ -28600,19 +28649,26 @@ namespace astc_ldr_t
 		const uint32_t final_sync_marker = raw_bits.get_bits(FINAL_SYNC_MARKER_BITS);
 		if (final_sync_marker != FINAL_SYNC_MARKER)
 		{
-			BASISU_DEVEL_ERROR("astc_ldr_t::xuastc_ldr_decompress_image_full_zstd::Final sync check failed (1)\n");
+			BASISU_DEVEL_ERROR("astc_ldr_t::xuastc_ldr_decompress_image_streams::Final sync check failed (1)\n");
 			return false;
 		}
 
 		if (comp_mode_dec.m_pBuf != comp_mode_dec.m_pBuf_end)
 		{
-			BASISU_DEVEL_ERROR("astc_ldr_t::xuastc_ldr_decompress_image_full_zstd::Final sync check failed (2)\n");
+			BASISU_DEVEL_ERROR("astc_ldr_t::xuastc_ldr_decompress_image_streams::Final sync check failed (2)\n");
 			return false;
 		}
 
 		return true;
 	}
 		
+	static std::atomic<xuastc_custom_unpack_func> g_custom_unpacker{nullptr};
+
+	void set_xuastc_custom_unpacker(xuastc_custom_unpack_func unpacker)
+	{
+		g_custom_unpacker.store(unpacker);
+	}
+
 	bool xuastc_ldr_decompress_image(
 		const uint8_t* pComp_data_all, size_t comp_data_size_all,
 		uint32_t& astc_block_width, uint32_t& astc_block_height,
@@ -28646,11 +28702,26 @@ namespace astc_ldr_t
 			return false;
 		}
 
-		const uint8_t first_comp_byte = pComp_data_all[0];
-
-		if (first_comp_byte == (uint8_t)xuastc_ldr_syntax::cFullZStd)
+		basisu::uint8_vec unpacked;
+		if (pComp_data_all[0] == (uint8_t)xuastc_ldr_syntax::cCustom)
 		{
-			return xuastc_ldr_decompress_image_full_zstd(
+			if (auto unpack = g_custom_unpacker.load())
+			{
+				if (!unpack(pComp_data_all, comp_data_size_all, unpacked) || unpacked.size() > UINT32_MAX)
+					return false;
+				if (!unpacked.empty())
+				{
+					pComp_data_all = unpacked.data();
+					comp_data_size_all = unpacked.size();
+				}
+			}
+		}
+
+		const uint8_t first_comp_byte = pComp_data_all[0];
+		if (first_comp_byte == (uint8_t)xuastc_ldr_syntax::cFullZStd ||
+			(BASISD_SUPPORT_XUASTC_PACK_NONE && first_comp_byte == (uint8_t)xuastc_ldr_syntax::cCustom))
+		{
+			return xuastc_ldr_decompress_image_streams(
 				pComp_data_all, comp_data_size_all,
 				astc_block_width, astc_block_height,
 				actual_width, actual_height, has_alpha, uses_srgb_astc_decode_mode,
@@ -28658,6 +28729,10 @@ namespace astc_ldr_t
 				pInit_callback, pInit_callback_data,
 				pBlock_callback, pBlock_callback_data);
 		}
+
+#if BASISD_SUPPORT_XUASTC_ARITH
+		if (first_comp_byte != (uint8_t)xuastc_ldr_syntax::cFullArith && first_comp_byte != (uint8_t)xuastc_ldr_syntax::cHybridArithZStd)
+			return false;
 
 		// Either full arith or hybrid arith+zstd now
 				
@@ -29833,6 +29908,9 @@ namespace astc_ldr_t
 			basisu::debug_printf("astc_ldr_t::decompress_image: Decode sync OK\n");
 
 		return true;
+#else
+		return false;
+#endif // BASISD_SUPPORT_XUASTC_ARITH
 	}
 
 } // namespace astc_ldr_t

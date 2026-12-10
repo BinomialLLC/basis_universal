@@ -2179,9 +2179,20 @@ namespace basist
 			cFullArith = 0,
 			cHybridArithZStd = 1,
 			cFullZStd = 2,
+			cCustom = 3, // A custom payload, including the optional uncompressed reference layout.
 
 			cTotal
 		};
+
+		inline bool is_xuastc_pack_syntax(xuastc_ldr_syntax syntax)
+		{
+			return (uint32_t)syntax < (uint32_t)xuastc_ldr_syntax::cTotal;
+		}
+
+		// Called for cCustom mips only. Return a complete mip in a native syntax or the uncompressed
+		// reference layout. An empty output leaves the input for the reference reader.
+		typedef bool (*xuastc_custom_unpack_func)(const uint8_t* pSlice, size_t size, basisu::uint8_vec& unpacked);
+		void set_xuastc_custom_unpacker(xuastc_custom_unpack_func unpacker);
 
 		void create_encoder_trial_modes_table(uint32_t block_width, uint32_t block_height,
 			basisu::vector<trial_mode>& encoder_trial_modes, grouped_trial_modes& grouped_encoder_trial_modes,
@@ -2296,6 +2307,7 @@ namespace basist
 		
 	} // namespace astc_ldr_t
 
+#if BASISD_SUPPORT_XUASTC_ARITH
 	namespace arith_fastbits_f32
 	{
 		enum { TABLE_BITS = 8 };               // 256..1024 entries typical (8..10)
@@ -3214,6 +3226,7 @@ namespace basist
 		};
 
 	} // namespace arith
+#endif // BASISD_SUPPORT_XUASTC_ARITH
 #endif // BASISD_SUPPORT_XUASTC
 
 #if BASISD_SUPPORT_XUASTC

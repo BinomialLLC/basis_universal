@@ -11738,16 +11738,9 @@ static bool zstd_compress(const uint8_t* pData, size_t data_len, uint8_vec& comp
 	return true;
 }
 
-static bool zstd_compress(const bitwise_coder& coder, uint8_vec& comp_data, int zstd_level)
-{
-	return zstd_compress(coder.get_bytes().data(), coder.get_bytes().size(), comp_data, zstd_level);
-}
+#endif
 
-static bool zstd_compress(const uint8_vec& vec, uint8_vec& comp_data, int zstd_level)
-{
-	return zstd_compress(vec.data(), vec.size(), comp_data, zstd_level);
-}
-
+#if BASISD_SUPPORT_KTX2_ZSTD || BASISD_SUPPORT_XUASTC_PACK_NONE
 static uint32_t encode_values(bitwise_coder& coder, uint32_t total_values, const uint8_t* pVals, uint32_t endpoint_range)
 {
 	const uint32_t MAX_VALS = 64;
@@ -11840,14 +11833,11 @@ static uint32_t encode_values(bitwise_coder& coder, uint32_t total_values, const
 	return total_bits_output;
 }
 
-static bool compress_image_full_zstd(
+static bool compress_image_streams(
 	const image& orig_img, uint8_vec& comp_data, vector2D<astc_helpers::log_astc_block>& coded_blocks,
-	const astc_ldr_encode_config& global_cfg,
-	job_pool& job_pool,
-	ldr_astc_block_encode_image_high_level_config& enc_cfg,	const ldr_astc_block_encode_image_output& enc_out)
+	const astc_ldr_encode_config& global_cfg, const ldr_astc_block_encode_image_high_level_config& enc_cfg,
+	const ldr_astc_block_encode_image_output& enc_out, basist::astc_ldr_t::xuastc_ldr_syntax syntax)
 {
-	BASISU_NOTE_UNUSED(job_pool);
-
 	const uint32_t width = orig_img.get_width(), height = orig_img.get_height();
 
 	const uint32_t block_width = global_cfg.m_astc_block_width;
@@ -12805,96 +12795,62 @@ static bool compress_image_full_zstd(
 	weight3_bits.flush();
 	weight4_bits.flush();
 
-	// TODO: Make this configurable
-	const uint32_t zstd_level = (global_cfg.m_effort_level >= 3) ? 19 : 9;
-	
-	uint8_vec comp_mode, comp_solid_dpcm, comp_endpoint_dpcm_reuse_indices;
-	uint8_vec comp_use_bc_bits, comp_endpoint_dpcm_3bit, comp_endpoint_dpcm_4bit, comp_endpoint_dpcm_5bit, comp_endpoint_dpcm_6bit, comp_endpoint_dpcm_7bit, comp_endpoint_dpcm_8bit;
-
-	// Mode
-	if (!zstd_compress(mode_bytes, comp_mode, zstd_level)) return false;
-	if (!zstd_compress(solid_dpcm_bytes, comp_solid_dpcm, zstd_level)) return false;
-	
-	// Endpoints
-	if (!zstd_compress(endpoint_dpcm_reuse_indices, comp_endpoint_dpcm_reuse_indices, zstd_level)) return false;
-	if (!zstd_compress(use_bc_bits, comp_use_bc_bits, zstd_level)) return false;
-	if (!zstd_compress(endpoint_dpcm_3bit, comp_endpoint_dpcm_3bit, zstd_level)) return false;
-	if (!zstd_compress(endpoint_dpcm_4bit, comp_endpoint_dpcm_4bit, zstd_level)) return false;
-	if (!zstd_compress(endpoint_dpcm_5bit, comp_endpoint_dpcm_5bit, zstd_level)) return false;
-	if (!zstd_compress(endpoint_dpcm_6bit, comp_endpoint_dpcm_6bit, zstd_level)) return false;
-	if (!zstd_compress(endpoint_dpcm_7bit, comp_endpoint_dpcm_7bit, zstd_level)) return false;
-	if (!zstd_compress(endpoint_dpcm_8bit, comp_endpoint_dpcm_8bit, zstd_level)) return false;
-
-	// Weights
-	uint8_vec comp_mean0, comp_mean1, comp_run, comp_coeff, comp_weight2, comp_weight3, comp_weight4, comp_weight8;
-		
-	if (!zstd_compress(mean0_bits, comp_mean0, zstd_level)) return false;
-	if (!zstd_compress(mean1_bytes, comp_mean1, zstd_level)) return false;
-	if (!zstd_compress(run_bytes, comp_run, zstd_level)) return false;
-	if (!zstd_compress(coeff_bytes, comp_coeff, zstd_level)) return false;
-	if (!zstd_compress(weight2_bits, comp_weight2, zstd_level)) return false;
-	if (!zstd_compress(weight3_bits, comp_weight3, zstd_level)) return false;
-	if (!zstd_compress(weight4_bits, comp_weight4, zstd_level)) return false;
-	if (!zstd_compress(weight8_bits, comp_weight8, zstd_level)) return false;
-
 	basist::astc_ldr_t::xuastc_ldr_full_zstd_header hdr;
 	clear_obj(hdr);
-
-	hdr.m_flags = (uint8_t)basist::astc_ldr_t::xuastc_ldr_syntax::cFullZStd;
-
-	hdr.m_raw_bits_len = (uint32_t)raw_bits.get_bytes().size();
-	hdr.m_mode_bytes_len = (uint32_t)comp_mode.size();
-	hdr.m_solid_dpcm_bytes_len = (uint32_t)comp_solid_dpcm.size();
-
-	hdr.m_endpoint_dpcm_reuse_indices_len = (uint32_t)comp_endpoint_dpcm_reuse_indices.size();
-	hdr.m_use_bc_bits_len = (uint32_t)comp_use_bc_bits.size();
-	hdr.m_endpoint_dpcm_3bit_len = (uint32_t)comp_endpoint_dpcm_3bit.size();
-	hdr.m_endpoint_dpcm_4bit_len = (uint32_t)comp_endpoint_dpcm_4bit.size();
-	hdr.m_endpoint_dpcm_5bit_len = (uint32_t)comp_endpoint_dpcm_5bit.size();
-	hdr.m_endpoint_dpcm_6bit_len = (uint32_t)comp_endpoint_dpcm_6bit.size();
-	hdr.m_endpoint_dpcm_7bit_len = (uint32_t)comp_endpoint_dpcm_7bit.size();
-	hdr.m_endpoint_dpcm_8bit_len = (uint32_t)comp_endpoint_dpcm_8bit.size();
-		
-	hdr.m_mean0_bits_len = (uint32_t)comp_mean0.size();
-	hdr.m_mean1_bytes_len = (uint32_t)comp_mean1.size();
-	hdr.m_run_bytes_len = (uint32_t)comp_run.size();
-	hdr.m_coeff_bytes_len = (uint32_t)comp_coeff.size();
-	hdr.m_sign_bits_len = (uint32_t)sign_bits.get_bytes().size();
-	hdr.m_weight2_bits_len = (uint32_t)comp_weight2.size();
-	hdr.m_weight3_bits_len = (uint32_t)comp_weight3.size();
-	hdr.m_weight4_bits_len = (uint32_t)comp_weight4.size();
-	hdr.m_weight8_bytes_len = (uint32_t)comp_weight8.size();
+	hdr.m_flags = (uint8_t)syntax;
+	struct mip_stream
+	{
+		const uint8_vec& m_bytes;
+		packed_uint<4>& m_stored_size;
+		bool m_verbatim = false; // Raw and sign bits are also stored verbatim in the Zstandard profile.
+	};
+	const mip_stream streams[] = {
+		{ raw_bits.get_bytes(), hdr.m_raw_bits_len, true },
+		{ mode_bytes, hdr.m_mode_bytes_len },
+		{ solid_dpcm_bytes, hdr.m_solid_dpcm_bytes_len },
+		{ endpoint_dpcm_reuse_indices, hdr.m_endpoint_dpcm_reuse_indices_len },
+		{ use_bc_bits.get_bytes(), hdr.m_use_bc_bits_len },
+		{ endpoint_dpcm_3bit.get_bytes(), hdr.m_endpoint_dpcm_3bit_len },
+		{ endpoint_dpcm_4bit.get_bytes(), hdr.m_endpoint_dpcm_4bit_len },
+		{ endpoint_dpcm_5bit, hdr.m_endpoint_dpcm_5bit_len },
+		{ endpoint_dpcm_6bit, hdr.m_endpoint_dpcm_6bit_len },
+		{ endpoint_dpcm_7bit, hdr.m_endpoint_dpcm_7bit_len },
+		{ endpoint_dpcm_8bit, hdr.m_endpoint_dpcm_8bit_len },
+		{ mean0_bits.get_bytes(), hdr.m_mean0_bits_len },
+		{ mean1_bytes, hdr.m_mean1_bytes_len },
+		{ run_bytes, hdr.m_run_bytes_len },
+		{ coeff_bytes, hdr.m_coeff_bytes_len },
+		{ sign_bits.get_bytes(), hdr.m_sign_bits_len, true },
+		{ weight2_bits.get_bytes(), hdr.m_weight2_bits_len },
+		{ weight3_bits.get_bytes(), hdr.m_weight3_bits_len },
+		{ weight4_bits.get_bytes(), hdr.m_weight4_bits_len },
+		{ weight8_bits, hdr.m_weight8_bytes_len },
+	};
 
 	comp_data.reserve(8192);
-	
 	comp_data.resize(sizeof(hdr));
+#if BASISD_SUPPORT_KTX2_ZSTD
+	uint8_vec compressed;
+	// TODO: Make this configurable
+	const uint32_t zstd_level = (global_cfg.m_effort_level >= 3) ? 19 : 9;
+#endif
+	for (const auto& stream : streams)
+	{
+		const uint8_vec* bytes = &stream.m_bytes;
+#if BASISD_SUPPORT_KTX2_ZSTD
+		if ((syntax == basist::astc_ldr_t::xuastc_ldr_syntax::cFullZStd) && !stream.m_verbatim)
+		{
+			if (!zstd_compress(bytes->data(), bytes->size(), compressed, zstd_level))
+				return false;
+			bytes = &compressed;
+		}
+#endif
+		if (bytes->size() > UINT32_MAX - comp_data.size())
+			return false;
+		stream.m_stored_size = bytes->size_u32();
+		comp_data.append(*bytes);
+	}
 	memcpy(comp_data.data(), &hdr, sizeof(hdr));
-
-	comp_data.append(raw_bits.get_bytes());
-	comp_data.append(comp_mode);
-	comp_data.append(comp_solid_dpcm);
-	
-	comp_data.append(comp_endpoint_dpcm_reuse_indices);
-	comp_data.append(comp_use_bc_bits);
-	comp_data.append(comp_endpoint_dpcm_3bit);
-	comp_data.append(comp_endpoint_dpcm_4bit);
-	comp_data.append(comp_endpoint_dpcm_5bit);
-	comp_data.append(comp_endpoint_dpcm_6bit);
-	comp_data.append(comp_endpoint_dpcm_7bit);
-	comp_data.append(comp_endpoint_dpcm_8bit);
-
-	comp_data.append(comp_mean0);
-	comp_data.append(comp_mean1);
-	comp_data.append(comp_run);
-	comp_data.append(comp_coeff);
-	comp_data.append(sign_bits.get_bytes());
-	comp_data.append(comp_weight2);
-	comp_data.append(comp_weight3);
-	comp_data.append(comp_weight4);
-	comp_data.append(comp_weight8);
-
-	if (comp_data.size() > UINT32_MAX)
-		return false;
 
 	if ((global_cfg.m_debug_images) || (global_cfg.m_debug_output))
 	{
@@ -12974,30 +12930,30 @@ static bool compress_image_full_zstd(
 
 	if (global_cfg.m_debug_output)
 	{
-		fmt_debug_printf("Zstd compressed sizes:\n");
+		fmt_debug_printf(syntax == basist::astc_ldr_t::xuastc_ldr_syntax::cFullZStd ? "Zstd compressed sizes:\n" : "Uncompressed stream sizes:\n");
 
 		fmt_debug_printf(" Raw bytes: {}\n", (uint64_t)raw_bits.get_bytes().size());
-		fmt_debug_printf(" Mode bytes: {}, comp size: {}\n", (uint64_t)mode_bytes.size(), (uint64_t)comp_mode.size());
-		fmt_debug_printf(" Solid DPCM bytes: {}, comp size: {}\n", (uint64_t)solid_dpcm_bytes.size(), (uint64_t)comp_solid_dpcm.size());
+		fmt_debug_printf(" Mode bytes: {}, comp size: {}\n", (uint64_t)mode_bytes.size(), (uint64_t)hdr.m_mode_bytes_len);
+		fmt_debug_printf(" Solid DPCM bytes: {}, comp size: {}\n", (uint64_t)solid_dpcm_bytes.size(), (uint64_t)hdr.m_solid_dpcm_bytes_len);
 		
-		fmt_debug_printf(" \n Endpoint DPCM Reuse Bytes: {}, comp size: {}\n", (uint64_t)endpoint_dpcm_reuse_indices.size(), (uint64_t)comp_endpoint_dpcm_reuse_indices.size());
-		fmt_debug_printf(" Use BC bits bytes: {}, comp_size: {}\n", (uint64_t)use_bc_bits.get_bytes().size(), (uint64_t)comp_use_bc_bits.size());
-		fmt_debug_printf(" Endpoint DPCM 3 bits: {}, comp size: {}\n", (uint64_t)endpoint_dpcm_3bit.get_bytes().size(), (uint64_t)comp_endpoint_dpcm_3bit.size());
-		fmt_debug_printf(" Endpoint DPCM 4 bits: {}, comp size: {}\n", (uint64_t)endpoint_dpcm_4bit.get_bytes().size(), (uint64_t)comp_endpoint_dpcm_4bit.size());
-		fmt_debug_printf(" Endpoint DPCM 5 bits: {}, comp size: {}\n", (uint64_t)endpoint_dpcm_5bit.size(), (uint64_t)comp_endpoint_dpcm_5bit.size());
-		fmt_debug_printf(" Endpoint DPCM 6 bits: {}, comp size: {}\n", (uint64_t)endpoint_dpcm_6bit.size(), (uint64_t)comp_endpoint_dpcm_6bit.size());
-		fmt_debug_printf(" Endpoint DPCM 7 bits: {}, comp size: {}\n", (uint64_t)endpoint_dpcm_7bit.size(), (uint64_t)comp_endpoint_dpcm_7bit.size());
-		fmt_debug_printf(" Endpoint DPCM 8 bits: {}, comp size: {}\n", (uint64_t)endpoint_dpcm_8bit.size(), (uint64_t)comp_endpoint_dpcm_8bit.size());
+		fmt_debug_printf(" \n Endpoint DPCM Reuse Bytes: {}, comp size: {}\n", (uint64_t)endpoint_dpcm_reuse_indices.size(), (uint64_t)hdr.m_endpoint_dpcm_reuse_indices_len);
+		fmt_debug_printf(" Use BC bits bytes: {}, comp_size: {}\n", (uint64_t)use_bc_bits.get_bytes().size(), (uint64_t)hdr.m_use_bc_bits_len);
+		fmt_debug_printf(" Endpoint DPCM 3 bits: {}, comp size: {}\n", (uint64_t)endpoint_dpcm_3bit.get_bytes().size(), (uint64_t)hdr.m_endpoint_dpcm_3bit_len);
+		fmt_debug_printf(" Endpoint DPCM 4 bits: {}, comp size: {}\n", (uint64_t)endpoint_dpcm_4bit.get_bytes().size(), (uint64_t)hdr.m_endpoint_dpcm_4bit_len);
+		fmt_debug_printf(" Endpoint DPCM 5 bits: {}, comp size: {}\n", (uint64_t)endpoint_dpcm_5bit.size(), (uint64_t)hdr.m_endpoint_dpcm_5bit_len);
+		fmt_debug_printf(" Endpoint DPCM 6 bits: {}, comp size: {}\n", (uint64_t)endpoint_dpcm_6bit.size(), (uint64_t)hdr.m_endpoint_dpcm_6bit_len);
+		fmt_debug_printf(" Endpoint DPCM 7 bits: {}, comp size: {}\n", (uint64_t)endpoint_dpcm_7bit.size(), (uint64_t)hdr.m_endpoint_dpcm_7bit_len);
+		fmt_debug_printf(" Endpoint DPCM 8 bits: {}, comp size: {}\n", (uint64_t)endpoint_dpcm_8bit.size(), (uint64_t)hdr.m_endpoint_dpcm_8bit_len);
 
-		fmt_debug_printf(" \n Mean0 bytes: {} comp size: {}\n", (uint64_t)mean0_bits.get_bytes().size(), (uint64_t)comp_mean0.size());
-		fmt_debug_printf(" Mean1 bytes: {} comp size: {}\n", (uint64_t)mean1_bytes.size(), (uint64_t)comp_mean1.size());
-		fmt_debug_printf(" Run bytes: {} comp size: {}\n", (uint64_t)run_bytes.size(), (uint64_t)comp_run.size());
-		fmt_debug_printf(" Coeff bytes: {} comp size: {}\n", (uint64_t)coeff_bytes.size(), (uint64_t)comp_coeff.size());
+		fmt_debug_printf(" \n Mean0 bytes: {} comp size: {}\n", (uint64_t)mean0_bits.get_bytes().size(), (uint64_t)hdr.m_mean0_bits_len);
+		fmt_debug_printf(" Mean1 bytes: {} comp size: {}\n", (uint64_t)mean1_bytes.size(), (uint64_t)hdr.m_mean1_bytes_len);
+		fmt_debug_printf(" Run bytes: {} comp size: {}\n", (uint64_t)run_bytes.size(), (uint64_t)hdr.m_run_bytes_len);
+		fmt_debug_printf(" Coeff bytes: {} comp size: {}\n", (uint64_t)coeff_bytes.size(), (uint64_t)hdr.m_coeff_bytes_len);
 		fmt_debug_printf(" Sign bytes: {}\n", (uint64_t)sign_bits.get_bytes().size());
-		fmt_debug_printf(" Weight2 bytes: {} comp size: {}\n", (uint64_t)weight2_bits.get_bytes().size(), (uint64_t)comp_weight2.size());
-		fmt_debug_printf(" Weight3 bytes: {} comp size: {}\n", (uint64_t)weight3_bits.get_bytes().size(), (uint64_t)comp_weight3.size());
-		fmt_debug_printf(" Weight4 bytes: {} comp size: {}\n", (uint64_t)weight4_bits.get_bytes().size(), (uint64_t)comp_weight4.size());
-		fmt_debug_printf(" Weight8 bytes: {} comp size: {}\n", (uint64_t)weight8_bits.size(), (uint64_t)comp_weight8.size());
+		fmt_debug_printf(" Weight2 bytes: {} comp size: {}\n", (uint64_t)weight2_bits.get_bytes().size(), (uint64_t)hdr.m_weight2_bits_len);
+		fmt_debug_printf(" Weight3 bytes: {} comp size: {}\n", (uint64_t)weight3_bits.get_bytes().size(), (uint64_t)hdr.m_weight3_bits_len);
+		fmt_debug_printf(" Weight4 bytes: {} comp size: {}\n", (uint64_t)weight4_bits.get_bytes().size(), (uint64_t)hdr.m_weight4_bits_len);
+		fmt_debug_printf(" Weight8 bytes: {} comp size: {}\n", (uint64_t)weight8_bits.size(), (uint64_t)hdr.m_weight8_bytes_len);
 
 		fmt_debug_printf("\nTotal blocks: {}\n", total_blocks);
 		fmt_debug_printf("Total runs: {}, run blocks: {}, non-run blocks: {}\n", total_runs, total_run_blocks, total_nonrun_blocks);
@@ -14864,6 +14820,28 @@ static bool cross_check_dct(
 	return true;
 }
 
+basist::astc_ldr_t::xuastc_ldr_syntax get_first_xuastc_syntax()
+{
+	using basist::astc_ldr_t::xuastc_ldr_syntax;
+	return BASISD_SUPPORT_XUASTC_ARITH ? xuastc_ldr_syntax::cFullArith :
+		(BASISD_SUPPORT_KTX2_ZSTD ? xuastc_ldr_syntax::cFullZStd : xuastc_ldr_syntax::cCustom);
+}
+
+bool pack_xuastc_mip(basist::astc_ldr_t::xuastc_ldr_syntax requested, const xuastc_mip_writer& write_mip, uint8_vec& slice)
+{
+	return write_mip(requested, slice);
+}
+
+bool pack_uncompressed_mip(basist::astc_ldr_t::xuastc_ldr_syntax, const xuastc_mip_writer& write_mip, uint8_vec& slice)
+{
+	return write_mip(basist::astc_ldr_t::xuastc_ldr_syntax::cCustom, slice);
+}
+
+static bool pack_xuastc_blocks(
+	const image& orig_img, uint8_vec& comp_data, vector2D<astc_helpers::log_astc_block>& coded_blocks,
+	const astc_ldr_encode_config& global_cfg, ldr_astc_block_encode_image_high_level_config& enc_cfg,
+	ldr_astc_block_encode_image_output& enc_out, basist::astc_ldr_t::xuastc_ldr_syntax syntax);
+
 bool compress_image(
 	const image& actual_orig_img, uint8_vec& comp_data, vector2D<astc_helpers::log_astc_block>& coded_blocks,
 	const astc_ldr_encode_config& orig_global_cfg,
@@ -14901,8 +14879,18 @@ bool compress_image(
 
 	comp_data.resize(0);
 
-	if (!g_initialized)
+	using basist::astc_ldr_t::xuastc_ldr_syntax;
+	if (!g_initialized || !global_cfg.m_pack || !is_xuastc_pack_syntax(global_cfg.m_compressed_syntax))
 		return false;
+
+#if !BASISD_SUPPORT_XUASTC_PACK_NONE
+	if (global_cfg.m_pack == pack_uncompressed_mip ||
+		(global_cfg.m_pack == pack_xuastc_mip && global_cfg.m_compressed_syntax == xuastc_ldr_syntax::cCustom))
+	{
+		fmt_error_printf("Uncompressed XUASTC packing requires BASISU_XUASTC_PACK_NONE\n");
+		return false;
+	}
+#endif
 
 	image sharpened_img;
 	const image *pOrig_img = &actual_orig_img;
@@ -14927,18 +14915,14 @@ bool compress_image(
 
 	const uint32_t block_width = global_cfg.m_astc_block_width;
 	const uint32_t block_height = global_cfg.m_astc_block_height;
-	const uint32_t total_block_pixels = block_width * block_height;
-
-	const uint32_t total_pixels = width * height;
 	const uint32_t num_blocks_x = (width + block_width - 1) / block_width;
 	const uint32_t num_blocks_y = (height + block_height - 1) / block_height;
 	const uint32_t total_blocks = num_blocks_x * num_blocks_y;
-	const bool has_alpha = orig_img.has_alpha();
 
 	if (global_cfg.m_debug_output)
 	{
 		fmt_debug_printf("Alternative compressors active: astcenc: {}, astcf: {}\n", global_cfg.m_use_astcenc, global_cfg.m_use_astcf);
-		fmt_debug_printf("Encoding image dimensions {}x{}, has alpha: {}\n", orig_img.get_width(), orig_img.get_height(), has_alpha);
+		fmt_debug_printf("Encoding image dimensions {}x{}, has alpha: {}\n", orig_img.get_width(), orig_img.get_height(), orig_img.has_alpha());
 	}
 
 	ldr_astc_block_encode_image_high_level_config enc_cfg;
@@ -14957,10 +14941,6 @@ bool compress_image(
 
 	if (global_cfg.m_debug_output)
 		fmt_debug_printf("Use DCT: {}, base q: {}, lossy supercompression: {}\n", enc_cfg.m_use_dct, enc_cfg.m_base_q, global_cfg.m_lossy_supercompression);
-
-	const float replacement_min_psnr = has_alpha ? global_cfg.m_replacement_min_psnr_alpha : global_cfg.m_replacement_min_psnr;
-	const float psnr_trial_diff_thresh = has_alpha ? global_cfg.m_psnr_trial_diff_thresh_alpha : global_cfg.m_psnr_trial_diff_thresh;
-	const float psnr_trial_diff_thresh_edge = has_alpha ? global_cfg.m_psnr_trial_diff_thresh_edge_alpha : global_cfg.m_psnr_trial_diff_thresh_edge;
 
 	enc_cfg.m_blurring_enabled_p1 = global_cfg.m_block_blurring_p1;
 	enc_cfg.m_blurring_enabled_p2 = global_cfg.m_block_blurring_p2;
@@ -15159,34 +15139,75 @@ bool compress_image(
 	if (global_cfg.m_debug_output)
 		display_candidate_statistics(enc_out);
 
-	basist::astc_ldr_t::xuastc_ldr_syntax syntax = global_cfg.m_compressed_syntax;
-	
-	if (syntax >= basist::astc_ldr_t::xuastc_ldr_syntax::cTotal)
+	bool mip_packed = false;
+	auto write_mip = [&](xuastc_ldr_syntax syntax, uint8_vec& slice)
 	{
-		assert(0);
+		if (mip_packed || !is_xuastc_pack_syntax(syntax))
+			return false;
+		slice.resize(0);
+		mip_packed = pack_xuastc_blocks(orig_img, slice, coded_blocks, global_cfg, enc_cfg, enc_out, syntax);
+		return mip_packed;
+	};
+
+	if (!global_cfg.m_pack(global_cfg.m_compressed_syntax, std::ref(write_mip), comp_data) || !mip_packed ||
+		comp_data.empty() || comp_data.size() > UINT32_MAX || !is_xuastc_pack_syntax((xuastc_ldr_syntax)comp_data[0]))
+	{
+		comp_data.resize(0);
 		return false;
 	}
+	return true;
+}
+
+static bool pack_xuastc_blocks(
+	const image& orig_img, uint8_vec& comp_data, vector2D<astc_helpers::log_astc_block>& coded_blocks,
+	const astc_ldr_encode_config& global_cfg, ldr_astc_block_encode_image_high_level_config& enc_cfg,
+	ldr_astc_block_encode_image_output& enc_out, basist::astc_ldr_t::xuastc_ldr_syntax syntax)
+{
+	using basist::astc_ldr_t::xuastc_ldr_syntax;
+#if BASISD_SUPPORT_XUASTC_ARITH
+	const uint32_t num_blocks_x = enc_out.m_image_block_info.get_width(), num_blocks_y = enc_out.m_image_block_info.get_height();
+	const uint32_t total_blocks = num_blocks_x * num_blocks_y;
 
 	// Switch to full adaptive arithmetic coding on the smallest mipmaps to avoid ZStd overhead.
 	const uint32_t DISABLE_FASTER_FORMAT_TOTAL_BLOCKS_THRESH = 64;
-	if (total_blocks <= DISABLE_FASTER_FORMAT_TOTAL_BLOCKS_THRESH)
-		syntax = basist::astc_ldr_t::xuastc_ldr_syntax::cFullArith;
+	if ((syntax == xuastc_ldr_syntax::cFullZStd || syntax == xuastc_ldr_syntax::cHybridArithZStd) &&
+		total_blocks <= DISABLE_FASTER_FORMAT_TOTAL_BLOCKS_THRESH)
+		syntax = xuastc_ldr_syntax::cFullArith;
+#endif
 
-	if (syntax == basist::astc_ldr_t::xuastc_ldr_syntax::cFullZStd)
+	switch (syntax)
 	{
+	case xuastc_ldr_syntax::cFullArith:
+	case xuastc_ldr_syntax::cHybridArithZStd:
+#if BASISD_SUPPORT_XUASTC_ARITH
+		break;
+#else
+		fmt_error_printf("XUASTC arithmetic packing requires BASISU_XUASTC_PACK_ARITHMETIC\n");
+		return false;
+#endif
+	case xuastc_ldr_syntax::cFullZStd:
 #if BASISD_SUPPORT_KTX2_ZSTD
-		// Full ZStd syntax is so different we'll move that to another function.
-		return compress_image_full_zstd(
-			orig_img, comp_data, coded_blocks,
-			global_cfg,
-			job_pool,
-			enc_cfg, enc_out);
+		return compress_image_streams(orig_img, comp_data, coded_blocks, global_cfg, enc_cfg, enc_out, syntax);
 #else
 		fmt_error_printf("Full ZStd syntax not supported in this build (set BASISD_SUPPORT_KTX2_ZSTD to 1)\n");
 		return false;
 #endif
+#if BASISD_SUPPORT_XUASTC_PACK_NONE
+	case xuastc_ldr_syntax::cCustom:
+		return compress_image_streams(orig_img, comp_data, coded_blocks, global_cfg, enc_cfg, enc_out, syntax);
+#endif
+	default:
+		return false;
 	}
 
+#if BASISD_SUPPORT_XUASTC_ARITH
+	const uint32_t width = orig_img.get_width(), height = orig_img.get_height();
+	const uint32_t block_width = enc_cfg.m_block_width, block_height = enc_cfg.m_block_height;
+	const uint32_t total_block_pixels = block_width * block_height, total_pixels = width * height;
+	const bool has_alpha = orig_img.has_alpha();
+	const float replacement_min_psnr = has_alpha ? global_cfg.m_replacement_min_psnr_alpha : global_cfg.m_replacement_min_psnr;
+	const float psnr_trial_diff_thresh = has_alpha ? global_cfg.m_psnr_trial_diff_thresh_alpha : global_cfg.m_psnr_trial_diff_thresh;
+	const float psnr_trial_diff_thresh_edge = has_alpha ? global_cfg.m_psnr_trial_diff_thresh_edge_alpha : global_cfg.m_psnr_trial_diff_thresh_edge;
 	const bool use_faster_format = (syntax == basist::astc_ldr_t::xuastc_ldr_syntax::cHybridArithZStd);
 
 #if !BASISD_SUPPORT_KTX2_ZSTD
@@ -15246,7 +15267,7 @@ bool compress_image(
 
 	enc.put_bits(enc_cfg.m_use_dct, 1);
 	if (enc_cfg.m_use_dct)
-		enc.put_bits(int_q, 8);
+		enc.put_bits((uint32_t)(enc_cfg.m_base_q * 2.0f), 8);
 
 	basist::arith::arith_data_model mode_model((uint32_t)basist::astc_ldr_t::xuastc_mode::cMODE_TOTAL);
 
@@ -16744,6 +16765,7 @@ bool compress_image(
 	}
 		
 	return true;
+#endif // BASISD_SUPPORT_XUASTC_ARITH
 }
 
 void encoder_init()

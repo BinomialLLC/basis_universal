@@ -1168,7 +1168,7 @@ public:
 		m_benchmark_range_set(false),
 		m_benchmark_linear(false),
 		m_benchmark_xubc7_encoder(0),
-		m_benchmark_xuastc_profile(0),
+		m_benchmark_xuastc_profile((uint32_t)m_comp_params.m_xuastc_ldr_syntax.m_min),
 		m_benchmark_sweep_block_set(false),
 		m_benchmark_sweep_block_lo(0), m_benchmark_sweep_block_hi(0),
 		m_benchmark_sweep_effort_lo(3), m_benchmark_sweep_effort_hi(3),
@@ -1543,11 +1543,16 @@ public:
 				m_benchmark_xubc7_encoder = (uint32_t)clamp<int>(atoi(arg_v[arg_index + 1]), 0, (int)basisu::cFlagXUBC7BaseEncoderMask);
 				arg_count++;
 			}
-			// XUASTC LDR entropy syntax/profile: 0 = full arith (default), 1 = hybrid, 2 = full zstd (ignored for non-XUASTC formats).
+			// Select the highest available XUASTC profile at or below the requested ID.
 			else if (opt_match(pArg, "-benchmark_xuastc_profile"))
 			{
 				REMAINING_ARGS_CHECK(1);
-				m_benchmark_xuastc_profile = (uint32_t)clamp<int>(atoi(arg_v[arg_index + 1]), 0, (int)basist::astc_ldr_t::xuastc_ldr_syntax::cTotal - 1);
+				const long requested = strtol(arg_v[arg_index + 1], nullptr, 10);
+				const auto& range = m_comp_params.m_xuastc_ldr_syntax;
+				int profile = (int)clamp<long>(requested, range.m_min, range.m_max);
+				while (profile > range.m_min && !xuastc_ldr_syntax_param::is_builtin_supported(profile))
+					--profile;
+				m_benchmark_xuastc_profile = (uint32_t)profile;
 				arg_count++;
 			}
 			// -benchmark_sweep <FORMAT>: sweep block size/effort/quality for one codec, dumping a CSV (see benchmark_sweep_mode()).
@@ -2126,7 +2131,7 @@ public:
 	bool m_benchmark_linear;
 	// -benchmark_xubc7_encoder [0,7]: XUBC7-only BC7 base encoder selection. 0 = bc7f (default), 1-7 = bc7e_scalar level 0-6.
 	uint32_t m_benchmark_xubc7_encoder;
-	// -benchmark_xuastc_profile [0,2]: XUASTC LDR entropy syntax/profile. 0 = full arith (default), 1 = hybrid, 2 = full zstd.
+	// XUASTC benchmark profile: 0 = full arith (default), 1 = hybrid, 2 = full zstd, 3 = uncompressed reference.
 	uint32_t m_benchmark_xuastc_profile;
 	// -benchmark_sweep axis ranges (cBenchmarkSweep). Block index [0,5] (4x4..12x12 squares), effort [0,10], quality [0,10] (x10 -> [1,100]).
 	bool m_benchmark_sweep_block_set;
@@ -8549,7 +8554,7 @@ static bool parse_benchmark_tex_format(const std::string& s, basist::basis_tex_f
 // -benchmark_path and -benchmark_range MIN MAX. LDR metrics are sRGB/perceptual by default (-benchmark_linear selects
 // linear); HDR metrics are always linear half-float / log2.
 // -benchmark_xubc7_encoder [0,7] selects the XUBC7 BC7 base encoder (0=bc7f, 1-7=bc7e_scalar level 0-6; XUBC7 only).
-// -benchmark_xuastc_profile [0,2] selects the XUASTC LDR entropy syntax/profile (0=full arith, 1=hybrid, 2=full zstd; XUASTC only).
+// -benchmark_xuastc_profile selects a built-in XUASTC LDR profile available in this build.
 // FORMAT/EFFORT/QUALITY come from the command line. Not in the help text yet.
 // Example: basisu -benchmark_single XUBC7 9 100 [-benchmark_path <prefix>] [-benchmark_range 1 24] [-benchmark_linear] [-benchmark_xubc7_encoder 4] [-benchmark_xuastc_profile 2]
 // For HDR codecs, if the user didn't explicitly override the image path/range, switch from the LDR kodim default to the
@@ -8574,7 +8579,7 @@ static bool run_one_benchmark(const command_line_params& opts,
 {
 	// XUBC7-only: pack the BC7 base encoder selection into the high flag bits (0=bc7f, 1-7=bc7e_scalar level 0-6); ignored for other formats.
 	const uint32_t xubc7_encoder_flags = (opts.m_benchmark_xubc7_encoder & cFlagXUBC7BaseEncoderMask) << cFlagXUBC7BaseEncoderShift;
-	// XUASTC-only: pack the LDR entropy syntax/profile (0=full arith, 1=hybrid, 2=full zstd); ignored for other formats.
+	// Pack the selected XUASTC LDR profile into the compression flags.
 	const uint32_t xuastc_profile_flags = (opts.m_benchmark_xuastc_profile & cFlagXUASTCLDRSyntaxMask) << cFlagXUASTCLDRSyntaxShift;
 	return codec_benchmark(opts.m_benchmark_path, opts.m_benchmark_first, opts.m_benchmark_last,
 		fmt, effort, quality,

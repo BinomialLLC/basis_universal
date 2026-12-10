@@ -4802,6 +4802,7 @@ namespace basisu
 		return true;
 	}
 
+#if BASISD_SUPPORT_XUASTC_ARITH
 	bool arith_test()
 	{
 		basist::arith_fastbits_f32::init();
@@ -5123,6 +5124,7 @@ namespace basisu
 		fmt_printf("Overall OK\n");
 		return true;
 	}
+#endif
 
 	static void rasterize_line(image& dst, int xs, int ys, int xe, int ye, int pred, int inc_dec, int e, int e_inc, int e_no_inc, const color_rgba& color)
 	{
