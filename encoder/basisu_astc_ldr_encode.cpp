@@ -11842,12 +11842,9 @@ static uint32_t encode_values(bitwise_coder& coder, uint32_t total_values, const
 
 static bool compress_image_full_zstd(
 	const image& orig_img, uint8_vec& comp_data, vector2D<astc_helpers::log_astc_block>& coded_blocks,
-	const astc_ldr_encode_config& global_cfg,
-	job_pool& job_pool,
-	ldr_astc_block_encode_image_high_level_config& enc_cfg,	const ldr_astc_block_encode_image_output& enc_out)
+	const astc_ldr_encode_config& global_cfg, const ldr_astc_block_encode_image_high_level_config& enc_cfg,
+	const ldr_astc_block_encode_image_output& enc_out)
 {
-	BASISU_NOTE_UNUSED(job_pool);
-
 	const uint32_t width = orig_img.get_width(), height = orig_img.get_height();
 
 	const uint32_t block_width = global_cfg.m_astc_block_width;
@@ -14864,6 +14861,16 @@ static bool cross_check_dct(
 	return true;
 }
 
+bool pack_xuastc_mip(basist::astc_ldr_t::xuastc_ldr_syntax requested, const xuastc_mip_writer& write_mip, uint8_vec& slice)
+{
+	return write_mip(requested, slice);
+}
+
+static bool pack_xuastc_blocks(
+	const image& orig_img, uint8_vec& comp_data, vector2D<astc_helpers::log_astc_block>& coded_blocks,
+	const astc_ldr_encode_config& global_cfg, ldr_astc_block_encode_image_high_level_config& enc_cfg,
+	ldr_astc_block_encode_image_output& enc_out, basist::astc_ldr_t::xuastc_ldr_syntax syntax);
+
 bool compress_image(
 	const image& actual_orig_img, uint8_vec& comp_data, vector2D<astc_helpers::log_astc_block>& coded_blocks,
 	const astc_ldr_encode_config& orig_global_cfg,
@@ -14901,7 +14908,8 @@ bool compress_image(
 
 	comp_data.resize(0);
 
-	if (!g_initialized)
+	using basist::astc_ldr_t::xuastc_ldr_syntax;
+	if (!g_initialized || !global_cfg.m_pack || !is_xuastc_pack_syntax(global_cfg.m_compressed_syntax))
 		return false;
 
 	image sharpened_img;
@@ -14927,18 +14935,14 @@ bool compress_image(
 
 	const uint32_t block_width = global_cfg.m_astc_block_width;
 	const uint32_t block_height = global_cfg.m_astc_block_height;
-	const uint32_t total_block_pixels = block_width * block_height;
-
-	const uint32_t total_pixels = width * height;
 	const uint32_t num_blocks_x = (width + block_width - 1) / block_width;
 	const uint32_t num_blocks_y = (height + block_height - 1) / block_height;
 	const uint32_t total_blocks = num_blocks_x * num_blocks_y;
-	const bool has_alpha = orig_img.has_alpha();
 
 	if (global_cfg.m_debug_output)
 	{
 		fmt_debug_printf("Alternative compressors active: astcenc: {}, astcf: {}\n", global_cfg.m_use_astcenc, global_cfg.m_use_astcf);
-		fmt_debug_printf("Encoding image dimensions {}x{}, has alpha: {}\n", orig_img.get_width(), orig_img.get_height(), has_alpha);
+		fmt_debug_printf("Encoding image dimensions {}x{}, has alpha: {}\n", orig_img.get_width(), orig_img.get_height(), orig_img.has_alpha());
 	}
 
 	ldr_astc_block_encode_image_high_level_config enc_cfg;
@@ -14957,10 +14961,6 @@ bool compress_image(
 
 	if (global_cfg.m_debug_output)
 		fmt_debug_printf("Use DCT: {}, base q: {}, lossy supercompression: {}\n", enc_cfg.m_use_dct, enc_cfg.m_base_q, global_cfg.m_lossy_supercompression);
-
-	const float replacement_min_psnr = has_alpha ? global_cfg.m_replacement_min_psnr_alpha : global_cfg.m_replacement_min_psnr;
-	const float psnr_trial_diff_thresh = has_alpha ? global_cfg.m_psnr_trial_diff_thresh_alpha : global_cfg.m_psnr_trial_diff_thresh;
-	const float psnr_trial_diff_thresh_edge = has_alpha ? global_cfg.m_psnr_trial_diff_thresh_edge_alpha : global_cfg.m_psnr_trial_diff_thresh_edge;
 
 	enc_cfg.m_blurring_enabled_p1 = global_cfg.m_block_blurring_p1;
 	enc_cfg.m_blurring_enabled_p2 = global_cfg.m_block_blurring_p2;
@@ -15159,34 +15159,63 @@ bool compress_image(
 	if (global_cfg.m_debug_output)
 		display_candidate_statistics(enc_out);
 
-	basist::astc_ldr_t::xuastc_ldr_syntax syntax = global_cfg.m_compressed_syntax;
-	
-	if (syntax >= basist::astc_ldr_t::xuastc_ldr_syntax::cTotal)
+	bool mip_packed = false;
+	auto write_mip = [&](xuastc_ldr_syntax syntax, uint8_vec& slice)
 	{
-		assert(0);
+		if (mip_packed || !is_xuastc_pack_syntax(syntax))
+			return false;
+		slice.resize(0);
+		mip_packed = pack_xuastc_blocks(orig_img, slice, coded_blocks, global_cfg, enc_cfg, enc_out, syntax);
+		return mip_packed;
+	};
+
+	if (!global_cfg.m_pack(global_cfg.m_compressed_syntax, std::ref(write_mip), comp_data) || !mip_packed ||
+		comp_data.empty() || comp_data.size() > UINT32_MAX || !is_xuastc_pack_syntax((xuastc_ldr_syntax)comp_data[0]))
+	{
+		comp_data.resize(0);
 		return false;
 	}
+	return true;
+}
+
+static bool pack_xuastc_blocks(
+	const image& orig_img, uint8_vec& comp_data, vector2D<astc_helpers::log_astc_block>& coded_blocks,
+	const astc_ldr_encode_config& global_cfg, ldr_astc_block_encode_image_high_level_config& enc_cfg,
+	ldr_astc_block_encode_image_output& enc_out, basist::astc_ldr_t::xuastc_ldr_syntax syntax)
+{
+	using basist::astc_ldr_t::xuastc_ldr_syntax;
+	const uint32_t num_blocks_x = enc_out.m_image_block_info.get_width(), num_blocks_y = enc_out.m_image_block_info.get_height();
+	const uint32_t total_blocks = num_blocks_x * num_blocks_y;
 
 	// Switch to full adaptive arithmetic coding on the smallest mipmaps to avoid ZStd overhead.
 	const uint32_t DISABLE_FASTER_FORMAT_TOTAL_BLOCKS_THRESH = 64;
-	if (total_blocks <= DISABLE_FASTER_FORMAT_TOTAL_BLOCKS_THRESH)
-		syntax = basist::astc_ldr_t::xuastc_ldr_syntax::cFullArith;
+	if ((syntax == xuastc_ldr_syntax::cFullZStd || syntax == xuastc_ldr_syntax::cHybridArithZStd) &&
+		total_blocks <= DISABLE_FASTER_FORMAT_TOTAL_BLOCKS_THRESH)
+		syntax = xuastc_ldr_syntax::cFullArith;
 
-	if (syntax == basist::astc_ldr_t::xuastc_ldr_syntax::cFullZStd)
+	switch (syntax)
 	{
+	case xuastc_ldr_syntax::cFullArith:
+	case xuastc_ldr_syntax::cHybridArithZStd:
+		break;
+	case xuastc_ldr_syntax::cFullZStd:
 #if BASISD_SUPPORT_KTX2_ZSTD
-		// Full ZStd syntax is so different we'll move that to another function.
-		return compress_image_full_zstd(
-			orig_img, comp_data, coded_blocks,
-			global_cfg,
-			job_pool,
-			enc_cfg, enc_out);
+		return compress_image_full_zstd(orig_img, comp_data, coded_blocks, global_cfg, enc_cfg, enc_out);
 #else
 		fmt_error_printf("Full ZStd syntax not supported in this build (set BASISD_SUPPORT_KTX2_ZSTD to 1)\n");
 		return false;
 #endif
+	default:
+		return false;
 	}
 
+	const uint32_t width = orig_img.get_width(), height = orig_img.get_height();
+	const uint32_t block_width = enc_cfg.m_block_width, block_height = enc_cfg.m_block_height;
+	const uint32_t total_block_pixels = block_width * block_height, total_pixels = width * height;
+	const bool has_alpha = orig_img.has_alpha();
+	const float replacement_min_psnr = has_alpha ? global_cfg.m_replacement_min_psnr_alpha : global_cfg.m_replacement_min_psnr;
+	const float psnr_trial_diff_thresh = has_alpha ? global_cfg.m_psnr_trial_diff_thresh_alpha : global_cfg.m_psnr_trial_diff_thresh;
+	const float psnr_trial_diff_thresh_edge = has_alpha ? global_cfg.m_psnr_trial_diff_thresh_edge_alpha : global_cfg.m_psnr_trial_diff_thresh_edge;
 	const bool use_faster_format = (syntax == basist::astc_ldr_t::xuastc_ldr_syntax::cHybridArithZStd);
 
 #if !BASISD_SUPPORT_KTX2_ZSTD
@@ -15246,7 +15275,7 @@ bool compress_image(
 
 	enc.put_bits(enc_cfg.m_use_dct, 1);
 	if (enc_cfg.m_use_dct)
-		enc.put_bits(int_q, 8);
+		enc.put_bits((uint32_t)(enc_cfg.m_base_q * 2.0f), 8);
 
 	basist::arith::arith_data_model mode_model((uint32_t)basist::astc_ldr_t::xuastc_mode::cMODE_TOTAL);
 

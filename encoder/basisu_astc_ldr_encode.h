@@ -11,6 +11,14 @@ namespace astc_ldr {
 	const int EFFORT_LEVEL_MIN = 0, EFFORT_LEVEL_MAX = 10, EFFORT_LEVEL_DEF = 3;
 	const int DCT_QUALITY_MIN = 1, DCT_QUALITY_MAX = 100;
 		
+	// The packer is called after block fitting for each 2D slice at each mip level (one per face or layer).
+	// Call write_mip once to emit a native slice.
+	// A custom payload starts with cCustom and is read by the matching set_xuastc_custom_unpacker() callback.
+	typedef std::function<bool(basist::astc_ldr_t::xuastc_ldr_syntax, uint8_vec&)> xuastc_mip_writer;
+	typedef bool (*xuastc_pack_func)(basist::astc_ldr_t::xuastc_ldr_syntax requested, const xuastc_mip_writer& write_mip, uint8_vec& slice);
+
+	bool pack_xuastc_mip(basist::astc_ldr_t::xuastc_ldr_syntax requested, const xuastc_mip_writer& write_mip, uint8_vec& slice);
+
 	struct astc_ldr_encode_config
 	{
 		astc_ldr_encode_config()
@@ -35,6 +43,7 @@ namespace astc_ldr {
 		//bool m_use_faster_format = true;
 		
 		basist::astc_ldr_t::xuastc_ldr_syntax m_compressed_syntax = basist::astc_ldr_t::xuastc_ldr_syntax::cFullArith;
+		xuastc_pack_func m_pack = pack_xuastc_mip;
 
 		// Encoder CPU effort vs. quality. [0,10], higher=better.
 		// 0=extremely fast but very brittle (no subsets)

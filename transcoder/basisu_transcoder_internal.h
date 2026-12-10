@@ -2179,9 +2179,19 @@ namespace basist
 			cFullArith = 0,
 			cHybridArithZStd = 1,
 			cFullZStd = 2,
+			cCustom = 3, // A custom payload.
 
 			cTotal
 		};
+
+		inline bool is_xuastc_pack_syntax(xuastc_ldr_syntax syntax)
+		{
+			return (uint32_t)syntax < (uint32_t)xuastc_ldr_syntax::cTotal;
+		}
+
+		// Called for cCustom mips only. Return a complete mip in a native syntax.
+		typedef bool (*xuastc_custom_unpack_func)(const uint8_t* pSlice, size_t size, basisu::uint8_vec& unpacked);
+		void set_xuastc_custom_unpacker(xuastc_custom_unpack_func unpacker);
 
 		void create_encoder_trial_modes_table(uint32_t block_width, uint32_t block_height,
 			basisu::vector<trial_mode>& encoder_trial_modes, grouped_trial_modes& grouped_encoder_trial_modes,

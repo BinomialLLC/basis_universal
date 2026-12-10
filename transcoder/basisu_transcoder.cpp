@@ -14,6 +14,9 @@
 // limitations under the License.
 
 #include "basisu_transcoder.h"
+#if BASISD_SUPPORT_XUASTC
+#include <atomic>
+#endif
 #include "basisu_containers_impl.h"
 
 #include "basisu_astc_hdr_core.h"
@@ -28642,6 +28645,13 @@ namespace astc_ldr_t
 		return true;
 	}
 		
+	static std::atomic<xuastc_custom_unpack_func> g_custom_unpacker{nullptr};
+
+	void set_xuastc_custom_unpacker(xuastc_custom_unpack_func unpacker)
+	{
+		g_custom_unpacker.store(unpacker);
+	}
+
 	bool xuastc_ldr_decompress_image(
 		const uint8_t* pComp_data_all, size_t comp_data_size_all,
 		uint32_t& astc_block_width, uint32_t& astc_block_height,
@@ -28675,8 +28685,22 @@ namespace astc_ldr_t
 			return false;
 		}
 
-		const uint8_t first_comp_byte = pComp_data_all[0];
+		basisu::uint8_vec unpacked;
+		if (pComp_data_all[0] == (uint8_t)xuastc_ldr_syntax::cCustom)
+		{
+			if (auto unpack = g_custom_unpacker.load())
+			{
+				if (!unpack(pComp_data_all, comp_data_size_all, unpacked) || unpacked.size() > UINT32_MAX)
+					return false;
+				if (!unpacked.empty())
+				{
+					pComp_data_all = unpacked.data();
+					comp_data_size_all = unpacked.size();
+				}
+			}
+		}
 
+		const uint8_t first_comp_byte = pComp_data_all[0];
 		if (first_comp_byte == (uint8_t)xuastc_ldr_syntax::cFullZStd)
 		{
 			return xuastc_ldr_decompress_image_full_zstd(
@@ -28687,6 +28711,9 @@ namespace astc_ldr_t
 				pInit_callback, pInit_callback_data,
 				pBlock_callback, pBlock_callback_data);
 		}
+
+		if (first_comp_byte != (uint8_t)xuastc_ldr_syntax::cFullArith && first_comp_byte != (uint8_t)xuastc_ldr_syntax::cHybridArithZStd)
+			return false;
 
 		// Either full arith or hybrid arith+zstd now
 				

@@ -1109,7 +1109,7 @@ bool random_compress_test()
             // ASTC/XUASTC LDR 4x4-12x12
 
             // Choose random profile
-            uint32_t xuastc_ldr_syntax = rnd.irand(0, (uint32_t)basist::astc_ldr_t::xuastc_ldr_syntax::cTotal - 1);
+            uint32_t xuastc_ldr_syntax = rnd.irand(0, (uint32_t)basist::astc_ldr_t::xuastc_ldr_syntax::cFullZStd);
             flags |= (xuastc_ldr_syntax << cFlagXUASTCLDRSyntaxShift);
 
             // Choose random effort
