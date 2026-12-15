@@ -2277,7 +2277,7 @@ namespace basisu
 		hdr.m_height = gi.get_blocks_y() * 4;
 
 		FILE* pFile = nullptr;
-#ifdef _WIN32
+#if defined(_WIN32) && ((defined(_MSC_VER) && !defined(__MINGW32__) && _MSC_VER >= 1400) || (defined(__MINGW32__) && defined(__MSVCRT_VERSION__) && __MSVCRT_VERSION__ >= 0x800))
 		fopen_s(&pFile, pFilename, "wb");
 #else
 		pFile = fopen(pFilename, "wb");

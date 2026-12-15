@@ -1183,7 +1183,7 @@ namespace basisu
 	bool read_file_to_vec(const char* pFilename, uint8_vec& data)
 	{
 		FILE* pFile = nullptr;
-#ifdef _WIN32
+#if defined(_WIN32) && ((defined(_MSC_VER) && !defined(__MINGW32__) && _MSC_VER >= 1400) || (defined(__MINGW32__) && defined(__MSVCRT_VERSION__) && __MSVCRT_VERSION__ >= 0x800))
 		fopen_s(&pFile, pFilename, "rb");
 #else
 		pFile = fopen(pFilename, "rb");
@@ -1240,7 +1240,7 @@ namespace basisu
 			return false;
 
 		FILE* pFile = nullptr;
-#ifdef _WIN32
+#if defined(_WIN32) && ((defined(_MSC_VER) && !defined(__MINGW32__) && _MSC_VER >= 1400) || (defined(__MINGW32__) && defined(__MSVCRT_VERSION__) && __MSVCRT_VERSION__ >= 0x800))
 		fopen_s(&pFile, pFilename, "rb");
 #else
 		pFile = fopen(pFilename, "rb");
@@ -1275,7 +1275,7 @@ namespace basisu
 	bool write_data_to_file(const char* pFilename, const void* pData, size_t len)
 	{
 		FILE* pFile = nullptr;
-#ifdef _WIN32
+#if defined(_WIN32) && ((defined(_MSC_VER) && !defined(__MINGW32__) && _MSC_VER >= 1400) || (defined(__MINGW32__) && defined(__MSVCRT_VERSION__) && __MSVCRT_VERSION__ >= 0x800))
 		fopen_s(&pFile, pFilename, "wb");
 #else
 		pFile = fopen(pFilename, "wb");
