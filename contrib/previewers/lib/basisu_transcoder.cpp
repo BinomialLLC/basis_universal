@@ -19462,8 +19462,8 @@ inline constexpr xbc7_xy_delta g_xbc7_xy_deltas[NUM_XY_DELTAS] =
 
 #include <limits.h>
 
-#if defined(_MSC_VER)
-	#include <intrin.h> // For __popcnt intrinsic
+#if defined(_MSC_VER) && !defined(__clang__) && !defined(__GNUC__) && (defined(_M_IX86) || defined(_M_X64) || defined(_M_ARM) || defined(_M_ARM64))
+	#include <intrin.h> // For `_BitScanForward` and `__popcnt` intrinsics.
 #endif
 
 #ifndef BASISD_IS_BIG_ENDIAN
@@ -56110,12 +56110,19 @@ namespace bc7u
 		if (!b) 
 			return -1;
 
-#if defined(_MSC_VER)
+#if defined(__clang__) || defined(__GNUC__)
+		return __builtin_ctz(b);
+#elif defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64) || defined(_M_ARM) || defined(_M_ARM64))
 		unsigned long idx;
 		_BitScanForward(&idx, b);
 		return (int)idx;
 #else
-		return __builtin_ctz(b);
+		int idx = 0;
+		while ((b & (1U << idx)) == 0)
+		{
+			++idx;
+		}
+		return idx;
 #endif
 	}
 
