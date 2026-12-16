@@ -31,15 +31,25 @@ option(BASISU_USE_WUFFS_LDR_LOADER "Load .PNG/.TGA/.JPG/.QOI source images with 
 
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/bin)
 
-# For MSVC builds default to SSE enabled, and determine if it's a 64-bit (-A x64) vs. 32-bit (-A Win32) build.
-if (MSVC)
+# Windows clang.exe uses GNU-style flags, but targets the MSVC ABI in an MSVC environment.
+set(BASISU_MSVC_ABI FALSE)
+if (MSVC OR CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC")
+    set(BASISU_MSVC_ABI TRUE)
+endif()
+
+# For MSVC ABI builds default to SSE enabled, and determine the target pointer size.
+if (BASISU_MSVC_ABI)
     option(BASISU_SSE "SSE 4.1 support" TRUE)
-    if ( CMAKE_GENERATOR_PLATFORM STREQUAL Win32 )    
+    if (CMAKE_SIZEOF_VOID_P EQUAL 4)
         set(BASISU_BUILD_X64 0)
     else()
         set(BASISU_BUILD_X64 1)
     endif()
-    add_compile_options(/W4)
+    if (MSVC)
+        add_compile_options(/W4)
+    else()
+        add_compile_options(-Wall -fno-strict-aliasing)
+    endif()
 else()
     option(BASISU_SSE "SSE 4.1 support" FALSE)
     option(BASISU_BUILD_X64 "build 64-bit" TRUE)
@@ -88,6 +98,19 @@ if (BASISU_BUILD_WASM)
     set(BASISU_SAN OFF CACHE BOOL "" FORCE)
 endif()
 
+if (BASISU_MSVC_ABI AND BASISU_SSE AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    # Only the dispatched SSE kernels require SSE 4.1.
+    if (MSVC)
+        set_source_files_properties(
+            encoder/basisu_kernels_sse.cpp encoder/basisu_bc15_spmd_sse.cpp
+            PROPERTIES COMPILE_OPTIONS "/clang:-msse4.1")
+    else()
+        set_source_files_properties(
+            encoder/basisu_kernels_sse.cpp encoder/basisu_bc15_spmd_sse.cpp
+            PROPERTIES COMPILE_OPTIONS "-msse4.1")
+    endif()
+endif()
+
 message("Initial CMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}")
 message("Initial BASISU_BUILD_X64=${BASISU_BUILD_X64}")
 message("Initial BASISU_BUILD_WASM=${BASISU_BUILD_WASM}")
@@ -101,7 +124,7 @@ message("Initial BASISU_EXAMPLES=${BASISU_EXAMPLES}")
 message("Initial BASISU_DISABLE_ANDROID_ASTC_DECOMP=${BASISU_DISABLE_ANDROID_ASTC_DECOMP}")
 message("Initial BASISU_SUPPORT_ASTCENC=${BASISU_SUPPORT_ASTCENC}")
 
-if ((NOT MSVC) AND BASISU_OPENCL)
+if ((NOT BASISU_MSVC_ABI) AND BASISU_OPENCL)
     # With MSVC builds we use the Khronos lib/include files in the project's "OpenCL" directory, to completely avoid requiring fiddly to install vendor SDK's.
     # Otherwise we use the system's (if any).
     find_package(OpenCL)
@@ -146,7 +169,7 @@ else()
     add_compile_definitions(BASISU_USE_WUFFS_LDR_LOADER=0)
 endif()
 
-if (NOT MSVC AND NOT BASISU_BUILD_WASM)
+if (NOT BASISU_MSVC_ABI AND NOT BASISU_BUILD_WASM)
     set(CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG} -g")
     set(CMAKE_C_FLAGS_DEBUG "${CMAKE_C_FLAGS_DEBUG} -g")
    
@@ -461,7 +484,7 @@ else()
     endif()
 endif()
 
-if (NOT MSVC)
+if (NOT BASISU_MSVC_ABI)
     # For Non-Windows builds, let cmake try and find the system OpenCL headers/libs for us.
     if (BASISU_OPENCL AND OPENCL_FOUND)
         set(CMAKE_C_FLAGS  "${CMAKE_C_FLAGS} -DBASISU_SUPPORT_OPENCL=1")
@@ -504,7 +527,7 @@ else()
     endif()
 endif()    
 
-if (NOT MSVC AND NOT BASISU_BUILD_WASM)
+if (NOT BASISU_MSVC_ABI AND NOT BASISU_BUILD_WASM)
     target_link_libraries(basisu PRIVATE m pthread ${BASISU_EXTRA_LIBS})
     if(BASISU_EXAMPLES)
         target_link_libraries(example PRIVATE m pthread ${BASISU_EXTRA_LIBS})
@@ -527,7 +550,7 @@ if (NOT EMSCRIPTEN)
     endif()
 endif()
 
-if (MSVC)
+if (BASISU_MSVC_ABI)
     set_target_properties(basisu PROPERTIES 
         RUNTIME_OUTPUT_NAME "basisu"
         RUNTIME_OUTPUT_DIRECTORY_DEBUG ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}
@@ -695,7 +718,7 @@ if (BASISU_BUILD_PYTHON AND NOT BASISU_BUILD_WASM)
         OUTPUT_NAME "basisu_python"    # Just to be explicit
     )
     
-    if (MSVC)
+    if (BASISU_MSVC_ABI)
         set_target_properties(basisu_python PROPERTIES
             LIBRARY_OUTPUT_DIRECTORY_RELEASE       ${CMAKE_CURRENT_SOURCE_DIR}/python/basisu_py
             LIBRARY_OUTPUT_DIRECTORY_DEBUG         ${CMAKE_CURRENT_SOURCE_DIR}/python/basisu_py
@@ -728,7 +751,7 @@ if (BASISU_BUILD_PYTHON AND NOT BASISU_BUILD_WASM)
         OUTPUT_NAME "basisu_transcoder_python"
     )
     
-    if (MSVC)
+    if (BASISU_MSVC_ABI)
         set_target_properties(basisu_transcoder_python PROPERTIES
             LIBRARY_OUTPUT_DIRECTORY_RELEASE       ${CMAKE_CURRENT_SOURCE_DIR}/python/basisu_py
             LIBRARY_OUTPUT_DIRECTORY_DEBUG         ${CMAKE_CURRENT_SOURCE_DIR}/python/basisu_py
