@@ -21,7 +21,8 @@ BASISU_FORCE_INLINE int popcount64(uint64_t x)
 #elif defined(_MSC_VER) && defined(_M_X64)
 	return static_cast<int>(__popcnt64(x));
 
-#elif defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_ARM64) || defined(_M_ARM))
+#elif defined(_MSC_VER) && (defined(_M_IX86) || (defined(_M_ARM64) && _MSC_VER >= 1941))
+	// arm64 __popcnt requires VS 2022 17.11 (_MSC_VER 1941).
 	return static_cast<int>(
 		__popcnt(static_cast<uint32_t>(x)) +
 		__popcnt(static_cast<uint32_t>(x >> 32))

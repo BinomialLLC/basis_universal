@@ -47913,7 +47913,8 @@ namespace basist
 		{
 #if defined(__EMSCRIPTEN__) || defined(__clang__) || defined(__GNUC__)
 			return __builtin_popcount(x);
-#elif defined(_MSC_VER)
+#elif defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64) || (defined(_M_ARM64) && _MSC_VER >= 1941))
+			// arm64 __popcnt requires VS 2022 17.11 (_MSC_VER 1941).
 			return __popcnt(x);
 #else
 			int count = 0;
@@ -56218,7 +56219,8 @@ namespace bc7f
 	{
 #if defined(__EMSCRIPTEN__) || defined(__clang__) || defined(__GNUC__)
 		return __builtin_popcount(x);
-#elif defined(_MSC_VER)
+#elif defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64) || (defined(_M_ARM64) && _MSC_VER >= 1941))
+		// arm64 __popcnt requires VS 2022 17.11 (_MSC_VER 1941).
 		return __popcnt(x);
 #else
 		int count = 0;
@@ -60503,10 +60505,20 @@ namespace bc7f
 		
 	static inline int pop16(uint32_t x)
 	{
-#if defined(_MSC_VER)
+#if defined(__EMSCRIPTEN__) || defined(__clang__) || defined(__GNUC__)
+		return __builtin_popcount(x & 0xFFFFu);
+#elif defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64) || (defined(_M_ARM64) && _MSC_VER >= 1941))
+		// arm64 __popcnt16 requires VS 2022 17.11 (_MSC_VER 1941).
 		return __popcnt16((unsigned short)x);
 #else
-		return __builtin_popcount(x & 0xFFFFu);
+		x &= 0xFFFFu;
+		int count = 0;
+		while (x)
+		{
+			x &= (x - 1);
+			++count;
+		}
+		return count;
 #endif
 	}
 
