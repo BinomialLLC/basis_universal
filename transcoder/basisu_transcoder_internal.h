@@ -347,7 +347,10 @@ namespace basist
 			if (((1U << basisu::cHuffmanMaxSupportedInternalCodeSize) != total) && (used_syms != 1U))
 				return false;
 
-			for (int tree_next = -1, sym_index = 0; sym_index < (int)total_syms; ++sym_index)
+			// Each tree node is a pair of m_tree entries (one per branch), so always grow m_tree by whole nodes. If only a single symbol is used (which is valid)
+			// the code is incomplete, so decode_huffman() can follow a branch that no symbol uses. Those entries are 0, so they safely decode to symbol 0.
+			int tree_next = -1;
+			for (int sym_index = 0; sym_index < (int)total_syms; ++sym_index)
 			{
 				uint32_t rev_code = 0, l, cur_code, code_size = pCode_sizes[sym_index];
 				if (!code_size)
@@ -406,7 +409,7 @@ namespace basist
 					if (idx < 0)
 						return false;
 					else if (idx >= (int)m_tree.size())
-						m_tree.resize(idx + 1);
+						m_tree.resize((idx | 1) + 1);
 										
 					if (!m_tree[idx])
 					{
@@ -431,7 +434,7 @@ namespace basist
 				if (idx < 0)
 					return false;
 				else if (idx >= (int)m_tree.size())
-					m_tree.resize(idx + 1);
+					m_tree.resize((idx | 1) + 1);
 
 				if (m_tree[idx] != 0)
 				{
@@ -440,6 +443,13 @@ namespace basist
 				}
 
 				m_tree[idx] = (int16_t)sym_index;
+			}
+
+			// Sanity check: both branches of every allocated node must be inside m_tree, or decode_huffman() could read past its end. This should never fail.
+			if ((int)m_tree.size() < (-tree_next - 1))
+			{
+				assert(0);
+				return false;
 			}
 
 			return true;
@@ -654,7 +664,16 @@ namespace basist
 				code_len = fast_lookup_bits;
 				do
 				{
-					sym = ct.m_tree[~sym + ((m_bit_buf >> code_len++) & 1)]; // ~sym = -sym - 1
+					const uint32_t tree_idx = (uint32_t)~sym + ((m_bit_buf >> code_len++) & 1); // ~sym = -sym - 1
+					if (tree_idx >= ct.m_tree.size())
+					{
+						// Should never happen, because init() only accepts tables where every node is inside m_tree. Always checked, even in release.
+						assert(0);
+						sym = 0;
+						break;
+					}
+
+					sym = ct.m_tree[tree_idx];
 				} while (sym < 0);
 			}
 
