@@ -1903,13 +1903,20 @@ enum class ldr_image_type
 	cQOIImage = 3
 };
 
-enum xuastc_ldr_syntax
+using basist::astc_ldr_t::xuastc_ldr_syntax;
+
+static int get_xuastc_ldr_syntax(const val& value)
 {
-    cFullArith = (int)basist::astc_ldr_t::xuastc_ldr_syntax::cFullArith,
-    cHybridArithZStd = (int)basist::astc_ldr_t::xuastc_ldr_syntax::cHybridArithZStd,
-    cFullZStd = (int)basist::astc_ldr_t::xuastc_ldr_syntax::cFullZStd,
-    cTotal = 3
-};
+    if (value.isNumber())
+    {
+        const double id = value.as<double>();
+        if (id >= INT_MIN && id <= INT_MAX && id == (int)id)
+            return (int)id;
+    }
+    else if (value.instanceof(val::module_property("xuastc_ldr_syntax")))
+        return (int)value.as<xuastc_ldr_syntax>();
+    return (int)xuastc_ldr_syntax::cTotal;
+}
 
 class basis_encoder
 {
@@ -3452,10 +3459,14 @@ EMSCRIPTEN_BINDINGS(basis_codec) {
 		.value("cQOIImage", ldr_image_type::cQOIImage)
 	;
 
+    function("isXUASTCLDRSyntaxSupported", optional_override([](const val& syntax) {
+        return xuastc_ldr_syntax_param::is_builtin_supported(get_xuastc_ldr_syntax(syntax));
+    }));
     enum_<xuastc_ldr_syntax>("xuastc_ldr_syntax")
         .value("cFullArith", xuastc_ldr_syntax::cFullArith)
         .value("cHybridArithZStd", xuastc_ldr_syntax::cHybridArithZStd)
         .value("cFullZStd", xuastc_ldr_syntax::cFullZStd)
+        .value("cCustom", xuastc_ldr_syntax::cCustom)
         .value("cTotal", xuastc_ldr_syntax::cTotal)
     ;
 	
@@ -4025,9 +4036,9 @@ EMSCRIPTEN_BINDINGS(basis_codec) {
         self.m_params.m_xuastc_ldr_force_disable_rgb_dual_plane = flag;
     }))
 
-    // Sets the XUASTC LDR syntax: see the xuastc_ldr_syntax enum.
-    .function("setXUASTCLDRSyntax", optional_override([](basis_encoder& self, int syntax) {
-        self.m_params.m_xuastc_ldr_syntax = syntax;
+    // Accept a xuastc_ldr_syntax enum or its numeric ID.
+    .function("setXUASTCLDRSyntax", optional_override([](basis_encoder& self, const val& syntax) {
+        self.m_params.m_xuastc_ldr_syntax = get_xuastc_ldr_syntax(syntax);
     }))
 
     // Sets the ASTC/XUASTC LDR: compressor effort level [0,10] (encoding time vs. max achievable quality tradeoff, higher=slower)

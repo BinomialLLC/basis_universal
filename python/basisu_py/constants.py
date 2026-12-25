@@ -99,6 +99,7 @@ class BasisFlags:
     XUASTC_LDR_FULL_ARITH  	= 0
     XUASTC_LDR_HYBRID      	= 1 << 23
     XUASTC_LDR_FULL_ZSTD   	= 2 << 23
+    XUASTC_LDR_CUSTOM       = 3 << 23
     XUASTC_LDR_SYNTAX_SHIFT = 23
     XUASTC_LDR_SYNTAX_MASK  = 3
     

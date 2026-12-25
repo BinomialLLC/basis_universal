@@ -51,6 +51,32 @@ using namespace buminiz;
 
 namespace basisu
 {
+	using basist::astc_ldr_t::xuastc_ldr_syntax;
+	static xuastc_ldr_syntax default_xuastc_syntax()
+	{
+		return BASISD_SUPPORT_KTX2_ZSTD ? xuastc_ldr_syntax::cFullZStd : astc_ldr::get_first_xuastc_syntax();
+	}
+
+	xuastc_ldr_syntax_param::xuastc_ldr_syntax_param() :
+		param<int>((int)default_xuastc_syntax(), (int)astc_ldr::get_first_xuastc_syntax(),
+			(int)(BASISD_SUPPORT_XUASTC_PACK_NONE ? xuastc_ldr_syntax::cCustom : default_xuastc_syntax()))
+	{
+		// m_max describes the built-in packers. Preserve the requested ID for validation and custom packers.
+		m_clamp_on_assign = false;
+	}
+
+	bool xuastc_ldr_syntax_param::is_builtin_supported(int syntax)
+	{
+		switch (syntax)
+		{
+		case (int)xuastc_ldr_syntax::cFullArith:       return BASISD_SUPPORT_XUASTC_ARITH != 0;
+		case (int)xuastc_ldr_syntax::cHybridArithZStd: return BASISD_SUPPORT_XUASTC_ARITH && BASISD_SUPPORT_KTX2_ZSTD;
+		case (int)xuastc_ldr_syntax::cFullZStd:        return BASISD_SUPPORT_KTX2_ZSTD != 0;
+		case (int)xuastc_ldr_syntax::cCustom:          return BASISD_SUPPORT_XUASTC_PACK_NONE != 0;
+		default:                                      return false;
+		}
+	}
+
 	static float uastc_ldr_4x4_lambda_from_quality(float q) 
 	{
 		q = clamp<float>(q, 0.0f, 1.0f);
@@ -744,6 +770,15 @@ namespace basisu
 					return false;
 				}
 												 
+				// Plain ASTC uses a native packer for its intermediate blocks.
+				if (basis_tex_format_is_astc_ldr(m_fmt_mode))
+				{
+					auto& syntax = m_params.m_xuastc_ldr_syntax;
+					const int native_syntax = clamp<int>(syntax, (int)astc_ldr::get_first_xuastc_syntax(), (int)default_xuastc_syntax());
+					if (syntax != native_syntax)
+						syntax = native_syntax;
+				}
+
 				basist::get_basis_tex_format_block_size(m_fmt_mode, m_fmt_mode_block_width, m_fmt_mode_block_height);
 			}
 		}
@@ -1607,7 +1642,7 @@ namespace basisu
 		cfg.m_sharpen_amount = m_params.m_xuastc_ldr_sharpen_amount;
 		
 		cfg.m_compressed_syntax = (basist::astc_ldr_t::xuastc_ldr_syntax)(int)m_params.m_xuastc_ldr_syntax;
-		if (cfg.m_compressed_syntax >= basist::astc_ldr_t::xuastc_ldr_syntax::cTotal)
+		if (!basist::astc_ldr_t::is_xuastc_pack_syntax(cfg.m_compressed_syntax))
 		{
 			error_printf("basis_compressor::encode_slices_to_xuastc_or_astc_ldr: Invalid XUASTC LDR syntax\n");
 			return cECFailedInvalidParameters;
@@ -1615,6 +1650,7 @@ namespace basisu
 
 		if (basist::basis_tex_format_is_xuastc_ldr(m_fmt_mode))
 		{
+			cfg.m_pack = m_params.m_xuastc_pack;
 			if ((m_params.m_quality_level >= astc_ldr::DCT_QUALITY_MIN) && (m_params.m_quality_level < astc_ldr::DCT_QUALITY_MAX))
 			{
 				// Enable weight grid DCT
@@ -5770,11 +5806,6 @@ namespace basisu
 			{
 				// Set XUASTC LDR syntax
 				comp_params.m_xuastc_ldr_syntax = (flags_and_quality >> cFlagXUASTCLDRSyntaxShift) & cFlagXUASTCLDRSyntaxMask;
-				if (comp_params.m_xuastc_ldr_syntax >= (int)basist::astc_ldr_t::xuastc_ldr_syntax::cTotal)
-				{
-					error_printf("basis_compress: basis_compressor::init() failed - invalid XUASTC LDR syntax\n");
-					return nullptr;
-				}
 			}
 		}
 		else if (basist::basis_tex_format_is_xubc7(mode))
