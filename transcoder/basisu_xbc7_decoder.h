@@ -9,7 +9,11 @@
 #include "basisu_containers.h"
 #include "basisu_transcoder_internal.h"
 
+// XBC7/XUBC7 is part of XUASTC support: it needs basist::bc7u and the astc_ldr_t helpers.
+#if BASISD_SUPPORT_XUASTC
+
 namespace basist {
+	class transcoder_job_pool; // basisu_transcoder.h: the optional job pool of image_unpacker::init()'s Zstd phase
 namespace xbc7 {
 	using basist::fixed16_16;
 	using basisu::uint8_vec;          // these basisu containers/util are used unqualified below
@@ -160,6 +164,50 @@ namespace xbc7 {
 		}
 	}
 
+	// Scalar bit-exact reference 4x4 orthonormal fixed16_16 IDCT (always available).
+	static inline void idct_4x4_scalar(const fixed16_16* pSrc, uint32_t src_stride,
+		fixed16_16* pDst, uint32_t dst_stride)
+	{
+		fixed16_16 t[16];
+		for (uint32_t v = 0; v < 4; ++v)          // vertical
+		{
+			const fixed16_16 col[4] = { pSrc[v], pSrc[src_stride + v],
+								pSrc[2 * src_stride + v], pSrc[3 * src_stride + v] };
+			fixed16_16 out[4];
+			dct4::inverse_ortho(col, out);
+			for (uint32_t x = 0; x < 4; ++x)
+				t[x * 4 + v] = out[x];
+		}
+		for (uint32_t x = 0; x < 4; ++x)          // horizontal
+			dct4::inverse_ortho(t + x * 4, pDst + x * dst_stride);
+	}
+
+	// Scalar bit-exact reference 4x4 fixed16_16 IDCT + weight prediction/rounding/clamping/BC7 quantization epilogue.
+	static inline void idct_4x4_to_weights_scalar(const fixed16_16 pSrc[16], const int* pWeight_predictions,
+		uint32_t num_weight_bits, uint8_t pDst_weights[16])
+	{
+		fixed16_16 idct_weights[16];
+		idct_4x4_scalar(pSrc, 4u, idct_weights, 4u);
+
+		for (uint32_t i = 0; i < 16; i++)
+		{
+			const int pred = pWeight_predictions ? pWeight_predictions[i] : 0;
+			pDst_weights[i] = basist::bc7u::quant_weight(
+				basisu::clamp<int>((idct_weights[i] + fixed16_16::from_int(pred)).round_to_int(), 0, 64),
+				num_weight_bits);
+		}
+	}
+
+	// Dispatched bit-exact 4x4 fixed16_16 IDCT: uses SSE4.1/WASM SIMD128 or AArch64 NEON when compiled in
+	// and enabled via basisu_transcoder_init(use_simd_if_available), otherwise falls back to idct_4x4_scalar().
+	// Defined in basisu_xbc7_decoder.inl (single copy shared by transcoder and encoder).
+	void idct_4x4(const fixed16_16* pSrc, uint32_t src_stride, fixed16_16* pDst, uint32_t dst_stride);
+
+	// Dispatched bit-exact 4x4 fixed16_16 IDCT + weight quantization epilogue (matching idct_4x4_to_weights_scalar()).
+	// Defined in basisu_xbc7_decoder.inl (single copy shared by transcoder and encoder).
+	void idct_4x4_to_weights(const fixed16_16 pSrc[16], const int* pWeight_predictions,
+		uint32_t num_weight_bits, uint8_t pDst_weights[16]);
+
 	class dct2fx
 	{
 		enum { cMaxSize = 12 };
@@ -175,7 +223,7 @@ namespace xbc7 {
 			if ((rows < 2u) || (rows > cMaxSize) ||
 				(cols < 2u) || (cols > cMaxSize))
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return false;
 			}
 
@@ -194,12 +242,13 @@ namespace xbc7 {
 				for (uint32_t y = 0; y < m_cols; ++y)
 					m_c_row[v * m_cols + y] = table_entry(v, y, m_cols);
 
-#ifndef NDEBUG
+#if BASISU_DEBUG_CHECKS
 			// one-time sanity check (debug builds): hash the table entries of ALL
 			// legal sizes 2..12 against a golden constant. Any platform/compiler
 			// generating different bits trips this assert immediately.
 			static const bool s_tables_ok = check_tables();
-			assert(s_tables_ok && "dct2fx: table generation differs from golden hash");
+			BASIST_ASSERT(s_tables_ok && "dct2fx: table generation differs from golden hash");
+			BASISU_NOTE_UNUSED(s_tables_ok);
 #endif
 
 			return true;
@@ -226,7 +275,7 @@ namespace xbc7 {
 		void forward(const fx* pSrc, uint32_t src_stride,
 			fx* pDst, uint32_t dst_stride, fxvec& work) const
 		{
-			assert(m_rows && m_cols);
+			BASIST_ASSERT(m_rows && m_cols);
 			work.resize(m_rows * m_cols);
 			forward(pSrc, src_stride, pDst, dst_stride, &work[0]);
 		}
@@ -234,7 +283,7 @@ namespace xbc7 {
 		void forward(const fx* pSrc, uint32_t src_stride,
 			fx* pDst, uint32_t dst_stride, fx* pWork) const
 		{
-			assert(m_rows && m_cols);
+			BASIST_ASSERT(m_rows && m_cols);
 
 			if ((m_rows == 4u) && (m_cols == 4u))
 			{
@@ -276,7 +325,7 @@ namespace xbc7 {
 		void inverse(const fx* pSrc, uint32_t src_stride,
 			fx* pDst, uint32_t dst_stride, fxvec& work) const
 		{
-			assert(m_rows && m_cols);
+			BASIST_ASSERT(m_rows && m_cols);
 
 			if ((m_rows == 4u) && (m_cols == 4u))
 			{
@@ -328,7 +377,7 @@ namespace xbc7 {
 		void inverse_check(const fx* pSrc, uint32_t src_stride,
 			fx* pDst, uint32_t dst_stride, fxvec& work) const
 		{
-			assert(m_rows && m_cols);
+			BASIST_ASSERT(m_rows && m_cols);
 			work.resize(m_rows * m_cols);
 
 			const uint32_t m = m_rows, n = m_cols;
@@ -386,18 +435,7 @@ namespace xbc7 {
 		void inverse_4x4(const fx* pSrc, uint32_t src_stride,
 			fx* pDst, uint32_t dst_stride) const
 		{
-			fx t[16];
-			for (uint32_t v = 0; v < 4; ++v)          // vertical
-			{
-				const fx col[4] = { pSrc[v], pSrc[src_stride + v],
-									pSrc[2 * src_stride + v], pSrc[3 * src_stride + v] };
-				fx out[4];
-				dct4::inverse_ortho(col, out);
-				for (uint32_t x = 0; x < 4; ++x)
-					t[x * 4 + v] = out[x];
-			}
-			for (uint32_t x = 0; x < 4; ++x)          // horizontal
-				dct4::inverse_ortho(t + x * 4, pDst + x * dst_stride);
+			idct_4x4(pSrc, src_stride, pDst, dst_stride);
 		}
 
 		static fx table_entry(uint32_t u, uint32_t x, uint32_t n)
@@ -407,7 +445,7 @@ namespace xbc7 {
 			return fx::from_raw(dct_detail::q60_to_q16(a * c));
 		}
 
-#ifndef NDEBUG
+#if BASISU_DEBUG_CHECKS
 		static bool check_tables()   // FNV-1a, same constant the offline test bakes
 		{
 			uint64_t h = 1469598103934665603ull;
@@ -462,7 +500,7 @@ namespace xbc7 {
 	{
 		const uint32_t grid_width = 4, grid_height = 4;
 
-		assert(q > fixed16_16());
+		BASIST_ASSERT(q > fixed16_16());
 
 		dct_quant_tab[0] = 1;
 
@@ -485,7 +523,7 @@ namespace xbc7 {
 		{
 			for (uint32_t x = y ? y : 1; x < grid_width; x++)
 			{
-				assert(x || y);
+				BASIST_ASSERT(x || y);
 
 				fixed16_16 base = g_base_4x4_quant[x + y * 4];
 
@@ -612,7 +650,7 @@ namespace xbc7 {
 		case 3: return 1;
 		case 4: return 2;
 		default:
-			assert(0);
+			BASIST_ASSERT(0);
 			return 0;
 		}
 	}
@@ -640,7 +678,7 @@ namespace xbc7 {
 		if (!g_xbc7_dc_quant_per_weight_bits)
 			return XBC7_DC_QUANT;
 
-		assert((num_weight_bits >= 2) && (num_weight_bits <= 4));
+		BASIST_ASSERT((num_weight_bits >= 2) && (num_weight_bits <= 4));
 		return 1 << (6 - num_weight_bits);
 	}
 
@@ -670,7 +708,7 @@ namespace xbc7 {
 			for (uint32_t i = 0; i < 16; i++)
 			{
 				const int predicted_weight = pWeight_predictions ? pWeight_predictions[i] : 0;
-				assert((predicted_weight >= 0) && (predicted_weight <= 64));
+				BASIST_ASSERT((predicted_weight >= 0) && (predicted_weight <= 64));
 
 				orig_weights[i] = fx::from_int(
 					basist::bc7u::dequant_weight(log_blk.m_weights[plane_index][i], log_blk.m_weight_bits[plane_index]) - predicted_weight);
@@ -733,7 +771,7 @@ namespace xbc7 {
 			for (uint32_t i = 1; i < 16; i++)
 			{
 				const uint32_t dct_idx = g_zigzag4x4_xy[i][0] + (g_zigzag4x4_xy[i][1] * 4);
-				assert(dct_idx);
+				BASIST_ASSERT(dct_idx);
 
 				int ac_coeff = dct_coeffs[dct_idx];
 				if (!ac_coeff)
@@ -817,16 +855,8 @@ namespace xbc7 {
 				zig_idx++;
 			}
 
-			fx idct_weights[16];
-			m_dct.inverse(dct_weights, idct_weights, dct_work);
-
-			for (uint32_t i = 0; i < 16; i++)
-			{
-				const int pred = pWeight_predictions ? pWeight_predictions[i] : 0;
-				log_blk.m_weights[plane_index][i] = basist::bc7u::quant_weight(
-					basisu::clamp<int>((idct_weights[i] + fx::from_int(pred)).round_to_int(), 0, 64),
-					log_blk.m_weight_bits[plane_index]);
-			}
+			BASISU_NOTE_UNUSED(dct_work);
+			idct_4x4_to_weights(dct_weights, pWeight_predictions, log_blk.m_weight_bits[plane_index], log_blk.m_weights[plane_index]);
 
 			return true;
 		}
@@ -878,7 +908,7 @@ namespace xbc7 {
 			}
 			else
 			{
-				assert(!plane_index);
+				BASIST_ASSERT(!plane_index);
 
 				for (uint32_t i = 0; i < log_blk.m_num_partitions; i++)
 				{
@@ -929,7 +959,7 @@ namespace xbc7 {
 
 		int quantize_deadzone(fx d, int L, fx alpha, uint32_t x, uint32_t y) const
 		{
-			assert((x < BLOCK_WIDTH) && (y < BLOCK_HEIGHT));
+			BASIST_ASSERT((x < BLOCK_WIDTH) && (y < BLOCK_HEIGHT));
 
 			if (((x == 1) && (y == 0)) ||
 				((x == 0) && (y == 1)))
@@ -967,7 +997,7 @@ namespace xbc7 {
 
 		fx dequant_deadzone(int q, int L, fx alpha, uint32_t x, uint32_t y) const
 		{
-			assert((x < BLOCK_WIDTH) && (y < BLOCK_HEIGHT));
+			BASIST_ASSERT((x < BLOCK_WIDTH) && (y < BLOCK_HEIGHT));
 
 			if (((x == 1) && (y == 0)) ||
 				((x == 0) && (y == 1)))
@@ -1026,7 +1056,15 @@ namespace xbc7 {
 	inline constexpr uint8_t BLOB_STREAM_MAGIC_BEGIN = 0xB7;
 	inline constexpr uint8_t BLOB_STREAM_MAGIC_END = 0x6A;
 
-static inline uint32_t index_from_xy(uint32_t x, uint32_t y) { assert((x < 4) && (y < 4));  return x + y * 4; }
+	// The decoder's cap on the total decompressed size of a level's compressed blobs (its arena): 1 GiB. The
+	// blob reader's default, image_unpacker::init() and peek_num_stripes() all use it, so they must agree.
+	inline constexpr uint64_t XBC7_MAX_TOTAL_UNCOMP_BYTES = 1ULL << 30;
+
+	// Tiny-mip level markers (the level's first byte instead of BLOB_STREAM_MAGIC_BEGIN): the has_alpha bit rides in the marker.
+	inline constexpr uint8_t XBC7_TINY_MIP_MARKER_NO_ALPHA = 0xB8;
+	inline constexpr uint8_t XBC7_TINY_MIP_MARKER_ALPHA = 0xB9;
+
+static inline uint32_t index_from_xy(uint32_t x, uint32_t y) { BASIST_ASSERT((x < 4) && (y < 4));  return x + y * 4; }
 
 // XBC7 weight predictor candidates. The old plain-copy candidates
 // (left/up/left-diag/right-diag) are subsumed by the generic XY-delta block
@@ -1125,7 +1163,9 @@ inline constexpr xbc7_xy_delta g_xbc7_xy_deltas[NUM_XY_DELTAS] =
 		// predictor planes are unsigned by construction -- no sign emitted).
 		cBlobDCCoeffsSmall = 6, // 2/3-bit weight modes
 
-		cBlobDCCoeffsLarge = 7, // 4-bit weight modes
+		// Unused: every DC coefficient goes to cBlobDCCoeffsSmall. The encoder
+		// never writes it, and the decoder rejects a level that carries it.
+		cBlobDCCoeffsLarge = 7,
 
 		cBlobACCoeffs = 8,
 
@@ -1176,7 +1216,8 @@ inline constexpr xbc7_xy_delta g_xbc7_xy_deltas[NUM_XY_DELTAS] =
 		cBlobDPCMWeightResid3 = 24,
 		cBlobDPCMWeightResid4 = 25,
 
-		// Per-stripe seek table (present only when num_stripes > 1): for each
+		// Per-stripe seek table (present only when num_stripes > 1; the decoder
+		// rejects a single-stripe level that carries one): for each
 		// stripe, the start offset of its data in every per-stripe stream id
 		// 1..25 -- a BYTE offset for byte blobs, a BIT offset for the three
 		// bit blobs (coeff_signs, pbits, ep_raw). Lets the decoder seek each
@@ -1187,11 +1228,11 @@ inline constexpr xbc7_xy_delta g_xbc7_xy_deltas[NUM_XY_DELTAS] =
 		// decoder reconstructs absolute offsets with a running prefix sum.
 		cBlobStripeSeekTable = 26,
 
-		// 27..127 reserved for future streams (P-frame motion, temporal
-		// references, optional tables). IDs >= 128 are invalid (the blob
-		// container uses bit 7 as its compression flag).
-		//
-		// NOTE: IDs freeze permanently at the FIRST golden mint, not before.
+		// The format is frozen: ids 27..127 are not defined and are invalid,
+		// as are id 7 (cBlobDCCoeffsLarge) and a seek table in a single-stripe
+		// level. The decoder rejects a level that carries any of them. IDs
+		// >= 128 are invalid (the blob container uses bit 7 as its compression
+		// flag). Any format change needs a new format/variant, not new ids.
 		cBlobFirstUnused = 27
 	};
 
@@ -1274,7 +1315,7 @@ inline constexpr xbc7_xy_delta g_xbc7_xy_deltas[NUM_XY_DELTAS] =
 	// sides.
 	[[maybe_unused]] static void compute_stripe_ranges(uint32_t num_blocks_y, uint32_t num_stripes, basisu::vector<stripe_range>& stripes)
 	{
-		assert((num_stripes >= 1) && (num_stripes <= num_blocks_y));
+		BASIST_ASSERT((num_stripes >= 1) && (num_stripes <= num_blocks_y));
 
 		stripes.resize(num_stripes);
 
@@ -1289,14 +1330,14 @@ inline constexpr xbc7_xy_delta g_xbc7_xy_deltas[NUM_XY_DELTAS] =
 			cur_row += stripes[i].m_num_block_rows;
 		}
 
-		assert(cur_row == num_blocks_y);
+		BASIST_ASSERT(cur_row == num_blocks_y);
 	}
 
 
 	// eval_weight_predictor: reconstruct the 16 weight predictions for predictor
 	// (cand_index, amp_code) at block (bx,by). SHARED by the encoder (predictor
 	// search) and the decoder (reconstruction); DEFINED in
-	// basisu_xbc7_decode.cpp so both sides link a single copy. Returns false for
+	// basisu_xbc7_decoder.inl so both sides link a single copy. Returns false for
 	// an invalid / out-of-tile candidate.
 	bool eval_weight_predictor(
 		uint32_t cand_index, uint32_t amp_code,
@@ -1309,7 +1350,7 @@ inline constexpr xbc7_xy_delta g_xbc7_xy_deltas[NUM_XY_DELTAS] =
 	// Bounds-checked read-only byte view that the decoder takes as input (the
 	// decoder no longer accepts a uint8_vec -- it's a low-level API over a
 	// pointer+size). Unlike std::span it TRAPS on any access outside [0,size):
-	// assert() in debug, and a safe sentinel (the first byte, or 0 if empty) in
+	// BASIST_ASSERT() in debug, and a safe sentinel (the first byte, or 0 if empty) in
 	// all builds -- so a malformed stream or a decoder bug degrades to a
 	// controlled, reproducible value instead of reading bogus memory or crashing.
 	// The viewed buffer must outlive every decode call that uses the span.
@@ -1333,7 +1374,7 @@ inline constexpr xbc7_xy_delta g_xbc7_xy_deltas[NUM_XY_DELTAS] =
 		{
 			if (i < m_size)
 				return m_p[i];
-			assert(!"byte_span: index out of range");
+			BASIST_ASSERT(!"byte_span: index out of range");
 			return first();
 		}
 
@@ -1345,7 +1386,7 @@ inline constexpr xbc7_xy_delta g_xbc7_xy_deltas[NUM_XY_DELTAS] =
 		{
 			if ((offset <= m_size) && (len <= m_size - offset)) // len<=m_size-offset avoids overflow
 				return m_p + offset;
-			assert(!"byte_span: region out of bounds");
+			BASIST_ASSERT(!"byte_span: region out of bounds");
 			return m_p;
 		}
 	};
@@ -1365,12 +1406,19 @@ inline constexpr xbc7_xy_delta g_xbc7_xy_deltas[NUM_XY_DELTAS] =
 		uint32_t width_in_texels, uint32_t height_in_texels,
 		uint32_t dct_q, bool has_alpha, void* pData);
 
-	// block: fired once per decoded block. In unpack_image_threaded() it may be
-	// invoked CONCURRENTLY from multiple worker threads, but always for DISTINCT
-	// (bx,by) blocks (each stripe is a disjoint block-row range), and never in
-	// global raster order. Return false to abort the decode.
+	// block: fired once per decoded block, from decode_stripe(). It may be invoked
+	// CONCURRENTLY from multiple threads when the caller decodes distinct stripes
+	// in parallel: in the transcoder, basisu_lowlevel_xubc7_transcoder::transcode_slice()'s
+	// stripe phase (one astc_ldr_t::run_tasks() task per stripe, opt-in job pool).
+	// Concurrent calls are always for DISTINCT (bx,by) blocks (each stripe is a
+	// disjoint block-row range), and never in global raster order. Return false
+	// to abort the decode.
+	// stripe_index: the stripe the block belongs to (its block row's stripe), so
+	// the caller can keep per-stripe state; 0 for tiny-mip levels and for
+	// unstriped (1-stripe) levels. Concurrent calls only ever carry DISTINCT
+	// stripe indices.
 	typedef bool (*decode_block_callback_ptr)(
-		uint32_t bx, uint32_t by, const basist::bc7u::log_bc7_block& log_blk, void* pData);
+		uint32_t bx, uint32_t by, const basist::bc7u::log_bc7_block& log_blk, uint32_t stripe_index, void* pData);
 	// ------------------------------ decoder internals ------------------------------
 	// Tagged-blob reader (decoder side). Trivial queries are inline; the heavy
 	// init_internal() (Zstd) is defined in basisu_xbc7_decoder.inl.
@@ -1379,16 +1427,25 @@ inline constexpr xbc7_xy_delta g_xbc7_xy_deltas[NUM_XY_DELTAS] =
 	public:
 		blob_stream_reader() { clear(); }
 		void clear() { memset(m_ptrs, 0, sizeof(m_ptrs)); memset(m_sizes, 0, sizeof(m_sizes)); m_arena.clear(); }
-		bool init(const void* pData, size_t data_size, uint64_t max_total_uncomp = 1ULL << 30)
+		// pJob_pool: optional (nullptr = serial). With a pool of > 1 thread the Zstd blobs are decompressed in parallel (see init_internal()).
+		bool init(const void* pData, size_t data_size, uint64_t max_total_uncomp = XBC7_MAX_TOTAL_UNCOMP_BYTES, transcoder_job_pool* pJob_pool = nullptr)
 		{
-			if (!init_internal(pData, data_size, max_total_uncomp)) { clear(); return false; }
+			if (!init_internal(pData, data_size, max_total_uncomp, pJob_pool)) { clear(); return false; }
 			return true;
 		}
 		inline bool has(uint32_t id) const { return (id < BLOB_STREAM_MAX_IDS) && (m_sizes[id] != 0); }
 		inline uint32_t get_size(uint32_t id) const { return (id < BLOB_STREAM_MAX_IDS) ? m_sizes[id] : 0; }
 		inline const uint8_t* get_ptr(uint32_t id) const { return (id < BLOB_STREAM_MAX_IDS) ? m_ptrs[id] : nullptr; }
+
+		// One directory entry: data_ofs = offset of the stored bytes in the input; stored_size = 0 for a raw blob, else its Zstd frame size.
+		struct dir_entry { uint32_t id, uncomp_size, stored_size; uint64_t data_ofs; };
 	private:
-		bool init_internal(const void* pData, size_t data_size, uint64_t max_total_uncomp); // basisu_xbc7_decoder.inl
+		friend bool peek_num_stripes(const byte_span& comp, uint32_t& num_stripes);
+		// Pass 1 of init_internal() only: walk + validate the directory (no allocation, no decompression). entries must hold 255
+		// entries. On success get_size()/has() work, but get_ptr() does NOT (placeholders until pass 2): use entries[].data_ofs.
+		// Private: it clear()s the reader first, so only init_internal() and peek_num_stripes() (on its own local reader) call it.
+		bool parse_directory(const uint8_t* pBytes, size_t data_size, uint64_t max_total_uncomp, dir_entry* entries, uint32_t& num_blobs, uint64_t& total_arena); // basisu_xbc7_decoder.inl
+		bool init_internal(const void* pData, size_t data_size, uint64_t max_total_uncomp, transcoder_job_pool* pJob_pool); // basisu_xbc7_decoder.inl
 		const uint8_t* m_ptrs[BLOB_STREAM_MAX_IDS];
 		uint32_t m_sizes[BLOB_STREAM_MAX_IDS];
 		uint8_vec m_arena; // the single decoder allocation
@@ -1411,12 +1468,16 @@ inline constexpr xbc7_xy_delta g_xbc7_xy_deltas[NUM_XY_DELTAS] =
 	// Stateful XBC7 image decoder. init() does the one-time prep; each stripe is
 	// decoded by decode_stripe() (self-contained, safe to run concurrently across
 	// distinct stripes). Impl in basisu_xbc7_decoder.inl.
+	// init()'s pJob_pool is optional (nullptr, the default = serial): with a pool of > 1 thread
+	// (see transcoder_job_pool) the level's Zstd blobs are decompressed in parallel, with
+	// identical results. init() waits for all of its tasks before returning.
 	class image_unpacker
 	{
 	public:
 		bool init(const byte_span& comp,
 			decode_init_callback_ptr pInit_callback, void* pInit_callback_data,
-			decode_block_callback_ptr pBlock_callback, void* pBlock_callback_data);
+			decode_block_callback_ptr pBlock_callback, void* pBlock_callback_data,
+			transcoder_job_pool* pJob_pool = nullptr);
 		uint32_t get_num_stripes() const { return m_num_stripes; }
 		bool decode_stripe(uint32_t stripe_index);
 		bool decode_all();
@@ -1439,16 +1500,6 @@ inline constexpr xbc7_xy_delta g_xbc7_xy_deltas[NUM_XY_DELTAS] =
 		const uint8_t* m_tiny_blocks = nullptr;
 	};
 
-	// Caller-provided job spawner: replaces the encoder's job_pool so the threaded
-	// decode can live in the transcoder. spawn_job() schedules
-	// dec.decode_stripe(stripe_index) on the caller's own threads and must NOT
-	// block; the caller waits for all spawned jobs itself, then inspects results.
-	struct job_spawner
-	{
-		virtual ~job_spawner() {}
-		virtual void spawn_job(image_unpacker& dec, uint32_t stripe_index) = 0;
-	};
-
 	// ------------------------------- decoder API -------------------------------
 	// Single-threaded one-shot. Returns false on any malformed stream (total over
 	// hostile input). Either callback may be null. Requires zstd.
@@ -1456,12 +1507,17 @@ inline constexpr xbc7_xy_delta g_xbc7_xy_deltas[NUM_XY_DELTAS] =
 		decode_init_callback_ptr pInit_callback, void* pInit_callback_data,
 		decode_block_callback_ptr pBlock_callback, void* pBlock_callback_data);
 
-	// Threaded: caller owns `dec` (must outlive the spawned jobs). init + spawn one
-	// job per stripe via the spawner; returns false only on init failure and does
-	// NOT wait. Caller waits on its own pool, then inspects results.
-	bool unpack_image_threaded(image_unpacker& dec, const byte_span& comp, job_spawner& spawner,
-		decode_init_callback_ptr pInit_callback, void* pInit_callback_data,
-		decode_block_callback_ptr pBlock_callback, void* pBlock_callback_data);
+	// Cheap stripe count query (what image_unpacker::get_num_stripes() returns after init()): walks the blob
+	// directory and reads the header blob only (no arena allocation, no decompression of the other blobs).
+	// Validates the directory exactly like init(), and the header, stripe count, commands size, seek
+	// table size, the absence of never-read blobs (id 7, ids 27..127, a single-stripe seek table)
+	// and the read blobs' total size like init() (which runs this first, before its arena
+	// allocation); it doesn't decompress or check the other blobs' contents, so a level it
+	// accepts can still fail to decode. Tiny-mip levels: 1. Returns false (num_stripes = 0) if the level is
+	// invalid, or if zstd support is disabled (like init()). Total over hostile input (never asserts).
+	bool peek_num_stripes(const byte_span& comp, uint32_t& num_stripes);
 
 } // namespace xbc7
 } // namespace basist
+
+#endif // BASISD_SUPPORT_XUASTC

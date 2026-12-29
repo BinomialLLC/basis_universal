@@ -10,9 +10,13 @@
  * Emscripten example of using the single-file \c basisu_transcoder.cpp. Draws
  * a rotating textured quad with data from the in-line compressed textures.
  * \n
- * Compile using:
+ * Compile using (C++17 is required; these flags build without Zstd, see
+ * \c BASISD_SUPPORT_KTX2_ZSTD; to keep Zstd, remove
+ * \c -DBASISD_SUPPORT_KTX2_ZSTD=0, add \c -I../../../transcoder to \c CC_FLAGS,
+ * compile \c zstd/zstddeclib.c separately as C with
+ * \c emcc \c -c \c ../../../zstd/zstddeclib.c and link its object in):
  * \code
- *	export "CC_FLAGS=-std=c++11 -Wall -Wextra -Werror -Os -g0 -flto --llvm-lto 3 -fno-exceptions -fno-rtti -lGL -DNDEBUG=1"
+ *	export "CC_FLAGS=-std=c++17 -DBASISD_SUPPORT_KTX2_ZSTD=0 -Wall -Wextra -Werror -Os -g0 -flto --llvm-lto 3 -fno-exceptions -fno-rtti -lGL -DNDEBUG=1"
  *	export "EM_FLAGS=-s ENVIRONMENT=web -s WASM=1 --shell-file shell.html --closure 1"
  *	emcc $CC_FLAGS $EM_FLAGS -o out.html emscripten.cpp
  * \endcode
@@ -21,7 +25,7 @@
  * size):
  * \code
  *	emcc $CC_FLAGS $EM_FLAGS -o out.html ../basisu_transcoder.cpp emscripten.cpp
- * \encode
+ * \endcode
  * To determine the WebAssembly size without the transcoder comment the \c
  * basisu_transcoder.cpp include (which stubs the texture creation).
  * \n
@@ -357,7 +361,7 @@ static GLenum toGlType(transcoder_texture_format const type) {
  * \todo reuse the decode buffer (the first mips level should be able to contain the rest)
  */
 bool upload(EMSCRIPTEN_WEBGL_CONTEXT_HANDLE const ctx, GLuint const name, const uint8_t* const data, size_t const size) {
-	basisu_transcoder_init();
+	basisu_transcoder_init(true);
 	if (!globalCodebook) {
 		 globalCodebook = new etc1_global_selector_codebook(g_global_selector_cb_size, g_global_selector_cb);
 	}

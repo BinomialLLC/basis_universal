@@ -40,11 +40,49 @@ set_target_properties(deblock_d3d11 PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY_RELEASE        "${_BIN_DIR}"
     RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${_BIN_DIR}"
     RUNTIME_OUTPUT_DIRECTORY_MINSIZEREL     "${_BIN_DIR}"
+    # Debug builds are named deblock_d3d11D (like every Basis Universal Debug executable); other configurations keep deblock_d3d11.
+    DEBUG_POSTFIX                           "D"
     # Visual Studio: debugger working directory = bin/ (written into the .vcxproj.user).
     VS_DEBUGGER_WORKING_DIRECTORY           "${_BIN_DIR}")
 
 if (MSVC)
     target_compile_definitions(deblock_d3d11 PRIVATE _CRT_SECURE_NO_WARNINGS)
+    if (CMAKE_C_COMPILER_ID STREQUAL "Clang" OR CMAKE_CXX_COMPILER_ID STREQUAL "Clang" OR
+        CMAKE_C_COMPILER_ID STREQUAL "IntelLLVM" OR CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
+        if (MSVC_CXX_ARCHITECTURE_ID MATCHES "^ARM64EC$" OR MSVC_C_ARCHITECTURE_ID MATCHES "^ARM64EC$" OR
+            CMAKE_GENERATOR_PLATFORM MATCHES "^ARM64EC$" OR
+            CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64EC|arm64ec)$" OR
+            CMAKE_CXX_COMPILER_TARGET MATCHES "^(arm64ec|ARM64EC)" OR
+            CMAKE_C_COMPILER_TARGET MATCHES "^(arm64ec|ARM64EC)")
+            target_compile_definitions(deblock_d3d11 PRIVATE ZSTD_NO_INTRINSICS DYNAMIC_BMI2=0)
+        endif()
+        if (CMAKE_C_COMPILER_ID STREQUAL "IntelLLVM")
+            target_compile_options(deblock_d3d11 PRIVATE $<$<COMPILE_LANGUAGE:C>:/fp:precise> $<$<COMPILE_LANGUAGE:C>:/clang:-ffp-contract=off> $<$<COMPILE_LANGUAGE:C>:/clang:-fno-math-errno>)
+        elseif (CMAKE_C_COMPILER_ID STREQUAL "Clang")
+            target_compile_options(deblock_d3d11 PRIVATE $<$<COMPILE_LANGUAGE:C>:/clang:-ffp-contract=off> $<$<COMPILE_LANGUAGE:C>:/clang:-fno-math-errno>)
+        endif()
+        if (CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
+            target_compile_options(deblock_d3d11 PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/fp:precise> $<$<COMPILE_LANGUAGE:CXX>:/clang:-ffp-contract=off> $<$<COMPILE_LANGUAGE:CXX>:/clang:-fno-math-errno>)
+        elseif (CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+            target_compile_options(deblock_d3d11 PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/clang:-ffp-contract=off> $<$<COMPILE_LANGUAGE:CXX>:/clang:-fno-math-errno>)
+        endif()
+    endif()
+else()
+    # The transcoder must be compiled with -fno-strict-aliasing (MSVC never assumes strict aliasing).
+    target_compile_options(deblock_d3d11 PRIVATE -fno-strict-aliasing)
+    if (CMAKE_C_COMPILER_ID STREQUAL "IntelLLVM")
+        target_compile_options(deblock_d3d11 PRIVATE $<$<COMPILE_LANGUAGE:C>:-fp-model=precise>)
+    endif()
+    if (CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
+        target_compile_options(deblock_d3d11 PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fp-model=precise>)
+    endif()
+    target_compile_options(deblock_d3d11 PRIVATE -ffp-contract=off -fno-math-errno)
+    if (CMAKE_C_COMPILER_ID STREQUAL "GNU")
+        target_compile_options(deblock_d3d11 PRIVATE $<$<COMPILE_LANGUAGE:C>:-fno-trapping-math>)
+    endif()
+    if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        target_compile_options(deblock_d3d11 PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-trapping-math>)
+    endif()
 endif()
 
 # The single deblock.hlsl lives in bin/ (the debugger working directory); the program

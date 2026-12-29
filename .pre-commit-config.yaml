@@ -3,8 +3,9 @@ default_language_version:
 
 exclude: |
   (?x)^(
-    CODE_OF_CONDUCT.md
-  )
+    contrib/single_file_transcoder/basisu_transcoder\.cpp|
+    working_files/.*
+  )$
 
 repos:
   - repo: local
@@ -14,3 +15,9 @@ repos:
         language: python
         entry: python .github/workflows/file_format.py
         types_or: [text]
+      - id: cmd-help-sync
+        name: cmd-help-sync
+        language: python
+        entry: python cmd_help/process.py --check
+        files: ^(cmd_help/.*|basisu(_pack|_unpack|_image)?_tool_help\.h)$
+        pass_filenames: false

@@ -1,0 +1,614 @@
+@@SHORT_BEGIN
+Packs images into standard GPU texture files (.ktx2, .dds, .ktx, .astc), one
+format per file (no transcoding). For universal textures, use basisu instead.
+Project & wiki: https://github.com/BinomialLLC/basis_universal/wiki
+
+Quick start:
+  basisu_pack -format BC7 -mipmap albedo.png             # Write albedo.ktx2
+  basisu_pack -format BC5 -normal_map -mipmap -output_file n.dds normals.png
+  basisu_pack -format ASTC_6x6 -mipmap -output_file a.ktx2 albedo.png
+  basisu_pack -format ASTC_8x8 -output_file rock.astc rock.png
+  basisu_pack -format ETC2_RGB -mipmap -output_file stone.ktx stone.png
+  basisu_pack -format ETC2_RGBA -cubemap -mipmap -output_file env.ktx2
+    px.png nx.png py.png ny.png pz.png nz.png
+  basisu_pack -format BC6H -output_file sky.dds sky.exr  # HDR (.exr/.hdr)
+  basisu_pack -format RGBA8 -output_file ui.dds ui.png   # Uncompressed
+
+Output formats (-format <name>, any case; default: BC7; ASTC_4x4 for .astc):
+  Desktop:      BC1 BC2 BC3 BC4 BC5 BC7, BC6H (HDR unsigned)
+  Mobile:       ASTC_4x4 .. ASTC_12x12 (14 LDR sizes), ASTC_HDR_4x4/6x6,
+                ETC1 ETC2_RGB ETC2_RGBA EAC_R11 EAC_RG11,
+                PVRTC1_RGB PVRTC1_RGBA (power-of-2 dims)
+  Uncompressed: RGBA8 BGRA8 R8 RG8 R5G6B5 B5G6R5 A1R5G5B5 A4R4G4B4 R4G4B4A4,
+                RGBA16F RGB16F RGBA32F RGB32F RGB9E5 (HDR)
+
+Core options (accept -opt or --opt; all inputs become ONE texture):
+  -format <name>       Select GPU format (alias -dds_format; see -help formats)
+  -output_file <path>  Set output path (.ktx2/.dds/.ktx/.astc; -out_file)
+  -output_path <dir>   Set output dir for default filename (-out_path)
+  -container <type>    Set container: ktx2 (default), dds, ktx, astc
+                       (shorthands: -ktx2 / -dds / -ktx / -astc)
+  -file <path>         Specify input image (optional prefix; @listfile OK)
+  -alpha_file <path>   Specify separate alpha image (LDR only, paired in order)
+  -srgb / -linear      Set colorspace & label (default: sRGB for LDR; -ts/-tl)
+  -normal_map          Set -linear + no ASTC deblocking (alias -texture)
+  -weights <r g b a>   Set RGBA weights 1-256 (ASTC LDR, -bc7e_scalar -linear)
+  -mipmap              Generate mipmaps (see -help mipmap for filters/resize)
+  -y_flip              Flip source images vertically before packing
+  -tex_type <type>     Set type: 2d, 2darray, cubemap (-cubemap / -tex_array)
+  -effort <0-10>       Set speed vs. quality for ASTC LDR/HDR (0=fast, 10=slow)
+  -quality <1-100>     Set ASTC_HDR_6x6 RDO quality vs. size (Zstd/Deflate)
+  -lrdo <0-100>        Set ASTC LDR lossy RDO for smaller Zstd/Deflate (0=off)
+  -stats / -unpack_png Print decoded PSNR metrics / save decoded PNG/EXR
+  -debug / -verbose    Print resolved settings & progress / -debug + -stats
+  -quiet               Print only warnings and errors (-no_status_output)
+  -max_threads <N>     Limit total threads (-no_multithreading disables)
+  -version             Print version and exit
+@@SHORT_END
+
+@@TOPIC general | Intro, inputs, texture types, colorspace, stats, threading | options,core,io,color,srgb,linear,stats,misc
+Turns images into standard GPU texture files (.ktx2, .dds, .ktx, .astc), each
+holding one GPU format (BC, ASTC, ETC, PVRTC1, or uncompressed), ready to load
+with no transcoding. For small universal textures that transcode on the user's
+device, use basisu instead. Guide: the "basisu_pack Command Line Tool" page at
+https://github.com/BinomialLLC/basis_universal/wiki
+
+Usually only -format, -mipmap, -output_file, and -linear or -normal_map
+(for textures that aren't color) are needed. Every other option has a good
+default: change it only for a specific reason.
+All inputs (.png .jpg .tga .qoi .webp .exr .hdr .dds) become ONE texture file.
+Options shared with basisu work the same way here.
+(For output formats, -output_file, -output_path, and container options, see
+-help formats.)
+
+Color or data (pick one; later presets override earlier ones):
+
+ -srgb (default): color textures (photos, albedo, UI). Alias: -photo.
+
+ -linear: non-color data (roughness, masks, heights, AO); values are plain
+  numbers and every channel counts equally.
+
+ -normal_map (alias -texture): normal maps (-linear plus no ASTC deblocking;
+  see -help astc). BC5 and EAC_RG11 store only X,Y; your shader rebuilds Z.
+
+ What these presets change: the file's sRGB / UNORM (linear) label, whether
+ mipmaps and -resample filter in linear light (sRGB) or on raw values
+ (linear), and the default -weights. Most encoders ignore them otherwise;
+ -bc7e_scalar, ASTC LDR, and ASTC HDR 4x4 (default encoder) also tune their
+ error metric to them. Give -weights (see -help astc) AFTER these presets.
+
+ -out_srgb / -out_linear: override only the file's sRGB/UNORM label (texels
+  never change). Default follows -srgb/-linear. Formats with an sRGB label:
+  BC1 BC2 BC3 BC7 RGBA8 BGRA8 ETC2_RGB ETC2_RGBA, ASTC LDR, PVRTC1, and ETC1
+  in .ktx2 only (-out_srgb errors for others). HDR formats are always linear.
+
+ -ts / -tl: aliases of -srgb / -linear.
+
+Inputs:
+
+ <file> ..., -file <file>: the source images, in order (array layers or cube
+  faces). @<file.txt>: read input file names from a text file, one name
+  per line, in ASCII, UTF-8, or UTF-16 with a byte order mark.
+
+ -alpha_file <file>: use this image's brightness (grayscale) as the alpha of
+  the input in the same position (1st -alpha_file -> 1st input, and so on).
+  LDR formats only: an error with an HDR -format (HDR has no alpha).
+
+ -multifile_printf <pattern> -multifile_num <N> [-multifile_first <I>]: add
+  N numbered files, e.g. -multifile_printf "frame%02u.png" -multifile_num 3
+  adds frame00.png frame01.png frame02.png. -multifile_first: the first
+  number (default 0).
+
+Texture type (-tex_type <2d|2darray|cubemap>):
+
+ 2d (default): a plain texture from one input (several inputs still become
+  array layers).
+
+ -tex_type 2darray (same as -tex_array or -texarray): a texture array, one
+  layer per input, in order.
+
+ -tex_type cubemap (same as -cubemap): 6 inputs per cube, in +X -X +Y -Y +Z
+  -Z order. Cubemap arrays work too: 6 x N inputs make N cubes (12 inputs =
+  an array of 2 cubemaps); .ktx2, .ktx and .dds all store them.
+
+ Limits (clear errors otherwise): every input must be the same size;
+  cubemap faces must be square; a cubemap needs a multiple of 6 inputs.
+  -resample can make inputs match.
+
+Checking quality:
+
+ -stats (alias -image_stats): decode every packed mip, layer, and face with
+  basisu's decoders and compare against the prepared source (after resizing,
+  mipmapping, and swizzling, isolating encoder error). Prints per-channel
+  max/mean/RMS/PSNR (higher PSNR = closer to source) plus average/worst level
+  summary. ASTC LDR uses its encoded profile; HDR is measured in half-float
+  and log2 space. -no_stats disables it.
+
+ -fast_metrics / -no_fast_metrics: force the bitwise-exact optimized/SIMD LDR
+  PSNR metrics path on (-fast_metrics, enabled by default) or off
+  (-no_fast_metrics, original reference oracle).
+
+ -verify_fast_metrics: run both the reference oracle and fast LDR PSNR metrics
+  and fail on any mismatch (LDR only; ignored for HDR; requires -stats and
+  prints a warning if -stats is not set).
+
+ -unpack_png: also save each decoded image for visual inspection as
+  <output base>_unpacked_level_<L>_face_<F>_layer_<NNNN>.png (.exr for HDR).
+  Works with or without -stats. (To unpack existing files, use basisu_unpack.)
+
+ -no_zstd_stats (alias -no_size_stats): skip the post-write Zstd
+  compressibility & bits/texel size summary (always skipped with -quiet).
+
+Other:
+
+ -quiet (alias -no_status_output): print only warnings and errors.
+ -debug: print all resolved settings (with their source options) and per-step
+  progress. Handy when a result isn't what you expect.
+ -verbose: -debug plus -stats.
+
+ -max_threads <N>: use at most N threads (default: all CPU threads).
+ -no_multithreading (aliases -no_threading, -no_threads): use one thread.
+ -no_simd (alias -no_sse): disable all optional SIMD (SSE/AVX2/NEON/WASM
+  SIMD) code paths in both the encoder and the transcoder.
+
+ -help [topic|all] (or -h, --help, -?, -help_all): show short help, a single
+  topic, or the complete reference manual (also -help-all / --help-all).
+ -version: print the version and exit.
+
+basisu's options that pick its own .basis/.ktx2 formats or modes (-etc1s,
+-uastc, -uastc_rdo_*, -xuastc_ldr_6x6 and the like, -hdr_4x4, -q, ...)
+are rejected here: pick the format with -format.
+
+@@TOPIC formats | Output formats, containers (.ktx2/.dds/.ktx/.astc), sizes | format,container,containers,ktx2,dds,ktx,sizes,pvrtc,pvrtc1,uncompressed
+Output format, -format <name> (any case; default BC7; ASTC_4x4 for .astc):
+  Desktop:      BC1 BC2 BC3 BC4 BC5 BC7, BC6H (HDR, unsigned)
+  Mobile:       ASTC_4x4 ASTC_5x4 ASTC_5x5 ASTC_6x5 ASTC_6x6 ASTC_8x5
+                ASTC_8x6 ASTC_10x5 ASTC_10x6 ASTC_8x8 ASTC_10x8 ASTC_10x10
+                ASTC_12x10 ASTC_12x12 (LDR), ASTC_HDR_4x4 ASTC_HDR_6x6
+                ETC1 ETC2_RGB ETC2_RGBA EAC_R11 EAC_RG11
+                PVRTC1_RGB PVRTC1_RGBA (power-of-2 dims; see Sizes below)
+  Uncompressed: RGBA8 BGRA8 R8 RG8 R5G6B5 B5G6R5 A1R5G5B5 A4R4G4B4 R4G4B4A4,
+                RGBA16F RGB16F (half), RGBA32F RGB32F (float), RGB9E5 (HDR)
+  Aliases: -dds_format = -format; A8B8G8R8 = RGBA8, A8R8G8B8 = BGRA8,
+           R8G8 = RG8, RGB565 = R5G6B5, BGR565 = B5G6R5, RGBA4444 = R4G4B4A4.
+  16-bit bit order: B5G6R5 puts B in the top bits; R4G4B4A4 puts R in the top
+  bits and A in the bottom (KTX1 GL_RGBA/4_4_4_4; allowed in .ktx2); A4R4G4B4
+  keeps A in the top bits (KTX1 BGRA/4_4_4_4_REV).
+
+Output file:
+
+ -output_file <path> (alias -out_file): the file to write. Its extension
+  (.ktx2 .ktx .dds .astc) picks the container; any other extension gets .ktx2
+  data. Default: the first input's name with the container's extension
+  (.ktx2 unless -container says otherwise), in the current directory.
+
+ -output_path <dir> (alias -out_path): the directory for that default name
+  (ignored with -output_file: put the directory in its path instead).
+
+ -container <ktx2|dds|ktx|astc> (or -ktx2, -dds, -ktx, -astc): the file type,
+  when the extension doesn't say. If -format is omitted with .astc, defaults
+  to ASTC_4x4 (with a warning). Which formats each one holds:
+    ktx2  everything except A4R4G4B4 and RGB9E5 (the default container)
+    dds   everything except ASTC, ETC/EAC, PVRTC1 and RGB16F (B5G6R5 and
+          R4G4B4A4 are stored losslessly as R5G6B5 and A4R4G4B4 bits)
+    ktx   (KTX1) everything (B5G6R5 is stored as R5G6B5 bits)
+    astc  ASTC only; one .astc file per image: <base>.astc for a single
+          image, else <base>_face_<F>_layer_<NNNN>.astc, and with mipmaps
+          <base>_level_<L>_face_<F>_layer_<NNNN>.astc
+  (pvr is reserved for the PVR v3 container, which isn't implemented yet.)
+
+ -ktx2_no_zstandard: don't Zstandard-compress .ktx2 files. Compression is on
+  by default and lossless (the GPU data is unchanged); use this only if your
+  loader can't read Zstandard-compressed .ktx2 files.
+
+ -ktx2_zstandard_level <1-22>: Zstandard level (default 6; higher = a bit
+  smaller file, slower to write; loading speed is about the same).
+
+Sizes:
+  Any width and height works; block formats round partial blocks up. Some
+  D3D devices need BC textures to be multiples of 4: use
+  -ensure_divisible_by_4_resize (or _replicate; see -help mipmap) if yours do.
+  PVRTC1: width and height must each be a power of 2, but they may differ
+  (256x128 is fine; some old or software decoders want square textures, so
+  the tool prints a note). Levels smaller than 8x8 are stored at the
+  format's 8x8 minimum.
+
+Formats with no encoder settings:
+- PVRTC1 (-format PVRTC1_RGB or -format PVRTC1_RGBA): real-time encoder, no
+  settings; low/medium quality.
+
+- Uncompressed (-format RGBA8, RGBA16F, ...): no settings.
+
+Encoder settings, per format. The defaults are good and rarely need changing.
+Block formats have a fixed size, so these trade encoding time for quality
+(only ASTC HDR 6x6's -quality/-lambda and ASTC LDR's -lrdo change the size
+after Zstandard (.ktx2) or Deflate/Zstandard compression).
+See per-codec topics: -help bc, -help etc, -help astc, -help hdr.
+
+@@TOPIC mipmap | Mipmaps, resampling, div-by-4 alignment, swizzle, alpha | mip,mipmaps,prep,resample,resize,div4,swizzle,alpha,normal
+Mipmaps (smaller copies of the image, used when it's seen from far away):
+
+ -mipmap: generate mipmaps down to 1x1. Most 3D textures want this; without
+  it the file has one level. The rest are rarely needed:
+
+ -mip_clamp (the default): where the filter reaches past an edge, repeat the
+  edge pixels (right for UI, decals, sprites, photos).
+ -mip_wrap: for tiling textures: read from the opposite edge instead. The
+  last of -mip_clamp/-mip_wrap wins. Also used by
+  -ensure_divisible_by_4_resize.
+
+ -mip_smallest <N>: end the chain at the first level whose larger side is N
+  or less (that level is kept). Default 1 = down to 1x1. E.g. 256x256 with
+  -mip_smallest 4: 7 levels, the last one 4x4.
+
+ -mip_filter <name> (LDR only): the shrinking filter (default kaiser): box,
+  tent, bell, b-spline, mitchell, blackman, lanczos3, lanczos4, lanczos6,
+  lanczos12, kaiser, gaussian, catmullrom, quadratic_interp,
+  quadratic_approx, quadratic_mix. Case sensitive; an unknown name is an
+  error, even without -mipmap.
+
+ -mip_scale <s>: the filter's width, 0.000125-4: lower = sharper mipmaps,
+  higher = blurrier (default 1).
+
+ -mip_srgb / -mip_linear (LDR only): filter in linear light (decode sRGB,
+  filter, re-encode: right for color) or the stored values directly.
+  Default: follows -srgb/-linear; these override that, wherever they appear.
+
+ -mip_renorm (LDR only): normal maps (also see -normal_map in -help general):
+  after each level is filtered, treat each pixel's RGB as a vector and make
+  it unit length again (alpha untouched). Averaging shortens normals, which
+  flattens lighting on distant mipmaps. With a swizzle, the swizzled RGB is
+  renormalized (warns).
+
+ -mip_fast (default) / -mip_slow: make each level by shrinking the previous
+  (next larger) level, which is faster; or make every level from the
+  full-size image: slower, slightly better (filtering errors don't add up;
+  with HDR's box filter they differ only for odd sizes).
+
+ HDR formats always use a box filter: each pixel is the plain average of the
+  pixels it covers, in linear float. -mip_filter, -mip_srgb/-mip_linear and
+  -mip_renorm don't apply; -mip_scale, -mip_fast/-mip_slow, -mip_smallest and
+  -mip_clamp/-mip_wrap do (they only matter with -mip_scale above 1).
+
+ The -mip_* options only affect mipmaps, never -resample/-resample_factor.
+  One exception: with -ensure_divisible_by_4_resize, every resampling pass
+  (the resize, and -resample/-resample_factor) follows -mip_clamp/-mip_wrap.
+
+Image prep (done to every input before mipmaps and encoding):
+
+ -resample <w> <h>: resize every input to exactly w x h pixels (each
+  1-16384), e.g. to make the size a power of 2 (for a multiple of 4, see
+  -ensure_divisible_by_4_resize).
+  Uses -resample_filter (default tent), with the edges clamped (but see
+  -ensure_divisible_by_4_resize); LDR images
+  are filtered in linear light or on plain values, per -srgb/-linear. HDR
+  images always use tent. With -renorm, normals are made unit length
+  afterwards. Resizes only the top level, so it can't be used with a .dds
+  input that has its own mipmaps. One "Resampled source image ..." line per
+  image says what was done (hidden by -quiet). If -ensure_divisible_by_4_*
+  then changes the size, that image's one line is "Resized ...",
+  "Resampled and padded ...", or "Resampled and point-resampled ..." instead.
+
+ -resample_factor <f>: resize by a factor instead, 0.00125-100, e.g. 0.5 =
+  half size (sizes round up).
+
+ -resample_filter <name>: the filter for -resample/-resample_factor and
+  -ensure_divisible_by_4_resize, default tent (bilinear when enlarging). The
+  same names as -mip_filter, case sensitive; an unknown name is an error, even
+  when nothing is resampled. box gives older versions' LDR output (they always
+  used box, which just repeats pixels when enlarging), except with -renorm or
+  a swizzle. HDR images always use tent (any other filter is ignored with a
+  warning, once per output file).
+
+ -resample_filter_scale <s>: the resample filter's width, 0.000125-4: lower
+  = sharper, higher = blurrier (default 1). Also used for HDR. A width too
+  small for the resize falls back to 1 with a warning.
+
+ -ensure_divisible_by_4_replicate: pad each input to multiple-of-4 dimensions
+  by duplicating right/bottom edge pixels (e.g. 61x37 -> 64x40; output keeps
+  the padded size). Needed on D3D10/11/12 devices where BC top mips must be
+  divisible by 4 (UnalignedBlockTexturesSupported = FALSE):
+  https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_feature_data_d3d12_options8
+  Order: -y_flip, then -resample, then padding (right/bottom of stored rows),
+  so the image starts at texel (0,0) with V=0 at its first row (bottom row
+  with -y_flip). Not for tiling textures (use -ensure_divisible_by_4_resize
+  -mip_wrap) or cubemaps (breaks face seams; author cubemaps square /
+  power-of-2).
+
+ -ensure_divisible_by_4_resize: resample each input up to the next multiple of
+  4 per side (61x37 -> 64x40), stretching the whole image slightly (small
+  images stretch the most: 5 -> 8 is +60%). Uses -resample_filter (default
+  tent; HDR always uses tent) and -resample_filter_scale; edges follow
+  -mip_clamp/-mip_wrap (clamped by default; use -mip_wrap for tiling
+  textures). With -renorm, normals are made unit length afterwards. Combined
+  with -resample/-resample_factor, runs as one pass straight to the rounded-up
+  size (following -mip_wrap even if already divisible by 4).
+
+ -ensure_divisible_by_4_point: enlarge each input to multiple-of-4 size via
+  nearest-neighbor point sampling (61x37 -> 64x40, no blur or ringing, LDR and
+  HDR). Matches basisu_image's -ensure_divisible_by_4_point texel-for-texel.
+  Independent of -resample_filter, -resample_filter_scale, and -mip_wrap.
+
+ Note: Only one -ensure_divisible_by_4_* option may be given (all off by
+ default). Already-divisible images are untouched; sides rounding to the same
+ value become square (61x62 -> 64x64). Pre-mipmapped .dds inputs can't be
+ padded/resized and warn if not divisible by 4.
+
+Orientation, channels & alpha:
+
+ -y_flip: flip the images upside down, for loaders/APIs that expect the
+  bottom row first (e.g. OpenGL-style texture origin at the bottom-left).
+  .ktx2 files record it with the KTXorientation key "ru" (cubemaps get no
+  key and a warning: KTX2 requires "rd" for them).
+
+ -swizzle <xyzw>: rearrange or copy channels. The 4 letters, each r, g, b or
+  a, say which input channel goes into output R, G, B and A. E.g. bgra swaps
+  red and blue; rgbr copies red into alpha. (0 1 2 3 also mean r g b a:
+  they are channel numbers, not constant values.) Default rgba.
+
+ -separate_rg_to_color_alpha: same as -swizzle rrrg: red goes to R, G and B,
+  green goes to alpha. For two-channel normal maps stored in BC3, BC7 or
+  ETC2_RGBA (X in the color, Y in alpha). Ignored with a warning for 2-channel
+  RG formats (BC5, EAC_RG11, R8G8/RG8), keeping original R and G directly to
+  preserve both channels; last-one-wins with -swizzle (use -swizzle to
+  override).
+
+ -renorm: normal maps (also see -normal_map in -help general): make every
+  input normal (RGB = XYZ) unit length (fixes maps whose vectors aren't quite
+  length 1; also applies to the mip levels of a .dds input). It runs once,
+  after -resample, -resample_factor or -ensure_divisible_by_4_* (at the final
+  size) and before -swizzle. Normals more than about 8% off unit length are
+  fixed.
+
+ -no_alpha: ignore the inputs' alpha: every pixel is treated as fully opaque
+  (alpha 255). Use it when a file has an alpha channel you don't want.
+
+ -force_alpha: treat the inputs as having alpha even if every pixel is
+  opaque, and override -no_alpha. Formats with alpha always store it, so
+  only basisu's ASTC LDR encoder notices (it then encodes alpha too).
+
+@@TOPIC bc | BC1-BC5 and BC7 encoders (-bc1_quality, -bc7f, -bc7e_scalar) | bc1,bc2,bc3,bc4,bc5,bc7,bc7f,bc7e,bc7e_scalar
+BC1-BC5 and BC7 encoder settings (for BC6H HDR, see -help hdr):
+
+- BC1, BC2, BC3 (-format BC1, -format BC2 or -format BC3):
+  -bc1_quality <0-2>: how hard to refine the color: 0 = fastest, 1 =
+   default, 2 = best and slowest. (BC2/BC3 alpha has no setting.)
+
+- BC4, BC5 (-format BC4 or -format BC5): no settings.
+
+- BC7 (-format BC7): two encoders; picking a level also picks its encoder.
+
+  -bc7f (default; alias -dds_bc7f): the fast encoder.
+   -bc7f_level <0-2> (alias -dds_bc7f_level): 0 = fastest, 1 = default,
+    2 = slowest and best.
+
+  -bc7e_scalar (aliases -bc7e, -dds_bc7e, -dds_bc7e_scalar): slower, higher
+   quality. Uses perceptual error with -srgb (default; ignores -weights), or
+   linear error with -linear (uses -weights; see -help astc). Override only
+   the file header label with -out_srgb / -out_linear.
+   -bc7e_scalar_level <0-6> (aliases -bc7e_level, -dds_bc7e_scalar_level,
+    -dds_bc7e_level): 0 = fastest, 6 = slowest (default 2).
+
+  -bc7_exact_opaque_alpha: (bc7f and bc7e_scalar) every fully opaque 4x4
+   block decodes to alpha 255 exactly (without it some pixels decode to
+   254), at a slight cost in RGB quality.
+
+  -bc7f_flags <hex>: experts only: bc7f's exact flag bits
+   (bc7f::cPackBC7Flag* in the source); overrides -bc7f_level.
+
+@@TOPIC etc | ETC1, ETC2, and EAC encoder options (-etc2_hq, -etc_fast) | etc1,etc2,eac
+ETC1, ETC2, and EAC encoder settings:
+
+- ETC1, ETC2, EAC (-format ETC1, ETC2_RGB, ETC2_RGBA, EAC_R11 or EAC_RG11):
+  real-time encoders. ETC1 has no settings.
+
+  -etc2_hq <0|1>: ETC2 color (ETC2_RGB, and ETC2_RGBA's color): 1 (default)
+   = the higher quality, slower search; 0 = faster.
+  -eac_hq <0|1>: EAC (ETC2_RGBA's alpha, EAC_R11, EAC_RG11): 1 (default) =
+   search all 16 EAC tables; 0 = faster, 4 tables only.
+  -etc_fast: same as -etc2_hq 0 -eac_hq 0 (fastest, slightly lower quality).
+
+  -etc2_no_full: ETC2 color uses plain ETC1 blocks only (none of ETC2's
+   extra planar, T and H block types): lower quality, but the color part
+   decodes on ETC1-only hardware too.
+
+  ETC1 .ktx files are always UNORM (GL has no sRGB ETC1 format); use .ktx2
+  or ETC2_RGB for an sRGB label.
+
+@@TOPIC astc | ASTC LDR 4x4-12x12 (-effort, -lrdo, deblocking, -astc_rt) | astc_ldr,xuastc,lrdo,deblocking,weights
+ASTC LDR encoder settings (for ASTC HDR 4x4/6x6, see -help hdr):
+
+- ASTC LDR (-format ASTC_4x4, ASTC_6x6, ... any size up to ASTC_12x12):
+  basisu's ASTC encoder.
+
+  -effort <0-10>: encoding speed vs. quality (default 3; higher = slower and
+   better quality; 10 is extremely slow).
+
+  -lrdo <0-100>: the LZ-RDO level for plain ASTC (default 0 = off): trades
+   a little quality for files that get smaller after Zstandard (.ktx2) or
+   your own Deflate/Zstandard compression; higher = smaller, lower quality.
+   Works in every container. Ignored (with a warning) with -astc_rt.
+   In .ktx2 output with default deblocking, values above 20 also enable
+   deblocking on 8x5-8x8 blocks (see Deblocking below).
+
+  -srgb/-linear also pick the ASTC decode profile the blocks are made for
+   (it should match how your app samples the texture); an -out_srgb/
+   -out_linear label that disagrees with it gets a warning.
+  .ktx2 output with alpha is marked RGBA in the DFD like basisu's (channel id
+   3, non-standard: ktx validate rejects it), so basisu's transcoder knows
+   the file has alpha (BC5/EAC RG11 transcodes then default to R,A).
+
+  -weights <r g b a> (aliases -xuastc_weights, -xuastc_ldr_weights): how much
+   each channel's error counts, 1-256 each. Default 9 11 1 11 with -srgb,
+   1 1 1 1 with -linear/-normal_map (give -weights after them). Also used by
+   -bc7e_scalar with -linear.
+
+  -xs / -xp: never use subset blocks (a block split into 2-3 color regions)
+   / RGB dual-plane blocks (one channel gets its own weights): faster
+   encoding, lower quality. -xsu / -xpu: allow them again (the default).
+
+  Deblocking: perceptual post-decode smoothing to hide block edges, applied by
+   basisu's transcoder or the sample GPU shaders (wiki: Shader and In-Loop
+   Deblocking). SCD = extra encoder passes that reduce block-edge visibility.
+   For .ktx2 output, the default is -xuastc_deblocking_largest (matching
+   basisu) and writes a DeblockFilterID key. For .astc and .ktx (KTX1), no
+   key is written so deblocking defaults to OFF; pass
+   -xuastc_deblocking_largest or -xuastc_deblocking_all explicitly if your
+   renderer applies the filter itself.
+
+   -xuastc_deblocking_largest: SCD + filter on 10x8 and larger, plus 8x5, 8x6,
+    10x5, 10x6, and 8x8 when -lrdo is above 20 (default for .ktx2).
+   -xuastc_no_deblocking: no SCD, no filter, no key (as -normal_map).
+   -xuastc_deblocking_all: SCD + filter on every block size (overblurs
+    small blocks).
+   -xuastc_deblocking_scd_no_filtering: SCD only, no filter, no key.
+   -xuastc_deblocking_no_scd_filtering_largest: no SCD; only mark the
+    .ktx2 file for filtering (10x8 and larger; no effect on .astc/.ktx).
+   -xuastc_deblocking_no_scd_filtering_all: the same, every block size.
+   -xuastc_deblocking_num_passes <2-256>: SCD passes (default: set by
+    -effort).
+
+  Sharpening & experimental passes:
+  -xuastc_sharpen <0-10>: linear-luminance unsharp-mask sharpening before
+   encoding, to offset the softening of large blocks (higher = sharper, more
+   artifacts; default off, API default 1.5, CLI requires amount; 0 or
+   -xuastc_no_sharpen disables).
+  -xuastc_sharpen_sigma <0.1-16>: Gaussian blur sigma in pixels for
+   -xuastc_sharpen (default 1.5).
+  -xuastc_blurring / -xuastc_no_blurring: experimental: also try slightly
+   blurred blocks (much slower; mostly helps at higher -effort). Default off.
+  -xuastc_heavy_subset_usage / -xuastc_no_heavy_subset_usage: experimental:
+   try subset blocks harder (much slower; little effect on standard ASTC).
+   Default off.
+
+  Internal encoder (experts; default -xuastc_use_auto_comp = astcg):
+   -xuastc_use_basisu, -xuastc_use_astcf, -xuastc_use_astcg,
+   -xuastc_use_astcf_astcg (astcf+astcg, no basisu),
+   -xuastc_use_auto_basisu_astcf (legacy auto: basisu/astcf, no astcg),
+   -xuastc_merge_astcf, -xuastc_merge_astcg, -xuastc_merge_all (try multiple
+   encoders, keep the best block; on plain ASTC at LRDO 0 with SCD off, any
+   astcg mode uses full 2D ASTC LDR without whole-image merging, watchdog on
+   by default; astcg is deterministic per CPU SIMD ISA and across thread
+   counts).
+  -xuastc_no_self_validate: skip the encoder's internal decode check of its
+   intermediate XUASTC data (same output, a little faster).
+  Every -xuastc_* option also has a -xuastc_ldr_* spelling.
+
+- Real-time ASTC 4x4 (-astc_rt; ASTC_4x4 only):
+  -astc_rt: use the real-time ASTC 4x4 encoder (built on bc7f) instead:
+   faster, somewhat lower quality; it ignores the options above and always
+   encodes for the linear ASTC decode profile; an sRGB file keeps its sRGB
+   label (a slight difference; a warning says so).
+   -astc_rt_bc7f_flags <hex>: experts only: its exact bc7f flag bits
+    (implies -astc_rt).
+
+@@TOPIC hdr | HDR upconversion, BC6H, ASTC HDR 4x4 & 6x6 encoder options | bc6h,astc_hdr,hdr4x4,hdr6x6,exr
+HDR formats (BC6H, ASTC_HDR_*, RGBA16F, RGB16F, RGBA32F, RGB32F, RGB9E5):
+
+  Inputs: .exr, .hdr, half/float .dds, or ordinary (LDR) images, which are
+  converted to HDR: decoded from sRGB to linear light and multiplied by 100
+  (white becomes 100 nits). An 8-bit .dds can't be converted (save it as .png
+  first); a half/float .dds needs an HDR format.
+
+ -hdr_ldr_upconversion_nit_multiplier <f>: how bright LDR white becomes, in
+  nits (default 100; 80-100 is typical).
+
+ -hdr_ldr_no_srgb_to_linear (alias -hdr_ldr_upconversion_no_srgb_to_linear):
+  skip the sRGB decode (the value becomes v/255 x the multiplier). Use it if
+  your LDR inputs are already linear.
+
+ -hdr_ldr_upconversion_black_bias <0-1>: replace exact-zero channel values
+  with this tiny value (in 8-bit units) before converting, since ASTC HDR
+  handles exact zeros poorly; it still rounds back to 0 in 8 bits. Default 0
+  (off); only used with the sRGB decode.
+
+  Limits: alpha is always 1.0; negative, NaN and infinite values become 0;
+  textures brighter than 65216 are scaled down to fit (.ktx2 stores the scale
+  in its KTXmapRange key; for other containers the tool prints it).
+
+- BC6H (-format BC6H; HDR): a real-time encoder. For the first two options
+  below, higher values are slower and give better quality.
+
+  -bc6h_2subset_pats <0-32>: how many of BC6H's 32 two-region partition
+   patterns (ways to split a 4x4 block into two color groups) to try on
+   complex blocks (default 1; 0 = never split a block).
+
+  -bc6h_diff_modes <0-9>: for two-region blocks, how many delta-coded
+   endpoint modes (they store the colors more precisely) to try: 0 = none,
+   1-3 = 2 (default 2), 4-8 = 4, 9 = all 9.
+
+  -bc6h_no_hq_ls: one-region blocks: one endpoint refinement pass instead
+   of two (faster).
+
+  -bc6h_brute_force_w4: one-region blocks: try all 16 weights per pixel
+   instead of the quicker projection (slower).
+
+- ASTC HDR 4x4 (-format ASTC_HDR_4x4): basisu's UASTC HDR 4x4 encoder.
+
+  -effort <0-10>: speed vs. quality; when given, it replaces -uastc_level.
+  -uastc_level <0-4>: the encoder's own level (default 1; 3 = slowest
+   practical, 4 = exhaustive).
+
+  -hdr_favor_astc: the encoder normally balances ASTC and BC6H quality (it
+   also feeds basisu's BC6H transcoding); this favors ASTC, which is all
+   basisu_pack writes: slightly better quality.
+  -hdr_uber_mode: try more weight variations (slower, slightly better).
+  -hdr_ultra_quant: search harder for endpoint values (slower).
+
+  -astc_hdr_4x4_encoder <lib|rt>: lib = the encoder above (default); rt =
+   the transcoder's real-time ASTC HDR 4x4 encoder (faster, slightly lower
+   quality), which has its own settings (experts):
+   -astc_hdr_rt_ls_passes <0-16>: endpoint refinement passes (default 2).
+   -astc_hdr_rt_log_bias <f>: error metric's log bias (default 1.0).
+   -astc_hdr_rt_weights <r g b>: error weight per channel (default 2 3 1).
+   -astc_hdr_rt_no_refine: don't try the neighboring weight values.
+   -astc_hdr_rt_full_submode: try every endpoint submode (slower; no
+    measurable gain).
+
+- ASTC HDR 6x6 (-format ASTC_HDR_6x6): basisu's ASTC HDR 6x6 encoder.
+
+  -effort <0-10>: speed vs. quality; when given, it replaces -hdr_6x6_level
+   and -hdr_6x6_comp_levels.
+
+  -quality <1-100>: trade quality for a smaller .ktx2 (Zstandard) file;
+   lower = smaller file, lower quality. Sets -lambda (and wins over it).
+   Default: no tradeoff. (Only this format uses -quality; the GPU data size
+   never changes.)
+
+  -lambda <f>: the low-level version of -quality (0 = off, the default;
+   try 100-20000; higher = smaller file, lower quality).
+
+  -rec_2020: the input's colors are BT.2020 (wider gamut), not BT.709; also
+   recorded in the .ktx2 file.
+
+  Low-level (experts):
+   -hdr_6x6_level <0-12>: encoder speed vs. quality (default 2; > 10 very
+    slow).
+   -hdr_6x6_comp_levels <lo> <hi>: per-block level (0-4) for typical blocks
+    and hardest blocks.
+   -hdr_6x6_extra_pats / -hdr_6x6_brute_force_pats: search more partition
+    patterns (slower).
+   -hdr_6x6_jnd <f>: pick a cheaper block when error is below this "just
+    noticeable difference" threshold (e.g. 0.75; used with -quality/-lambda).
+   -hdr_6x6_no_gaussian: skip retrying very complex blocks on a blurred copy.
+   -hdr_6x6_gaussian1 <f> / -hdr_6x6_gaussian2 <f>: blur strength for those
+    two passes (defaults 1.45 and 1.83).
+
+@@TOPIC examples | Full command-line examples for common formats & containers | ex
+Examples:
+  basisu_pack -format ASTC_8x8 -output_file rock.astc rock.png
+  basisu_pack -format ETC2_RGB -mipmap -output_file stone.ktx stone.png
+  basisu_pack -format BC7 -mipmap albedo.png          # Writes albedo.ktx2
+  basisu_pack -format BC5 -normal_map -mipmap -output_file normals.dds
+    normals.png
+  basisu_pack -format ASTC_6x6 -mipmap -output_file albedo.ktx2 albedo.png
+  basisu_pack -format BC6H -output_file sky.dds sky.exr
+  basisu_pack -format ETC2_RGBA -cubemap -mipmap -output_file env.ktx2
+    px.png nx.png py.png ny.png pz.png nz.png
+  basisu_pack -format BC7 -tex_array -mipmap -output_file tiles.ktx2
+    tile0.png tile1.png tile2.png
+  basisu_pack -format ASTC_6x6 -effort 4 -lrdo 40 -mipmap
+    -output_file wall.ktx2 wall.png
+  basisu_pack -format RGBA8 -output_file ui.dds ui.png
+  basisu_pack -format BC7 -stats -unpack_png -output_file check.ktx2
+    albedo.png

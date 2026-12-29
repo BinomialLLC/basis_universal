@@ -1,6 +1,14 @@
 // basisu_uastc_enc.cpp
 // Copyright (C) 2019-2026 Binomial LLC. All Rights Reserved.
 //
+// WARNING (BC1 hint0/hint1 forward & backward compatibility):
+// compute_bc1_hints() dual-verifies bc1_hint0 and bc1_hint1 against BOTH the v3.0 basist::encode_bc1()
+// transcoder AND the frozen v2.50.0 oracle in basisu_uastc_legacy_bc1.inl so newly emitted UASTC LDR 4x4
+// files remain high-quality on both shipped v2.50.0/older transcoders and v3.0 transcoders.
+// Once v3.0 ships, emitted hint0/hint1 bits are validated against v2.50.0 and v3.0: any future changes to
+// hint computation or to basist::encode_bc1()'s cEncodeBC1UseSelectors (hint1) path MUST be verified in a
+// full 2x2 matrix against both legacy (v2.50.0/v3.0) files and legacy transcoders to prevent regressions.
+//
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -16,7 +24,7 @@
 #include "basisu_gpu_texture.h"
 #include "basisu_bc7enc.h"
 
-#ifdef _DEBUG
+#if BASISU_DEBUG_CHECKS
 // When BASISU_VALIDATE_UASTC_ENC is 1, we pack and unpack to/from UASTC and ASTC, then validate that each codec returns the exact same results. This is slower.
 #define BASISU_VALIDATE_UASTC_ENC 1
 #endif
@@ -34,7 +42,7 @@ namespace basisu
 	{
 		if (!condition)
 		{
-			fprintf(stderr, "basisu_uastc_enc: Internal validation failed on line %u!\n", line);
+			fprintf(stderr, "basisu_uastc_enc: Internal validation failed on line %i!\n", line);
 		}
 	}
 
@@ -80,6 +88,13 @@ namespace basisu
 
 		static uint16_t pack_unscaled_color(uint32_t r, uint32_t g, uint32_t b) { return static_cast<uint16_t>(b | (g << 5U) | (r << 11U)); }
 	};
+
+#include "basisu_uastc_legacy_bc1.inl"
+
+	void uastc_enc_init()
+	{
+		uastc_legacy_bc1::init();
+	}
 
 #define UASTC_WRITE_MODE_DESCS 0
 
@@ -203,7 +218,7 @@ namespace basisu
 			break;
 		}
 
-#ifdef _DEBUG
+#if BASISU_DEBUG_CHECKS
 		uint32_t part_seed = 0;
 		switch (result.m_uastc_mode)
 		{
@@ -270,7 +285,7 @@ namespace basisu
 			{
 				const uint32_t anchor_index = pSubset_anchor_indices[subset_index];
 
-#ifdef _DEBUG
+#if BASISU_DEBUG_CHECKS
 				if (subsets >= 2)
 				{
 					for (uint32_t i = 0; i < 16; i++)
@@ -296,7 +311,7 @@ namespace basisu
 					{
 						const uint32_t part_index = pPartition_pattern[i];
 
-#ifdef _DEBUG
+#if BASISU_DEBUG_CHECKS
 						if (subsets >= 2)
 						{
 							assert(part_index == (uint32_t)astc_compute_texel_partition(part_seed, i & 3, i >> 2, 0, subsets, true));
@@ -1369,7 +1384,7 @@ namespace basisu
 			{
 				const uint8_t* pPartition = &g_bc7_3_astc2_patterns2[common_pattern][0];
 
-#ifdef _DEBUG
+#if BASISU_DEBUG_CHECKS
 				const uint32_t astc_pattern = g_bc7_3_astc2_common_partitions[common_pattern].m_astc2;
 				const uint32_t bc7_pattern = g_bc7_3_astc2_common_partitions[common_pattern].m_bc73;
 				const uint32_t common_pattern_k = g_bc7_3_astc2_common_partitions[common_pattern].k;
@@ -1423,7 +1438,7 @@ namespace basisu
 				for (uint32_t x = 0; x < 4; x++)
 				{
 					const uint32_t astc_part = bc7_convert_partition_index_3_to_2(g_bc7_partition3[16 * bc7_pattern + x + y * 4], common_pattern_k);
-#ifdef _DEBUG					
+#if BASISU_DEBUG_CHECKS					
 					assert((int)astc_part == astc_compute_texel_partition(astc_pattern, x, y, 0, 2, true));
 #endif					
 
@@ -1583,7 +1598,7 @@ namespace basisu
 			}
 		}
 
-#ifdef _DEBUG
+#if BASISU_DEBUG_CHECKS
 		for (uint32_t i = 0; i < max_parts - 1; i++)
 		{
 			assert(part_error[i] <= part_error[i + 1]);
@@ -1648,7 +1663,7 @@ namespace basisu
 			last_common_pattern = estimate_partition_list_size;
 			use_part_list = true;
 
-#ifdef _DEBUG
+#if BASISU_DEBUG_CHECKS
 			assert(parts[0] == estimate_partition2(4, 4, g_bc7_weights2, (const color_rgba(*)[4])pBlock, weights));
 #endif
 		}
@@ -2547,9 +2562,9 @@ namespace basisu
 			return;
 
 		color_rgba tblock_bc1[4][4];
-		dxt1_block tbc1_block[8];
-		basist::encode_bc1(tbc1_block, (const uint8_t*)&decoded_uastc_block[0][0], 0);
-		unpack_block(texture_format::cBC1, tbc1_block, &tblock_bc1[0][0], false);
+		dxt1_block tbc1_block;
+		basist::encode_bc1(&tbc1_block, (const uint8_t*)&decoded_uastc_block[0][0], 0);
+		unpack_block(texture_format::cBC1, &tbc1_block, &tblock_bc1[0][0], false);
 
 		color_rgba tblock_hint0_bc1[4][4];
 		color_rgba tblock_hint1_bc1[4][4];
@@ -2619,12 +2634,44 @@ namespace basisu
 
 		const float err_thresh0 = 1.075f;
 		const float err_thresh1 = 1.075f;
-		
-		if ((g_uastc_mode_has_bc1_hint0[best_mode]) && (t_err_hint0 <= t_err * err_thresh0))
-			bc1_hint0 = true;
 
-		if ((g_uastc_mode_has_bc1_hint1[best_mode]) && (t_err_hint1 <= t_err * err_thresh1))
-			bc1_hint1 = true;
+		const bool want_hint0 = (g_uastc_mode_has_bc1_hint0[best_mode]) && (t_err_hint0 <= t_err * err_thresh0);
+		const bool want_hint1 = (g_uastc_mode_has_bc1_hint1[best_mode]) && (t_err_hint1 <= t_err * err_thresh1);
+
+		if (want_hint0 || want_hint1)
+		{
+			color_rgba tblock_bc1_legacy[4][4];
+			dxt1_block tbc1_block_legacy;
+			uastc_legacy_bc1::encode_bc1(&tbc1_block_legacy, (const uint8_t*)&decoded_uastc_block[0][0], 0);
+			unpack_block(texture_format::cBC1, &tbc1_block_legacy, &tblock_bc1_legacy[0][0], false);
+
+			uint64_t total_t_err_legacy = 0;
+			for (uint32_t y = 0; y < 4; y++)
+				for (uint32_t x = 0; x < 4; x++)
+					total_t_err_legacy += color_distance(perceptual, block[y][x], tblock_bc1_legacy[y][x], false);
+
+			const float t_err_legacy = sqrtf((float)total_t_err_legacy);
+
+			if (want_hint0 && (t_err_hint0 <= t_err_legacy * err_thresh0))
+				bc1_hint0 = true;
+
+			if (want_hint1)
+			{
+				color_rgba tblock_hint1_bc1_legacy[4][4];
+				uastc_legacy_bc1::transcode_uastc_to_bc1_hint1(ublock, (const color32 (*)[4])decoded_uastc_block, &b, false);
+				unpack_block(texture_format::cBC1, &b, &tblock_hint1_bc1_legacy[0][0], false);
+
+				uint64_t total_hint1_err_legacy = 0;
+				for (uint32_t y = 0; y < 4; y++)
+					for (uint32_t x = 0; x < 4; x++)
+						total_hint1_err_legacy += color_distance(perceptual, block[y][x], tblock_hint1_bc1_legacy[y][x], false);
+
+				const float t_err_hint1_legacy = sqrtf((float)total_hint1_err_legacy);
+
+				if (t_err_hint1_legacy <= t_err_legacy * err_thresh1)
+					bc1_hint1 = true;
+			}
+		}
 	}
 
 	struct ycbcr
@@ -3889,7 +3936,7 @@ namespace basisu
 
 			// Divide by 16*4 to compute RMS error
 			const float cur_ms_err = (float)cur_err * (1.0f / 64.0f);
-			const float cur_rms_err = sqrt(cur_ms_err);
+			const float cur_rms_err = sqrtf(cur_ms_err);
 
 			const uint32_t first_sel_bit = g_uastc_mode_selector_bits[block_mode][0];
 			const uint32_t total_sel_bits = g_uastc_mode_selector_bits[block_mode][1];
@@ -4110,6 +4157,9 @@ namespace basisu
 		assert(params.m_max_allowed_rms_increase_ratio > 1.0f);
 		assert(params.m_lz_dict_size > 0);
 		assert(params.m_lambda > 0.0f);
+		// Debug-only: the smooth-block scale divides by this; 0 gives 0/0 = NaN on solid blocks, which silently skips their RDO.
+		// basis_compressor clamps it to [.01, 65536]; only a direct uastc_rdo() caller could pass 0.
+		BASISU_ASSERT(params.m_max_smooth_block_std_dev > 0.0f);
 
 		uint32_t total_skipped = 0, total_modified = 0, total_refined = 0, total_smooth = 0;
 
@@ -4119,9 +4169,32 @@ namespace basisu
 
 		bool status = false;
 
-		if ((!pJob_pool) || (total_jobs <= 1) || (blocks_per_job <= 8))
+		if ((total_jobs <= 1) || (blocks_per_job <= 8))
 		{
 			status = uastc_rdo_blocks(0, num_blocks, pBlocks, pBlock_pixels, params, flags, total_skipped, total_refined, total_modified, total_smooth);
+		}
+		else if ((!pJob_pool) || (pJob_pool->get_total_threads() <= 1))
+		{
+			// Execute the exact same fixed-chunk boundaries serially so single-threaded / 1T / WASI /
+			// basis_parallel_compress runs match multi-threaded runs bit-for-bit.
+			bool all_succeeded = true;
+
+			for (uint32_t block_index_iter = 0; block_index_iter < num_blocks; block_index_iter += blocks_per_job)
+			{
+				const uint32_t first_index = block_index_iter;
+				const uint32_t last_index = minimum<uint32_t>(num_blocks, block_index_iter + blocks_per_job);
+
+				uint32_t job_skipped = 0, job_modified = 0, job_refined = 0, job_smooth = 0;
+				const bool chunk_status = uastc_rdo_blocks(first_index, last_index, pBlocks, pBlock_pixels, params, flags, job_skipped, job_refined, job_modified, job_smooth);
+
+				all_succeeded = all_succeeded && chunk_status;
+				total_skipped += job_skipped;
+				total_modified += job_modified;
+				total_refined += job_refined;
+				total_smooth += job_smooth;
+			}
+
+			status = all_succeeded;
 		}
 		else
 		{

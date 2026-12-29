@@ -12,8 +12,17 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#elif defined(_MSC_VER)
+#pragma fp_contract(off)
+#elif defined(__GNUC__)
+#pragma GCC optimize("fp-contract=off")
+#endif
+
 #include "basisu_resampler.h"
 #include "basisu_resampler_filters.h"
+#include <cmath>
 
 #define RESAMPLER_DEBUG 0
 
@@ -26,49 +35,64 @@ namespace basisu
 		return v;
 	}
 
-	// Float to int cast with truncation.
-	static inline int cast_to_int(Resample_Real i)
-	{
-		return (int)i;
-	}
-
 	// Ensure that the contributing source sample is within bounds. If not, reflect, clamp, or wrap.
 	int Resampler::reflect(const int j, const int src_x, const Boundary_Op boundary_op)
 	{
-		int n;
+		if (src_x <= 1)
+			return 0;
 
-		if (j < 0)
+		const int64_t j64 = (int64_t)j;
+		const int64_t sx64 = (int64_t)src_x;
+		int64_t n;
+
+		if (j64 < 0)
 		{
 			if (boundary_op == BOUNDARY_REFLECT)
 			{
-				n = -j;
+				n = -j64;
 
-				if (n >= src_x)
-					n = src_x - 1;
+				if (n >= sx64)
+					n = sx64 - 1;
 			}
 			else if (boundary_op == BOUNDARY_WRAP)
-				n = posmod(j, src_x);
+			{
+				n = j64 % sx64;
+				if (n < 0)
+					n += sx64;
+			}
 			else
 				n = 0;
 		}
-		else if (j >= src_x)
+		else if (j64 >= sx64)
 		{
 			if (boundary_op == BOUNDARY_REFLECT)
 			{
-				n = (src_x - j) + (src_x - 1);
+				n = (sx64 - j64) + (sx64 - 1);
 
 				if (n < 0)
 					n = 0;
 			}
 			else if (boundary_op == BOUNDARY_WRAP)
-				n = posmod(j, src_x);
+			{
+				n = j64 % sx64;
+				if (n < 0)
+					n += sx64;
+			}
 			else
-				n = src_x - 1;
+				n = sx64 - 1;
 		}
 		else
-			n = j;
+			n = j64;
 
-		return n;
+		return (int)n;
+	}
+
+	static inline bool safe_floor_ceil_to_int(double v, int& out)
+	{
+		if (!std::isfinite(v) || (v < -1e8) || (v > 1e8))
+			return false;
+		out = (int)v;
+		return true;
 	}
 
 	// The make_clist() method generates, for all destination samples,
@@ -80,6 +104,16 @@ namespace basisu
 		Resample_Real filter_scale,
 		Resample_Real src_ofs)
 	{
+		if ((src_x <= 0) || (src_x > BASISU_RESAMPLER_MAX_DIMENSION) ||
+			(dst_x <= 0) || (dst_x > BASISU_RESAMPLER_MAX_DIMENSION) ||
+			!Pfilter ||
+			!std::isfinite(filter_support) || (filter_support < 0.0f) ||
+			!std::isfinite(filter_scale) || (filter_scale <= 0.0f) ||
+			!std::isfinite(src_ofs))
+		{
+			return NULL;
+		}
+
 		struct Contrib_Bounds
 		{
 			// The center of the range in DISCRETE coordinates (pixel center = 0.0f).
@@ -87,7 +121,8 @@ namespace basisu
 			int left, right;
 		};
 
-		int i, j, k, n, left, right;
+		int i, j, n, left, right;
+		uint32_t k;
 		Resample_Real total_weight;
 		Resample_Real xscale, center, half_width, weight;
 		Contrib_List* Pcontrib;
@@ -95,59 +130,95 @@ namespace basisu
 		Contrib* Pcpool_next;
 		Contrib_Bounds* Pcontrib_bounds;
 
-		if ((Pcontrib = (Contrib_List*)calloc(dst_x, sizeof(Contrib_List))) == NULL)
+		const Resample_Real oo_filter_scale = 1.0f / filter_scale;
+		if (!std::isfinite(oo_filter_scale))
 			return NULL;
 
-		Pcontrib_bounds = (Contrib_Bounds*)calloc(dst_x, sizeof(Contrib_Bounds));
+		if ((Pcontrib = (Contrib_List*)calloc((size_t)dst_x, sizeof(Contrib_List))) == NULL)
+			return NULL;
+
+		Pcontrib_bounds = (Contrib_Bounds*)calloc((size_t)dst_x, sizeof(Contrib_Bounds));
 		if (!Pcontrib_bounds)
 		{
 			free(Pcontrib);
 			return (NULL);
 		}
 
-		const Resample_Real oo_filter_scale = 1.0f / filter_scale;
-
 		const Resample_Real NUDGE = 0.5f;
 		xscale = dst_x / (Resample_Real)src_x;
+		const uint64_t MAX_TOTAL_CONTRIBS = (sizeof(size_t) >= 8) ? (64ULL * 1024ULL * 1024ULL) : (8ULL * 1024ULL * 1024ULL);
 
 		if (xscale < 1.0f)
 		{
-			int total;
-			(void)total;
-
 			// Handle case when there are fewer destination samples than source samples (downsampling/minification).
 
 			// stretched half width of filter
 			half_width = (filter_support / xscale) * filter_scale;
+			if (!std::isfinite(half_width))
+			{
+				free(Pcontrib);
+				free(Pcontrib_bounds);
+				return NULL;
+			}
 
 			// Find the range of source sample(s) that will contribute to each destination sample.
 
-			for (i = 0, n = 0; i < dst_x; i++)
+			uint64_t total_contribs = 0;
+			uint64_t max_span = 0;
+			for (i = 0; i < dst_x; i++)
 			{
 				// Convert from discrete to continuous coordinates, scale, then convert back to discrete.
 				center = ((Resample_Real)i + NUDGE) / xscale;
 				center -= NUDGE;
 				center += src_ofs;
 
-				left = cast_to_int((Resample_Real)floor(center - half_width));
-				right = cast_to_int((Resample_Real)ceil(center + half_width));
+				if (!safe_floor_ceil_to_int(floor((double)(Resample_Real)(center - half_width)), left) ||
+					!safe_floor_ceil_to_int(ceil((double)(Resample_Real)(center + half_width)), right) ||
+					(right < left))
+				{
+					free(Pcontrib);
+					free(Pcontrib_bounds);
+					return NULL;
+				}
 
 				Pcontrib_bounds[i].center = center;
 				Pcontrib_bounds[i].left = left;
 				Pcontrib_bounds[i].right = right;
 
-				n += (right - left + 1);
+				const uint64_t span = (uint64_t)((int64_t)right - (int64_t)left + 1);
+				if (span > max_span)
+					max_span = span;
+				total_contribs += span;
+				if (total_contribs > MAX_TOTAL_CONTRIBS)
+				{
+					free(Pcontrib);
+					free(Pcontrib_bounds);
+					return NULL;
+				}
 			}
 
 			// Allocate memory for contributors.
 
-			if ((n == 0) || ((Pcpool = (Contrib*)calloc(n, sizeof(Contrib))) == NULL))
+			if ((total_contribs == 0) || ((Pcpool = (Contrib*)calloc((size_t)total_contribs, sizeof(Contrib))) == NULL))
 			{
 				free(Pcontrib);
 				free(Pcontrib_bounds);
 				return NULL;
 			}
-			total = n;
+
+			Resample_Real stack_raw[256];
+			Resample_Real* Praw_weights = stack_raw;
+			if (max_span > (uint64_t)BASISU_ARRAY_SIZE(stack_raw))
+			{
+				Praw_weights = (Resample_Real*)malloc((size_t)max_span * sizeof(Resample_Real));
+				if (!Praw_weights)
+				{
+					free(Pcpool);
+					free(Pcontrib);
+					free(Pcontrib_bounds);
+					return NULL;
+				}
+			}
 
 			Pcpool_next = Pcpool;
 
@@ -155,7 +226,7 @@ namespace basisu
 
 			for (i = 0; i < dst_x; i++)
 			{
-				int max_k = -1;
+				int64_t max_k = -1;
 				Resample_Real max_w = -1e+20f;
 
 				center = Pcontrib_bounds[i].center;
@@ -164,14 +235,37 @@ namespace basisu
 
 				Pcontrib[i].n = 0;
 				Pcontrib[i].p = Pcpool_next;
-				Pcpool_next += (right - left + 1);
-				assert((Pcpool_next - Pcpool) <= total);
+				const uint32_t max_taps_i = (uint32_t)((int64_t)right - (int64_t)left + 1);
+				Pcpool_next += (size_t)max_taps_i;
+				assert((uint64_t)(Pcpool_next - Pcpool) <= total_contribs);
 
 				total_weight = 0;
 
 				for (j = left; j <= right; j++)
-					total_weight += (*Pfilter)((center - (Resample_Real)j) * xscale * oo_filter_scale);
+				{
+					const Resample_Real raw_w = (*Pfilter)(((center - (Resample_Real)j) * xscale) * oo_filter_scale);
+					Praw_weights[(size_t)((int64_t)j - (int64_t)left)] = raw_w;
+					total_weight += raw_w;
+				}
+				if (!(total_weight > 0.0f) || !std::isfinite(total_weight))
+				{
+					if (Praw_weights != stack_raw)
+						free(Praw_weights);
+					free(Pcpool);
+					free(Pcontrib);
+					free(Pcontrib_bounds);
+					return NULL;
+				}
 				const Resample_Real norm = static_cast<Resample_Real>(1.0f / total_weight);
+				if (!std::isfinite(norm))
+				{
+					if (Praw_weights != stack_raw)
+						free(Praw_weights);
+					free(Pcpool);
+					free(Pcontrib);
+					free(Pcontrib_bounds);
+					return NULL;
+				}
 
 				total_weight = 0;
 
@@ -181,7 +275,16 @@ namespace basisu
 
 				for (j = left; j <= right; j++)
 				{
-					weight = (*Pfilter)((center - (Resample_Real)j) * xscale * oo_filter_scale) * norm;
+					weight = Praw_weights[(size_t)((int64_t)j - (int64_t)left)] * norm;
+					if (!std::isfinite(weight))
+					{
+						if (Praw_weights != stack_raw)
+							free(Praw_weights);
+						free(Pcpool);
+						free(Pcontrib);
+						free(Pcontrib_bounds);
+						return NULL;
+					}
 					if (weight == 0.0f)
 						continue;
 
@@ -193,7 +296,17 @@ namespace basisu
 
 					// Increment the number of source samples which contribute to the current destination sample.
 
-					k = Pcontrib[i].n++;
+					k = Pcontrib[i].n;
+					if ((k >= max_taps_i) || ((uint64_t)(Pcontrib[i].p - Pcpool) + (uint64_t)k >= total_contribs))
+					{
+						if (Praw_weights != stack_raw)
+							free(Praw_weights);
+						free(Pcpool);
+						free(Pcontrib);
+						free(Pcontrib_bounds);
+						return NULL;
+					}
+					Pcontrib[i].n = k + 1;
 
 					Pcontrib[i].p[k].pixel = (unsigned short)n; /* store src sample number */
 					Pcontrib[i].p[k].weight = weight;           /* store src sample weight */
@@ -203,7 +316,7 @@ namespace basisu
 					if (weight > max_w)
 					{
 						max_w = weight;
-						max_k = k;
+						max_k = (int64_t)k;
 					}
 				}
 
@@ -211,10 +324,11 @@ namespace basisu
 				printf("\n\n");
 #endif
 
-				//assert(Pcontrib[i].n);
-				//assert(max_k != -1);
-				if ((max_k == -1) || (Pcontrib[i].n == 0))
+				// No source sample got a non-zero weight. Return NULL so Resampler reports STATUS_OUT_OF_MEMORY cleanly.
+				if ((max_k < 0) || ((uint32_t)max_k >= Pcontrib[i].n) || ((uint32_t)max_k >= max_taps_i) || (Pcontrib[i].n == 0) || !std::isfinite(total_weight))
 				{
+					if (Praw_weights != stack_raw)
+						free(Praw_weights);
 					free(Pcpool);
 					free(Pcontrib);
 					free(Pcontrib_bounds);
@@ -222,67 +336,139 @@ namespace basisu
 				}
 
 				if (total_weight != 1.0f)
-					Pcontrib[i].p[max_k].weight += 1.0f - total_weight;
+					Pcontrib[i].p[(size_t)max_k].weight += 1.0f - total_weight;
 			}
+
+			if (Praw_weights != stack_raw)
+				free(Praw_weights);
 		}
 		else
 		{
 			// Handle case when there are more destination samples than source samples (upsampling).
 
 			half_width = filter_support * filter_scale;
-
-			// Find the source sample(s) that contribute to each destination sample.
-
-			for (i = 0, n = 0; i < dst_x; i++)
-			{
-				// Convert from discrete to continuous coordinates, scale, then convert back to discrete.
-				center = ((Resample_Real)i + NUDGE) / xscale;
-				center -= NUDGE;
-				center += src_ofs;
-
-				left = cast_to_int((Resample_Real)floor(center - half_width));
-				right = cast_to_int((Resample_Real)ceil(center + half_width));
-
-				Pcontrib_bounds[i].center = center;
-				Pcontrib_bounds[i].left = left;
-				Pcontrib_bounds[i].right = right;
-
-				n += (right - left + 1);
-			}
-
-			/* Allocate memory for contributors. */
-
-			int total = n;
-			if ((total == 0) || ((Pcpool = (Contrib*)calloc(total, sizeof(Contrib))) == NULL))
+			if (!std::isfinite(half_width))
 			{
 				free(Pcontrib);
 				free(Pcontrib_bounds);
 				return NULL;
 			}
 
-			Pcpool_next = Pcpool;
+			// Find the source sample(s) that contribute to each destination sample.
+
+			uint64_t total_contribs = 0;
+			uint64_t max_span = 0;
+			for (i = 0; i < dst_x; i++)
+			{
+				// Convert from discrete to continuous coordinates, scale, then convert back to discrete.
+				center = ((Resample_Real)i + NUDGE) / xscale;
+				center -= NUDGE;
+				center += src_ofs;
+
+				if (!safe_floor_ceil_to_int(floor((double)(Resample_Real)(center - half_width)), left) ||
+					!safe_floor_ceil_to_int(ceil((double)(Resample_Real)(center + half_width)), right) ||
+					(right < left))
+				{
+					free(Pcontrib);
+					free(Pcontrib_bounds);
+					return NULL;
+				}
+
+				Pcontrib_bounds[i].center = center;
+				Pcontrib_bounds[i].left = left;
+				Pcontrib_bounds[i].right = right;
+
+				const uint64_t span = (uint64_t)((int64_t)right - (int64_t)left + 1);
+				if (span > max_span)
+					max_span = span;
+				total_contribs += span;
+				if (total_contribs > MAX_TOTAL_CONTRIBS)
+				{
+					free(Pcontrib);
+					free(Pcontrib_bounds);
+					return NULL;
+				}
+			}
+
+			/* Allocate memory for contributors. */
+
+			if ((total_contribs == 0) || ((Pcpool = (Contrib*)calloc((size_t)total_contribs, sizeof(Contrib))) == NULL))
+			{
+				free(Pcontrib);
+				free(Pcontrib_bounds);
+				return NULL;
+			}
+
+			Resample_Real stack_raw[256];
+			Resample_Real* Praw_weights = stack_raw;
+			if (max_span > (uint64_t)BASISU_ARRAY_SIZE(stack_raw))
+			{
+				Praw_weights = (Resample_Real*)malloc((size_t)max_span * sizeof(Resample_Real));
+				if (!Praw_weights)
+				{
+					free(Pcpool);
+					free(Pcontrib);
+					free(Pcontrib_bounds);
+					return NULL;
+				}
+			}
+
+			size_t pool_ofs = 0;
 
 			// Create the list of source samples which contribute to each destination sample.
 
 			for (i = 0; i < dst_x; i++)
 			{
-				int max_k = -1;
+				int64_t max_k = -1;
 				Resample_Real max_w = -1e+20f;
 
 				center = Pcontrib_bounds[i].center;
 				left = Pcontrib_bounds[i].left;
 				right = Pcontrib_bounds[i].right;
 
+				const size_t pool_base = pool_ofs;
+				const uint32_t max_taps_i = (uint32_t)((int64_t)right - (int64_t)left + 1);
+				if (pool_base + (size_t)max_taps_i > (size_t)total_contribs)
+				{
+					if (Praw_weights != stack_raw)
+						free(Praw_weights);
+					free(Pcpool);
+					free(Pcontrib);
+					free(Pcontrib_bounds);
+					return NULL;
+				}
 				Pcontrib[i].n = 0;
-				Pcontrib[i].p = Pcpool_next;
-				Pcpool_next += (right - left + 1);
-				assert((Pcpool_next - Pcpool) <= total);
+				Pcontrib[i].p = Pcpool + pool_base;
+				pool_ofs += (size_t)max_taps_i;
+				assert(pool_ofs <= (size_t)total_contribs);
 
 				total_weight = 0;
 				for (j = left; j <= right; j++)
-					total_weight += (*Pfilter)((center - (Resample_Real)j) * oo_filter_scale);
+				{
+					const Resample_Real raw_w = (*Pfilter)((center - (Resample_Real)j) * oo_filter_scale);
+					Praw_weights[(size_t)((int64_t)j - (int64_t)left)] = raw_w;
+					total_weight += raw_w;
+				}
+				if (!(total_weight > 0.0f) || !std::isfinite(total_weight))
+				{
+					if (Praw_weights != stack_raw)
+						free(Praw_weights);
+					free(Pcpool);
+					free(Pcontrib);
+					free(Pcontrib_bounds);
+					return NULL;
+				}
 
 				const Resample_Real norm = static_cast<Resample_Real>(1.0f / total_weight);
+				if (!std::isfinite(norm))
+				{
+					if (Praw_weights != stack_raw)
+						free(Praw_weights);
+					free(Pcpool);
+					free(Pcontrib);
+					free(Pcontrib_bounds);
+					return NULL;
+				}
 
 				total_weight = 0;
 
@@ -292,7 +478,16 @@ namespace basisu
 
 				for (j = left; j <= right; j++)
 				{
-					weight = (*Pfilter)((center - (Resample_Real)j) * oo_filter_scale) * norm;
+					weight = Praw_weights[(size_t)((int64_t)j - (int64_t)left)] * norm;
+					if (!std::isfinite(weight))
+					{
+						if (Praw_weights != stack_raw)
+							free(Praw_weights);
+						free(Pcpool);
+						free(Pcontrib);
+						free(Pcontrib_bounds);
+						return NULL;
+					}
 					if (weight == 0.0f)
 						continue;
 
@@ -304,17 +499,28 @@ namespace basisu
 
 					// Increment the number of source samples which contribute to the current destination sample.
 
-					k = Pcontrib[i].n++;
+					k = Pcontrib[i].n;
+					const size_t pool_idx = pool_base + (size_t)k;
+					if ((k >= max_taps_i) || (pool_idx >= (size_t)total_contribs))
+					{
+						if (Praw_weights != stack_raw)
+							free(Praw_weights);
+						free(Pcpool);
+						free(Pcontrib);
+						free(Pcontrib_bounds);
+						return NULL;
+					}
+					Pcontrib[i].n = k + 1;
 
-					Pcontrib[i].p[k].pixel = (unsigned short)n; /* store src sample number */
-					Pcontrib[i].p[k].weight = weight;           /* store src sample weight */
+					Pcpool[pool_idx].pixel = (unsigned short)n; /* store src sample number */
+					Pcpool[pool_idx].weight = weight;           /* store src sample weight */
 
 					total_weight += weight; /* total weight of all contributors */
 
 					if (weight > max_w)
 					{
 						max_w = weight;
-						max_k = k;
+						max_k = (int64_t)k;
 					}
 				}
 
@@ -322,11 +528,11 @@ namespace basisu
 				printf("\n\n");
 #endif
 
-				//assert(Pcontrib[i].n);
-				//assert(max_k != -1);
-
-				if ((max_k == -1) || (Pcontrib[i].n == 0))
+				if ((max_k < 0) || ((uint32_t)max_k >= Pcontrib[i].n) || ((uint32_t)max_k >= max_taps_i) ||
+					(pool_base + (size_t)max_k >= (size_t)total_contribs) || (Pcontrib[i].n == 0) || !std::isfinite(total_weight))
 				{
+					if (Praw_weights != stack_raw)
+						free(Praw_weights);
 					free(Pcpool);
 					free(Pcontrib);
 					free(Pcontrib_bounds);
@@ -334,8 +540,11 @@ namespace basisu
 				}
 
 				if (total_weight != 1.0f)
-					Pcontrib[i].p[max_k].weight += 1.0f - total_weight;
+					Pcpool[pool_base + (size_t)max_k].weight += 1.0f - total_weight;
 			}
+
+			if (Praw_weights != stack_raw)
+				free(Praw_weights);
 		}
 
 #if RESAMPLER_DEBUG
@@ -352,7 +561,8 @@ namespace basisu
 		assert(Pdst);
 		assert(Psrc);
 
-		int i, j;
+		int i;
+		uint32_t j;
 		Sample total;
 		Contrib_List* Pclist = m_Pclist_x;
 		Contrib* p;
@@ -405,7 +615,8 @@ namespace basisu
 
 	void Resampler::resample_y(Sample * Pdst)
 	{
-		int i, j;
+		uint32_t i;
+		int j;
 		Sample* Psrc;
 		Contrib_List* Pclist = &m_Pclist_y[m_cur_dst_y];
 
@@ -464,7 +675,10 @@ namespace basisu
 	{
 		int i;
 
-		if (m_cur_src_y >= m_resample_src_y)
+		if (m_status != STATUS_OKAY)
+			return false;
+
+		if (!Psrc || (m_cur_src_y >= m_resample_src_y))
 			return false;
 
 		/* Does this source line contribute
@@ -492,19 +706,19 @@ namespace basisu
 			return false;
 		}
 
-		m_Psrc_y_flag[resampler_range_check(m_cur_src_y, m_resample_src_y)] = true;
-		m_Pscan_buf->scan_buf_y[i] = m_cur_src_y;
-
-		/* Does this slot have any memory allocated to it? */
+		/* Does this slot have any memory allocated to it? Allocate BEFORE marking slot active so OOM leaves clean state. */
 
 		if (!m_Pscan_buf->scan_buf_l[i])
 		{
-			if ((m_Pscan_buf->scan_buf_l[i] = (Sample*)malloc(m_intermediate_x * sizeof(Sample))) == NULL)
+			if ((m_Pscan_buf->scan_buf_l[i] = (Sample*)malloc((size_t)m_intermediate_x * sizeof(Sample))) == NULL)
 			{
 				m_status = STATUS_OUT_OF_MEMORY;
 				return false;
 			}
 		}
+
+		m_Psrc_y_flag[resampler_range_check(m_cur_src_y, m_resample_src_y)] = true;
+		m_Pscan_buf->scan_buf_y[i] = m_cur_src_y;
 
 		// Resampling on the X axis first?
 		if (m_delay_x_resample)
@@ -512,7 +726,7 @@ namespace basisu
 			assert(m_intermediate_x == m_resample_src_x);
 
 			// Y-X resampling order
-			memcpy(m_Pscan_buf->scan_buf_l[i], Psrc, m_intermediate_x * sizeof(Sample));
+			memcpy(m_Pscan_buf->scan_buf_l[i], Psrc, (size_t)m_intermediate_x * sizeof(Sample));
 		}
 		else
 		{
@@ -529,7 +743,10 @@ namespace basisu
 
 	const Resampler::Sample* Resampler::get_line()
 	{
-		int i;
+		uint32_t i;
+
+		if (m_status != STATUS_OKAY)
+			return NULL;
 
 		/* If all the destination lines have been
 		* generated, then always return NULL.
@@ -559,7 +776,7 @@ namespace basisu
 		int i;
 
 #if BASISU_RESAMPLER_DEBUG_OPS
-		printf("actual ops: %i\n", total_ops);
+		printf("actual ops: %lld\n", (long long)total_ops);
 #endif
 
 		free(m_Pdst_buf);
@@ -612,7 +829,8 @@ namespace basisu
 
 		m_cur_src_y = m_cur_dst_y = 0;
 
-		int i, j;
+		int i;
+		uint32_t j;
 		for (i = 0; i < m_resample_src_y; i++)
 		{
 			m_Psrc_y_count[i] = 0;
@@ -646,13 +864,9 @@ namespace basisu
 		Resample_Real src_x_ofs,
 		Resample_Real src_y_ofs)
 	{
-		int i, j;
+		int i;
+		uint32_t j;
 		Resample_Real support, (*func)(Resample_Real);
-
-		assert(src_x > 0);
-		assert(src_y > 0);
-		assert(dst_x > 0);
-		assert(dst_y > 0);
 
 #if BASISU_RESAMPLER_DEBUG_OPS
 		total_ops = 0;
@@ -672,6 +886,8 @@ namespace basisu
 		m_Psrc_y_count = NULL;
 		m_Psrc_y_flag = NULL;
 		m_Pscan_buf = NULL;
+		m_cur_src_y = 0;
+		m_cur_dst_y = 0;
 		m_status = STATUS_OKAY;
 
 		m_resample_src_x = src_x;
@@ -681,7 +897,16 @@ namespace basisu
 
 		m_boundary_op = boundary_op;
 
-		if ((m_Pdst_buf = (Sample*)malloc(m_resample_dst_x * sizeof(Sample))) == NULL)
+		if ((src_x <= 0) || (src_x > BASISU_RESAMPLER_MAX_DIMENSION) ||
+			(src_y <= 0) || (src_y > BASISU_RESAMPLER_MAX_DIMENSION) ||
+			(dst_x <= 0) || (dst_x > BASISU_RESAMPLER_MAX_DIMENSION) ||
+			(dst_y <= 0) || (dst_y > BASISU_RESAMPLER_MAX_DIMENSION))
+		{
+			m_status = STATUS_OUT_OF_MEMORY;
+			return;
+		}
+
+		if ((m_Pdst_buf = (Sample*)malloc((size_t)m_resample_dst_x * sizeof(Sample))) == NULL)
 		{
 			m_status = STATUS_OUT_OF_MEMORY;
 			return;
@@ -718,6 +943,22 @@ namespace basisu
 		}
 		else
 		{
+			for (i = 0; i < m_resample_dst_x; i++)
+			{
+				if ((Pclist_x[i].n > 0) && !Pclist_x[i].p)
+				{
+					m_status = STATUS_OUT_OF_MEMORY;
+					return;
+				}
+				for (j = 0; j < Pclist_x[i].n; j++)
+				{
+					if (Pclist_x[i].p[j].pixel >= (uint32_t)m_resample_src_x)
+					{
+						m_status = STATUS_OUT_OF_MEMORY;
+						return;
+					}
+				}
+			}
 			m_Pclist_x = Pclist_x;
 			m_clist_x_forced = true;
 		}
@@ -733,17 +974,33 @@ namespace basisu
 		}
 		else
 		{
+			for (i = 0; i < m_resample_dst_y; i++)
+			{
+				if ((Pclist_y[i].n > 0) && !Pclist_y[i].p)
+				{
+					m_status = STATUS_OUT_OF_MEMORY;
+					return;
+				}
+				for (j = 0; j < Pclist_y[i].n; j++)
+				{
+					if (Pclist_y[i].p[j].pixel >= (uint32_t)m_resample_src_y)
+					{
+						m_status = STATUS_OUT_OF_MEMORY;
+						return;
+					}
+				}
+			}
 			m_Pclist_y = Pclist_y;
 			m_clist_y_forced = true;
 		}
 
-		if ((m_Psrc_y_count = (int*)calloc(m_resample_src_y, sizeof(int))) == NULL)
+		if ((m_Psrc_y_count = (int*)calloc((size_t)m_resample_src_y, sizeof(int))) == NULL)
 		{
 			m_status = STATUS_OUT_OF_MEMORY;
 			return;
 		}
 
-		if ((m_Psrc_y_flag = (unsigned char*)calloc(m_resample_src_y, sizeof(unsigned char))) == NULL)
+		if ((m_Psrc_y_flag = (unsigned char*)calloc((size_t)m_resample_src_y, sizeof(unsigned char))) == NULL)
 		{
 			m_status = STATUS_OUT_OF_MEMORY;
 			return;
@@ -770,25 +1027,25 @@ namespace basisu
 		m_cur_src_y = m_cur_dst_y = 0;
 		{
 			// Determine which axis to resample first by comparing the number of multiplies required
-			// for each possibility.
-			int x_ops = count_ops(m_Pclist_x, m_resample_dst_x);
-			int y_ops = count_ops(m_Pclist_y, m_resample_dst_y);
+			// for each possibility. Use 64-bit arithmetic to avoid signed 32-bit overflow on large images.
+			const int64_t x_ops = count_ops(m_Pclist_x, m_resample_dst_x);
+			const int64_t y_ops = count_ops(m_Pclist_y, m_resample_dst_y);
 
 			// Hack 10/2000: Weight Y axis ops a little more than X axis ops.
 			// (Y axis ops use more cache resources.)
-			int xy_ops = x_ops * m_resample_src_y +
-				(4 * y_ops * m_resample_dst_x) / 3;
+			const int64_t xy_ops = x_ops * (int64_t)m_resample_src_y +
+				(4LL * y_ops * (int64_t)m_resample_dst_x) / 3LL;
 
-			int yx_ops = (4 * y_ops * m_resample_src_x) / 3 +
-				x_ops * m_resample_dst_y;
+			const int64_t yx_ops = (4LL * y_ops * (int64_t)m_resample_src_x) / 3LL +
+				x_ops * (int64_t)m_resample_dst_y;
 
 #if BASISU_RESAMPLER_DEBUG_OPS
 			printf("src: %i %i\n", m_resample_src_x, m_resample_src_y);
 			printf("dst: %i %i\n", m_resample_dst_x, m_resample_dst_y);
-			printf("x_ops: %i\n", x_ops);
-			printf("y_ops: %i\n", y_ops);
-			printf("xy_ops: %i\n", xy_ops);
-			printf("yx_ops: %i\n", yx_ops);
+			printf("x_ops: %lld\n", (long long)x_ops);
+			printf("y_ops: %lld\n", (long long)y_ops);
+			printf("xy_ops: %lld\n", (long long)xy_ops);
+			printf("yx_ops: %lld\n", (long long)yx_ops);
 #endif
 
 			// Now check which resample order is better. In case of a tie, choose the order
@@ -811,7 +1068,7 @@ namespace basisu
 
 		if (m_delay_x_resample)
 		{
-			if ((m_Ptmp_buf = (Sample*)malloc(m_intermediate_x * sizeof(Sample))) == NULL)
+			if ((m_Ptmp_buf = (Sample*)malloc((size_t)m_intermediate_x * sizeof(Sample))) == NULL)
 			{
 				m_status = STATUS_OUT_OF_MEMORY;
 				return;

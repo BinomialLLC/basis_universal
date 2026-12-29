@@ -1,0 +1,21 @@
+[package]
+name = "bc7f"
+description = "Safe-Rust port of Basis Universal's real-time analytical BC7 encoder (bc7f) and BC7 decoder (bc7u)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["bc7", "bptc", "texture", "basis-universal", "encoder"]
+categories = ["graphics", "multimedia::images", "encoding"]
+
+[lib]
+name = "bc7f"
+
+# No dependencies: standalone (it does not depend on xuastc-dec).
+[dependencies]
+
+[lints]
+workspace = true

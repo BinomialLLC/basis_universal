@@ -1,82 +1,70 @@
-#!/usr/bin/env python3
-import numpy as np
-from PIL import Image
-from math import sin, cos, atan2, hypot
+# LDR encode + transcode round trips for every major format family, all three XUASTC LDR profiles,
+# square and non-square XUASTC block sizes.
+import pytest
 
-from basisu_py.codec import Encoder, EncoderBackend
-from basisu_py.constants import BasisTexFormat, BasisQuality, BasisEffort, BasisFlags
+from basisu_py.constants import BasisTexFormat as BTF, BasisFlags
 
+from tests.conftest import log
+from tests.helpers import make_swirl, psnr_rgb, parse_ktx2_header, LDR_FLAGS, XUASTC_PROFILES
 
-# --------------------------------------------------------------
-# Procedural swirl pattern (RGBA8)
-# --------------------------------------------------------------
-def make_swirl_image(w=256, h=256):
-    arr = np.zeros((h, w, 4), dtype=np.uint8)
-
-    cx = w / 2.0
-    cy = h / 2.0
-
-    for y in range(h):
-        for x in range(w):
-            dx = x - cx
-            dy = y - cy
-
-            dist = hypot(dx, dy)
-            angle = atan2(dy, dx)
-
-            r = int((sin(dist * 0.15) * 0.5 + 0.5) * 255)
-            g = int((sin(angle * 3.0)   * 0.5 + 0.5) * 255)
-            b = int((cos(dist * 0.10 + angle * 2.0) * 0.5 + 0.5) * 255)
-
-            arr[y, x] = (r, g, b, 255)
-
-    return arr
+# (name, basis_tex_format, block w, block h, extra flags, quality, min RGB PSNR of the RGBA32 decode)
+CASES = [
+    ("etc1s", BTF.cETC1S, 4, 4, 0, 100, 24.0),
+    ("uastc_ldr_4x4", BTF.cUASTC_LDR_4x4, 4, 4, 0, 100, 35.0),
+    ("astc_ldr_6x6", BTF.cASTC_LDR_6x6, 6, 6, 0, 100, 28.0),
+    ("xubc7", BTF.cXUBC7, 4, 4, 0, 100, 35.0),
+    ("xubc7_q75", BTF.cXUBC7, 4, 4, 0, 75, 30.0),
+]
+for _p, _f in XUASTC_PROFILES.items():
+    CASES.append((f"xuastc_6x6_{_p}", BTF.cXUASTC_LDR_6x6, 6, 6, _f, 100, 28.0))
+    CASES.append((f"xuastc_8x6_{_p}", BTF.cXUASTC_LDR_8x6, 8, 6, _f, 100, 25.0))
+    CASES.append((f"xuastc_8x6_{_p}_q70", BTF.cXUASTC_LDR_8x6, 8, 6, _f, 70, 23.0))
+CASES.append(("xuastc_10x5_zstd_q80", BTF.cXUASTC_LDR_10x5, 10, 5, BasisFlags.XUASTC_LDR_FULL_ZSTD, 80, 22.0))
 
 
-# --------------------------------------------------------------
-# Test encode using a given backend
-# --------------------------------------------------------------
-def compress_swirl(backend, outfile):
-    print(f"\n========== Testing {backend} backend ==========")
+@pytest.mark.parametrize("name,fmt,bw,bh,extra,quality,min_psnr", CASES, ids=[c[0] for c in CASES])
+def test_ldr_round_trip(encoder, transcoder, name, fmt, bw, bh, extra, quality, min_psnr):
+    w, h = 100, 70  # not a multiple of any block size
+    img = make_swirl(w, h, alpha=False)
+    data = encoder.compress(img, format=fmt, quality=quality, effort=2, flags=LDR_FLAGS | extra)
 
-    # Build procedural image
-    swirl = make_swirl_image(256, 256)
-    print("Generated swirl image:", swirl.shape)
+    hdr = parse_ktx2_header(data)
+    assert (hdr["width"], hdr["height"], hdr["levels"]) == (w, h, 1)
 
-    # Create encoder
-    enc = Encoder(backend=backend)
-
-    # Compress
-    blob = enc.compress(
-        swirl,
-        format=BasisTexFormat.cUASTC_LDR_4x4,
-        quality=BasisQuality.MAX,
-        effort=BasisEffort.DEFAULT,
-        flags=BasisFlags.KTX2_OUTPUT | BasisFlags.SRGB
-    )
-
-    print(f"Compressed blob size: {len(blob)} bytes")
-
-    # Save output
-    with open(outfile, "wb") as f:
-        f.write(blob)
-
-    print(f"Wrote: {outfile}")
-    print("==============================================")
-
-
-# --------------------------------------------------------------
-# Main
-# --------------------------------------------------------------
-if __name__ == "__main__":
-    # Test native backend
+    handle = transcoder.open(data)
     try:
-        compress_swirl(EncoderBackend.NATIVE, "swirl_native.ktx2")
-    except Exception as e:
-        print("Native backend ERROR:", e)
+        assert transcoder.get_basis_tex_format(handle) == fmt
+        assert (transcoder.get_block_width(handle), transcoder.get_block_height(handle)) == (bw, bh)
+        assert transcoder.is_ldr(handle) and not transcoder.is_hdr(handle)
+        assert transcoder.is_srgb(handle)
 
-    # Test WASM backend
+        rgba = transcoder.decode_rgba_handle(handle)
+        assert rgba.shape == (h, w, 4)
+        p = psnr_rgb(img, rgba)
+        log.info("%s: %d bytes, RGB PSNR %.2f dB", name, len(data), p)
+        assert p >= min_psnr
+
+        # GPU formats: ASTC (block size from the file) and BC7
+        astc, tfmt, abw, abh = transcoder.transcode_handle(handle, "ASTC")
+        if fmt != BTF.cETC1S and fmt != BTF.cUASTC_LDR_4x4 and fmt != BTF.cXUBC7:
+            assert (abw, abh) == (bw, bh)
+        assert len(astc) == ((w + abw - 1) // abw) * ((h + abh - 1) // abh) * 16
+
+        bc7, tfmt, _, _ = transcoder.transcode_handle(handle, "BC7")
+        assert len(bc7) == ((w + 3) // 4) * ((h + 3) // 4) * 16
+    finally:
+        transcoder.close(handle)
+
+
+def test_ldr_alpha_round_trip(encoder, transcoder):
+    img = make_swirl(64, 64, alpha=True)
+    data = encoder.compress(img, format=BTF.cXUASTC_LDR_6x6, quality=100, effort=2,
+                            flags=LDR_FLAGS | BasisFlags.XUASTC_LDR_FULL_ZSTD)
+    handle = transcoder.open(data)
     try:
-        compress_swirl(EncoderBackend.WASM, "swirl_wasm.ktx2")
-    except Exception as e:
-        print("WASM backend ERROR:", e)
+        assert transcoder.has_alpha(handle)
+        rgba = transcoder.decode_rgba_handle(handle)
+    finally:
+        transcoder.close(handle)
+    d = rgba[..., 3].astype(int) - img[..., 3].astype(int)
+    assert abs(d).mean() < 4.0

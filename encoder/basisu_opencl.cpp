@@ -41,7 +41,7 @@ namespace basisu
 #include "basisu_ocl_kernels.h"
 #endif
 
-	static void ocl_error_printf(const char* pFmt, ...)
+	BASISU_PRINTF_FORMAT(1, 2) static void ocl_error_printf(const char* pFmt, ...)
 	{
 		va_list args;
 		va_start(args, pFmt);
@@ -134,16 +134,18 @@ namespace basisu
 				return false;
 			}
 
-			char plat_vers[256];
+			// Zeroed, and only read after a successful query (which may also fail for a version string longer than the buffer).
+			char plat_vers[256] = { };
 			size_t rv = 0;
 			ret = clGetPlatformInfo(platforms[0], CL_PLATFORM_VERSION, sizeof(plat_vers), plat_vers, &rv);
-			if (ret == CL_SUCCESS)
-				printf("OpenCL platform version: \"%s\"\n", plat_vers);
+			const bool have_plat_vers = (ret == CL_SUCCESS);
+			if (have_plat_vers)
+				debug_printf("OpenCL platform version: \"%s\"\n", plat_vers);
 
 			// Serialize CL calls with the AMD driver to avoid lockups when multiple command queues per thread are used. This sucks, but what can we do?
-			m_use_mutex = (strstr(plat_vers, "AMD") != nullptr) || force_serialization;
+			m_use_mutex = (have_plat_vers && (strstr(plat_vers, "AMD") != nullptr)) || force_serialization;
 
-			printf("Serializing OpenCL calls across threads: %u\n", (uint32_t)m_use_mutex);
+			debug_printf("Serializing OpenCL calls across threads: %u\n", (uint32_t)m_use_mutex);
 
 			m_context = clCreateContext(nullptr, 1, &m_device_id, nullptr, nullptr, &ret);
 			if (ret != CL_SUCCESS)
@@ -164,7 +166,7 @@ namespace basisu
 				return false;
 			}
 
-			printf("OpenCL init time: %3.3f secs\n", tm.get_elapsed_secs());
+			debug_printf("OpenCL init time: %3.3f secs\n", tm.get_elapsed_secs());
 
 			return true;
 		}
@@ -774,7 +776,7 @@ namespace basisu
 			return false;
 		}
 
-		printf("OpenCL support initialized successfully\n");
+		debug_printf("OpenCL support initialized successfully\n");
 
 		return true;
 	}
@@ -815,7 +817,8 @@ namespace basisu
 		interval_timer tm;
 		tm.start();
 
-		opencl_context* pContext = static_cast<opencl_context * >(calloc(sizeof(opencl_context), 1));
+		// calloc(count, size): the arguments were swapped before 2026-11-29 (gcc -Wcalloc-transposed-args); same allocation either way.
+		opencl_context* pContext = static_cast<opencl_context * >(calloc(1, sizeof(opencl_context)));
 		if (!pContext)
 			return nullptr;
 

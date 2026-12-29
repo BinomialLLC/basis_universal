@@ -1,0 +1,22 @@
+[package]
+name = "rt-encode"
+description = "Safe-Rust clone of Basis Universal's real-time raster encode API (basisu_rt_encode_image): RGBA8 images to BC7 or ASTC LDR 4x4 blocks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "../README.md"
+
+[lib]
+name = "rt_encode"
+
+# The encoders are this workspace's own ports: bc7f (BC7) and xuastc-dec's bc7f_astc (ASTC LDR 4x4, fast_pack_astc).
+# xuastc-dec brings ruzstd + twox-hash along (accepted for now).
+[dependencies]
+bc7f = { path = "../bc7f", version = "0.1.0" }
+xuastc-dec = { path = "../xuastc-dec", version = "0.1.0" }
+
+[lints]
+workspace = true

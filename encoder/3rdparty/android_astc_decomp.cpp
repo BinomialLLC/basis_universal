@@ -3,6 +3,17 @@
 // 4/3/2026: Globally set BASISU_DISABLE_ANDROID_ASTC_DECOMP to 1 to completely disable this code and redirect all calls to our internal ASTC decoder in astc_helpers.h.
 // 
 // decodeVoidExtentBlock(): Fixing function so bits 10-11 are properly checked (they must both be 1 according to the spec), otherwise fuzzing using random 128-bit bit blocks doesn't match ARM or our decoder's output.
+//
+// 11/12/2026: Fuzzed all 14 2D block sizes in LDR (linear and sRGB) and HDR modes: no assert here is reachable from block data (invalid blocks are
+// rejected before any of them), so they all stay active, now as BASISU_ASSERT (internal invariants). The public functions check their caller
+// supplied arguments (block size, pointers): BASISU_ASSERT_CALLER_ERROR() then return false (a block wider or taller than 12 overran the fixed
+// size stack buffers; other non-standard sizes decoded as if valid). decompress_ldr() in linear mode now writes the texels (error color included) on failure, as the sRGB path
+// always did, instead of leaving pDst untouched. is_hdr() now rejects exactly what decompress_hdr() rejects (with the default
+// rejectVoidExtentNaNInf=true).
+//
+// 11/13/2026: The block-data checks are one function, validateBlock(), shared by decompressBlock() and isHDR(), so is_hdr() does no texel
+// work and agrees with decompress_hdr() by construction. In the LDR profile a block is_hdr() calls HDR (an HDR void-extent or any HDR
+// endpoint mode) now fails as a whole block (see decompressBlock()): stricter than the spec's per-texel error color, by owner decision.
 
 /*-------------------------------------------------------------------------
  * drawElements Quality Program Tester Core
@@ -58,7 +69,16 @@ typedef int16_t deInt16;
 typedef int64_t deInt64;
 typedef uint64_t deUint64;
 
-#define DE_ASSERT assert
+// The encoder's assert macros (see basisu_enc.h, which this standalone file doesn't include): same defaults, so a build that redefines them
+// (e.g. on the command line) gets the same behavior here.
+#ifndef BASISU_ASSERT_CALLER_ERROR
+#define BASISU_ASSERT_CALLER_ERROR() assert(0)
+#endif
+#ifndef BASISU_ASSERT
+#define BASISU_ASSERT assert
+#endif
+
+#define DE_ASSERT BASISU_ASSERT
 
 #ifdef _MSC_VER
 #pragma warning (disable:4505) // unreferenced local function has been removed
@@ -135,8 +155,8 @@ namespace basisu_astc
         uint32_t& z() { return m_c[2]; }
         uint32_t& w() { return m_c[3]; }
 
-        uint32_t operator[] (uint32_t idx) const { assert(idx < 4);  return m_c[idx]; }
-        uint32_t& operator[] (uint32_t idx) { assert(idx < 4);  return m_c[idx]; }
+        uint32_t operator[] (uint32_t idx) const { BASISU_ASSERT(idx < 4);  return m_c[idx]; }
+        uint32_t& operator[] (uint32_t idx) { BASISU_ASSERT(idx < 4);  return m_c[idx]; }
     };
 
     struct IVec4
@@ -174,8 +194,8 @@ namespace basisu_astc
             return UVec4(maximum(0, m_c[0]), maximum(0, m_c[1]), maximum(0, m_c[2]), maximum(0, m_c[3]));
         }
 
-        int32_t operator[] (uint32_t idx) const { assert(idx < 4);  return m_c[idx]; }
-        int32_t& operator[] (uint32_t idx) { assert(idx < 4);  return m_c[idx]; }
+        int32_t operator[] (uint32_t idx) const { BASISU_ASSERT(idx < 4);  return m_c[idx]; }
+        int32_t& operator[] (uint32_t idx) { BASISU_ASSERT(idx < 4);  return m_c[idx]; }
     };
 
     struct IVec3
@@ -204,8 +224,8 @@ namespace basisu_astc
         int32_t& y() { return m_c[1]; }
         int32_t& z() { return m_c[2]; }
 
-        int32_t operator[] (uint32_t idx) const { assert(idx < 3);  return m_c[idx]; }
-        int32_t& operator[] (uint32_t idx) { assert(idx < 3);  return m_c[idx]; }
+        int32_t operator[] (uint32_t idx) const { BASISU_ASSERT(idx < 3);  return m_c[idx]; }
+        int32_t& operator[] (uint32_t idx) { BASISU_ASSERT(idx < 3);  return m_c[idx]; }
     };
 
     static uint32_t deDivRoundUp32(uint32_t a, uint32_t b)
@@ -726,29 +746,11 @@ inline void setASTCErrorColorBlock (void* dst, int blockWidth, int blockHeight, 
     }
 }
 
-DecompressResult decodeVoidExtentBlock(void* dst, const Block128& blockData, int blockWidth, int blockHeight, bool isSRGB, bool isLDRMode, bool rejectVoidExtentNaNInf)
+// rg: Writes a void-extent block's texels. Its validity checks (reserved bits 10-11, extents, an HDR void-extent in the LDR profile, NaN/Inf
+// HDR colors) are in validateBlock() and decompressBlock(), so only valid void-extents get here.
+DecompressResult decodeVoidExtentBlock(void* dst, const Block128& blockData, int blockWidth, int blockHeight, bool isSRGB)
 {
-    // rg: Adding check here to match ARM's decoder and basisu's.
-    // 18.23.Void - Extent Blocks
-    // "Bits 10 and 11 are reserved and must be 1."
-    if (blockData.getBits(10, 11) != 3)
-    {
-        setASTCErrorColorBlock(dst, blockWidth, blockHeight, isSRGB);
-        return DECOMPRESS_RESULT_ERROR;
-    }
-
-    const deUint32  minSExtent          = blockData.getBits(12, 24);
-    const deUint32  maxSExtent          = blockData.getBits(25, 37);
-    const deUint32  minTExtent          = blockData.getBits(38, 50);
-    const deUint32  maxTExtent          = blockData.getBits(51, 63);
-    const bool      allExtentsAllOnes   = (minSExtent == 0x1fff) && (maxSExtent == 0x1fff) && (minTExtent == 0x1fff) && (maxTExtent == 0x1fff);
     const bool      isHDRBlock          = blockData.isBitSet(9);
-
-    if ((isLDRMode && isHDRBlock) || (!allExtentsAllOnes && (minSExtent >= maxSExtent || minTExtent >= maxTExtent)))
-    {
-        setASTCErrorColorBlock(dst, blockWidth, blockHeight, isSRGB);
-        return DECOMPRESS_RESULT_ERROR;
-    }
 
     const deUint32 rgba[4] =
     {
@@ -773,19 +775,6 @@ DecompressResult decodeVoidExtentBlock(void* dst, const Block128& blockData, int
 
         if (isHDRBlock)
         {
-            if (rejectVoidExtentNaNInf)
-            {
-                for (int c = 0; c < 4; c++)
-                {
-                    if (isFloat16InfOrNan((deFloat16)rgba[c]))
-                    {
-                        //throw InternalError("Infinity or NaN color component in HDR void extent block in ASTC texture (behavior undefined by ASTC specification)");
-                        setASTCErrorColorBlock(dst, blockWidth, blockHeight, isSRGB);
-                        return DECOMPRESS_RESULT_ERROR;
-                    }
-                }
-            }
-
             for (int i = 0; i < blockWidth * blockHeight; i++)
             {
                 for (int c = 0; c < 4; c++)
@@ -1269,7 +1258,7 @@ void decodeHDREndpointMode15(UVec4& e0, UVec4& e1, deUint32 v0, deUint32 v1, deU
         v7 ^= 0x20 >> mode;
         v7 -= 0x20 >> mode;
         v6 <<= 4-mode;
-        v7 <<= 4-mode;
+        v7 = (deInt32)((deUint32)v7 << (4-mode)); // v7 can be negative here: shift as unsigned (left-shifting a negative signed value is UB; same bits on two's complement)
         v7 += v6;
         v7 = basisu_astc::clamp(v7, 0, 0xfff);
         e0.w() = v6;
@@ -1695,6 +1684,8 @@ DecompressResult setTexelColors (void* dst, ColorEndpointPair* colorEndpoints, T
             const UVec4& e1 = colorEndpoints[colorEndpointNdx].e1;
             const TexelWeightPair& weight = texelWeights[texelNdx];
 
+            // rg: Unreachable since 11/13/2026: decompressBlock() rejects every LDR-profile block with an HDR endpoint mode as a whole block
+            // before decoding texels (see there). Kept as the original per-texel spec behavior.
             if (isLDRMode && isHDREndpoint[colorEndpointNdx])
             {
                 if (isSRGB)
@@ -1757,23 +1748,61 @@ DecompressResult setTexelColors (void* dst, ColorEndpointPair* colorEndpoints, T
     return result;
 }
 
-DecompressResult decompressBlock(void* dst, const Block128& blockData, int blockWidth, int blockHeight, bool isSRGB, bool isLDR, bool rejectVoidExtentNaNInf)
+// rg: What validateBlock() learns about a block, used to decode it.
+struct BlockLayout
 {
-    DE_ASSERT(isLDR || !isSRGB);
+    ASTCBlockMode   blockMode;
+    bool            isHDRVoidExtent;            // void-extent only
+    int             numPartitions;
+    int             numBitsForColorEndpoints;
+    int             extraCemBitsStart;
+    int             numColorEndpointValues;
+    deUint32        colorEndpointModes[4];
 
+    BlockLayout() : isHDRVoidExtent(false), numPartitions(0), numBitsForColorEndpoints(0), extraCemBitsStart(0), numColorEndpointValues(0)
+    {
+        colorEndpointModes[0] = colorEndpointModes[1] = colorEndpointModes[2] = colorEndpointModes[3] = 0;
+    }
+};
+
+// rg: Every block-data check the decoder makes in the HDR profile, without decoding any texel: the block mode, a void-extent's reserved bits,
+// extents and (if rejectVoidExtentNaNInf) NaN/Inf HDR colors, the weight grid / partition / dual-plane limits, and the color endpoint value
+// count and bit budget. Returns false for an error block. The LDR profile (decompressBlock()) also rejects, as a whole block, an HDR
+// void-extent and any block with an HDR endpoint mode in any partition (owner rule, stricter than the spec). Shared by decompressBlock() and
+// isHDR(), so they agree by construction.
+static bool validateBlock(const Block128& blockData, int blockWidth, int blockHeight, bool rejectVoidExtentNaNInf, BlockLayout& layout)
+{
     // Decode block mode.
-    const ASTCBlockMode blockMode = getASTCBlockMode(blockData.getBits(0, 10));
+    layout.blockMode = getASTCBlockMode(blockData.getBits(0, 10));
+    const ASTCBlockMode& blockMode = layout.blockMode;
 
     // Check for block mode errors.
     if (blockMode.isError)
-    {
-        setASTCErrorColorBlock(dst, blockWidth, blockHeight, isSRGB);
-        return DECOMPRESS_RESULT_ERROR;
-    }
+        return false;
 
-    // Separate path for void-extent.
     if (blockMode.isVoidExtent)
-        return decodeVoidExtentBlock(dst, blockData, blockWidth, blockHeight, isSRGB, isLDR, rejectVoidExtentNaNInf);
+    {
+        // 18.23.Void - Extent Blocks: "Bits 10 and 11 are reserved and must be 1." (checked to match ARM's decoder and basisu's)
+        if (blockData.getBits(10, 11) != 3)
+            return false;
+
+        const deUint32  minSExtent          = blockData.getBits(12, 24);
+        const deUint32  maxSExtent          = blockData.getBits(25, 37);
+        const deUint32  minTExtent          = blockData.getBits(38, 50);
+        const deUint32  maxTExtent          = blockData.getBits(51, 63);
+        const bool      allExtentsAllOnes   = (minSExtent == 0x1fff) && (maxSExtent == 0x1fff) && (minTExtent == 0x1fff) && (maxTExtent == 0x1fff);
+        if (!allExtentsAllOnes && (minSExtent >= maxSExtent || minTExtent >= maxTExtent))
+            return false;
+
+        layout.isHDRVoidExtent = blockData.isBitSet(9);
+        if (layout.isHDRVoidExtent && rejectVoidExtentNaNInf)
+        {
+            for (int c = 0; c < 4; c++)
+                if (isFloat16InfOrNan((deFloat16)blockData.getBits(64 + c * 16, 79 + c * 16)))
+                    return false;   // Infinity or NaN color component in an HDR void extent block (behavior undefined by the ASTC specification)
+        }
+        return true;
+    }
 
     // Compute weight grid values.
     const int numWeights            = computeNumWeights(blockMode);
@@ -1788,8 +1817,7 @@ DecompressResult decompressBlock(void* dst, const Block128& blockData, int block
         (blockMode.weightGridHeight > blockHeight)      ||
         ((numPartitions == 4) && blockMode.isDualPlane))
     {
-        setASTCErrorColorBlock(dst, blockWidth, blockHeight, isSRGB);
-        return DECOMPRESS_RESULT_ERROR;
+        return false;
     }
 
     // Compute number of bits available for color endpoint data.
@@ -1798,91 +1826,91 @@ DecompressResult decompressBlock(void* dst, const Block128& blockData, int block
     const int   numConfigDataBits           = ((numPartitions == 1) ? 17 : isSingleUniqueCem ? 29 : 25 + 3*numPartitions) +
                                               (blockMode.isDualPlane ? 2 : 0);
 
-    const int   numBitsForColorEndpoints    = 128 - numWeightDataBits - numConfigDataBits;
+    layout.numPartitions                    = numPartitions;
+    layout.numBitsForColorEndpoints         = 128 - numWeightDataBits - numConfigDataBits;
 
-    const int   extraCemBitsStart           = 127 - numWeightDataBits - (isSingleUniqueCem      ? -1
+    layout.extraCemBitsStart                = 127 - numWeightDataBits - (isSingleUniqueCem      ? -1
                                                                         : (numPartitions == 4)  ? 7
                                                                         : (numPartitions == 3)  ? 4
                                                                         : (numPartitions == 2)  ? 1
                                                                         : 0);
 
     // Decode color endpoint modes.
-    deUint32 colorEndpointModes[4];
-    decodeColorEndpointModes(&colorEndpointModes[0], blockData, numPartitions, extraCemBitsStart);
-    const int numColorEndpointValues = computeNumColorEndpointValues(colorEndpointModes, numPartitions);
+    decodeColorEndpointModes(&layout.colorEndpointModes[0], blockData, numPartitions, layout.extraCemBitsStart);
+    layout.numColorEndpointValues = computeNumColorEndpointValues(layout.colorEndpointModes, numPartitions);
 
     // Check for errors in color endpoint value count.
-    if ((numColorEndpointValues > 18) || (numBitsForColorEndpoints < (int)deDivRoundUp32(13*numColorEndpointValues, 5)))
+    if ((layout.numColorEndpointValues > 18) || (layout.numBitsForColorEndpoints < (int)deDivRoundUp32(13*layout.numColorEndpointValues, 5)))
+        return false;
+
+    return true;
+}
+
+DecompressResult decompressBlock(void* dst, const Block128& blockData, int blockWidth, int blockHeight, bool isSRGB, bool isLDR, bool rejectVoidExtentNaNInf)
+{
+    DE_ASSERT(isLDR || !isSRGB);
+
+    BlockLayout layout;
+    if (!validateBlock(blockData, blockWidth, blockHeight, rejectVoidExtentNaNInf, layout))
     {
         setASTCErrorColorBlock(dst, blockWidth, blockHeight, isSRGB);
         return DECOMPRESS_RESULT_ERROR;
     }
+    const ASTCBlockMode& blockMode = layout.blockMode;
+
+    // rg: LDR profile: an HDR block (an HDR void-extent, or any partition declaring an HDR color endpoint mode, whether or not a texel uses it)
+    // is invalid as a whole block: error color for every texel, DECOMPRESS_RESULT_ERROR. This is deliberately stricter than the spec, which
+    // colors only the texels of HDR partitions: some hardware supports only the LDR profile and has no HDR endpoint modes at all, so basisu
+    // treats an HDR block in an LDR texture as invalid content (owner decision, 11/13/2026).
+    if (isLDR)
+    {
+        bool isHDRBlock = blockMode.isVoidExtent && layout.isHDRVoidExtent;
+        for (int i = 0; (!blockMode.isVoidExtent) && (i < layout.numPartitions); i++)
+            isHDRBlock = isHDRBlock || isColorEndpointModeHDR(layout.colorEndpointModes[i]);
+        if (isHDRBlock)
+        {
+            setASTCErrorColorBlock(dst, blockWidth, blockHeight, isSRGB);
+            return DECOMPRESS_RESULT_ERROR;
+        }
+    }
+
+    // Separate path for void-extent.
+    if (blockMode.isVoidExtent)
+        return decodeVoidExtentBlock(dst, blockData, blockWidth, blockHeight, isSRGB);
+
+    const int numPartitions = layout.numPartitions;
 
     // Compute color endpoints.
     ColorEndpointPair colorEndpoints[4];
-    computeColorEndpoints(&colorEndpoints[0], blockData, &colorEndpointModes[0], numPartitions, numColorEndpointValues,
-                          computeMaximumRangeISEParams(numBitsForColorEndpoints, numColorEndpointValues), numBitsForColorEndpoints);
+    computeColorEndpoints(&colorEndpoints[0], blockData, &layout.colorEndpointModes[0], numPartitions, layout.numColorEndpointValues,
+                          computeMaximumRangeISEParams(layout.numBitsForColorEndpoints, layout.numColorEndpointValues), layout.numBitsForColorEndpoints);
 
     // Compute texel weights.
     TexelWeightPair texelWeights[MAX_BLOCK_WIDTH*MAX_BLOCK_HEIGHT];
     computeTexelWeights(&texelWeights[0], blockData, blockWidth, blockHeight, blockMode);
 
     // Set texel colors.
-    const int       ccs                     = blockMode.isDualPlane ? (int)blockData.getBits(extraCemBitsStart-2, extraCemBitsStart-1) : -1;
+    const int       ccs                     = blockMode.isDualPlane ? (int)blockData.getBits(layout.extraCemBitsStart-2, layout.extraCemBitsStart-1) : -1;
     const deUint32  partitionIndexSeed      = (numPartitions > 1) ? blockData.getBits(13, 22) : (deUint32)-1;
 
-    return setTexelColors(dst, &colorEndpoints[0], &texelWeights[0], ccs, partitionIndexSeed, numPartitions, blockWidth, blockHeight, isSRGB, isLDR, &colorEndpointModes[0]);
+    return setTexelColors(dst, &colorEndpoints[0], &texelWeights[0], ccs, partitionIndexSeed, numPartitions, blockWidth, blockHeight, isSRGB, isLDR, &layout.colorEndpointModes[0]);
 }
 
-// Returns -1 on error, 0 if LDR, 1 if HDR
+// Returns -1 on error, 0 if LDR, 1 if HDR (an HDR void-extent, or any partition with an HDR endpoint mode, used by a texel or not).
+// rg: Rejects exactly the blocks decompress_hdr() rejects with its default rejectVoidExtentNaNInf=true (the same validateBlock()), without
+// decoding texels.
 int isHDR(const Block128& blockData, int blockWidth, int blockHeight)
 {
-    // Decode block mode.
-    const ASTCBlockMode blockMode = getASTCBlockMode(blockData.getBits(0, 10));
-
-    // Check for block mode errors.
-    if (blockMode.isError)
+    BlockLayout layout;
+    if (!validateBlock(blockData, blockWidth, blockHeight, true, layout))
         return -1;
 
-    // Separate path for void-extent.
-    if (blockMode.isVoidExtent)
+    if (layout.blockMode.isVoidExtent)
+        return layout.isHDRVoidExtent ? 1 : 0;
+
+    for (int i = 0; i < layout.numPartitions; i++)
     {
-        const bool isHDRBlock = blockData.isBitSet(9);
-        return isHDRBlock ? 1 : 0;
-    }
-
-    // Compute weight grid values.
-    const int numWeights = computeNumWeights(blockMode);
-    const int numWeightDataBits = computeNumRequiredBits(blockMode.weightISEParams, numWeights);
-    const int numPartitions = (int)blockData.getBits(11, 12) + 1;
-
-    // Check for errors in weight grid, partition and dual-plane parameters.
-    if ((numWeights > 64) ||
-        (numWeightDataBits > 96) ||
-        (numWeightDataBits < 24) ||
-        (blockMode.weightGridWidth > blockWidth) ||
-        (blockMode.weightGridHeight > blockHeight) ||
-        ((numPartitions == 4) && blockMode.isDualPlane))
-    {
-        return -1;
-    }
-
-    // Compute number of bits available for color endpoint data.
-    const bool  isSingleUniqueCem = (numPartitions == 1) || (blockData.getBits(23, 24) == 0);
-
-    const int   extraCemBitsStart = 127 - numWeightDataBits - (isSingleUniqueCem ? -1
-        : (numPartitions == 4) ? 7
-        : (numPartitions == 3) ? 4
-        : (numPartitions == 2) ? 1
-        : 0);
-
-    // Decode color endpoint modes.
-    deUint32 colorEndpointModes[4];
-    decodeColorEndpointModes(&colorEndpointModes[0], blockData, numPartitions, extraCemBitsStart);
-
-    for (int i = 0; i < numPartitions; i++)
-    {
-        if (isColorEndpointModeHDR(colorEndpointModes[i]))
+        if (isColorEndpointModeHDR(layout.colorEndpointModes[i]))
             return 1;
     }
 
@@ -1927,16 +1955,16 @@ half_float float_to_half(float val, bool toward_zero)
         }
     }
 
-    assert((0 <= m) && (m <= 1024));
+    BASISU_ASSERT((0 <= m) && (m <= 1024));
     if (m == 1024)
     {
         e++;
         m = 0;
     }
 
-    assert((s >= 0) && (s <= 1));
-    assert((e >= 0) && (e <= 31));
-    assert((m >= 0) && (m <= 1023));
+    BASISU_ASSERT((s >= 0) && (s <= 1));
+    BASISU_ASSERT((e >= 0) && (e <= 31));
+    BASISU_ASSERT((m >= 0) && (m <= 1023));
 
     half_float result = (half_float)((s << 15) | (e << 10) | m);
     return result;
@@ -1990,9 +2018,9 @@ float half_to_float(half_float hval)
     e = e + (127 - 15);
     m = m << 13;
 
-    assert(s <= 1);
-    assert(m <= 0x7FFFFF);
-    assert(e <= 255);
+    BASISU_ASSERT(s <= 1);
+    BASISU_ASSERT(m <= 0x7FFFFF);
+    BASISU_ASSERT(e <= 255);
 
     x.u = m | (e << 23) | (s << 31);
     return x.f;
@@ -2013,7 +2041,7 @@ static void convert_from_half_to_float_prec(uint32_t n, float* pVals)
 
     for (uint32_t i = 0; i < n; i++)
     {
-        assert(pVals[i] == half_to_float(float_to_half(pVals[i], true)));
+        BASISU_ASSERT(pVals[i] == half_to_float(float_to_half(pVals[i], true)));
     }
 #else
     // This ensures the values are rounded towards zero as half floats.
@@ -2024,18 +2052,35 @@ static void convert_from_half_to_float_prec(uint32_t n, float* pVals)
 #endif
 }
 
+// rg: True for the 14 standard ASTC 2D block sizes. Other sizes are caller errors: wider or taller than 12 overruns this file's fixed size
+// buffers (MAX_BLOCK_WIDTH/HEIGHT), and interpolateWeights() divides by (blockWidth-1) and (blockHeight-1).
+static bool isValidBlockSize(int blockWidth, int blockHeight)
+{
+    static const int s_sizes[14][2] = { { 4, 4 }, { 5, 4 }, { 5, 5 }, { 6, 5 }, { 6, 6 }, { 8, 5 }, { 8, 6 }, { 8, 8 }, { 10, 5 }, { 10, 6 }, { 10, 8 }, { 10, 10 }, { 12, 10 }, { 12, 12 } };
+    for (int i = 0; i < 14; i++)
+        if ((s_sizes[i][0] == blockWidth) && (s_sizes[i][1] == blockHeight))
+            return true;
+    return false;
+}
+
 // Assumes the decode_unorm8 extension is active (only upper 8 bits used).
+// Returns false on an invalid block, and on any HDR block (an HDR void-extent or any HDR endpoint mode; the LDR profile rejects it as a whole
+// block, an owner rule stricter than the spec's per-texel error color): pDst then holds the error color (magenta) for the whole block.
 bool decompress_ldr(uint8_t *pDst, const uint8_t * data, bool isSRGB, int blockWidth, int blockHeight, bool rejectVoidExtentNaNInf)
 {
+    if ((!pDst) || (!data) || (!isValidBlockSize(blockWidth, blockHeight)))
+    {
+        BASISU_ASSERT_CALLER_ERROR();
+        return false;
+    }
+
     float linear[MAX_BLOCK_WIDTH * MAX_BLOCK_HEIGHT * 4];
 
     const Block128 blockData(data);
 
     // isSRGB is true, this writes uint8_t's. Otherwise it writes floats.
-    if (decompressBlock(isSRGB ? (void*)pDst : (void*)&linear[0], blockData, blockWidth, blockHeight, isSRGB, true, rejectVoidExtentNaNInf) != DECOMPRESS_RESULT_VALID_BLOCK)
-    {
-        return false;
-    }
+    // Every path through decompressBlock() writes all texels (the error color on failure), so on failure linear[] is still converted below.
+    const bool success = (decompressBlock(isSRGB ? (void*)pDst : (void*)&linear[0], blockData, blockWidth, blockHeight, isSRGB, true, rejectVoidExtentNaNInf) == DECOMPRESS_RESULT_VALID_BLOCK);
 
     if (!isSRGB)
     {
@@ -2053,11 +2098,18 @@ bool decompress_ldr(uint8_t *pDst, const uint8_t * data, bool isSRGB, int blockW
         }
     }
 
-    return true;
+    return success;
 }
 
+// Returns false on an invalid block: pDstRGBA then holds the error color (1, 0, 1, 1) for the whole block.
 bool decompress_hdr(float* pDstRGBA, const uint8_t* data, int blockWidth, int blockHeight, bool rejectVoidExtentNaNInf)
 {
+    if ((!pDstRGBA) || (!data) || (!isValidBlockSize(blockWidth, blockHeight)))
+    {
+        BASISU_ASSERT_CALLER_ERROR();
+        return false;
+    }
+
     const Block128 blockData(data);
 
     if (decompressBlock(pDstRGBA, blockData, blockWidth, blockHeight, false, false, rejectVoidExtentNaNInf) != DECOMPRESS_RESULT_VALID_BLOCK)
@@ -2073,6 +2125,12 @@ bool decompress_hdr(float* pDstRGBA, const uint8_t* data, int blockWidth, int bl
 bool is_hdr(const uint8_t* data, int blockWidth, int blockHeight, bool& is_hdr_flag)
 {
     is_hdr_flag = false;
+
+    if ((!data) || (!isValidBlockSize(blockWidth, blockHeight)))
+    {
+        BASISU_ASSERT_CALLER_ERROR();
+        return false;
+    }
 
     const Block128 blockData(data);
 

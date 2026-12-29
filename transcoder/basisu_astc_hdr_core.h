@@ -40,8 +40,8 @@ namespace basist
 	// This is not lossless
 	inline half_float qlog_to_half(uint32_t qlog, uint32_t bits)
 	{
-		assert((bits >= 7U) && (bits <= 16U));
-		assert(qlog < (1U << bits));
+		BASIST_ASSERT((bits >= 7U) && (bits <= 16U));
+		BASIST_ASSERT(qlog < (1U << bits));
 
 		int C = qlog << (16 - bits);
 		return astc_helpers::qlog16_to_half(C);
@@ -179,6 +179,7 @@ namespace basist
 		struct fast_bc6h_params
 		{
 			uint32_t m_num_diff_endpoint_modes_to_try;
+			// Valid range: [0, 32] (BC6H has 32 2-subset patterns; values >= 32 try all 32).
 			uint32_t m_max_2subset_pats_to_try;
 
 			bool m_hq_ls;

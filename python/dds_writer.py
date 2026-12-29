@@ -4,7 +4,7 @@
 # It writes a DX9-style DDS header, and optionally a DX10 extension header,
 # followed by the raw compressed blocks.
 #
-# No mipmaps, no cubes, no 3D volumes – exactly like the original C code.
+# No mipmaps, no cubes, no 3D volumes - exactly like the original C code.
 
 import struct
 import sys
@@ -42,6 +42,7 @@ DDSCAPS_TEXTURE = 0x00001000
 class DXGI_FORMAT:
     UNKNOWN        = 0
     BC1_UNORM      = 71
+    BC2_UNORM      = 74
     BC3_UNORM      = 77
     BC4_UNORM      = 80
     BC5_UNORM      = 83
@@ -211,6 +212,7 @@ class DDSWriter:
                 not force_dx10_header and
                 dxgi_format in (
                     DXGI_FORMAT.BC1_UNORM,
+                    DXGI_FORMAT.BC2_UNORM,
                     DXGI_FORMAT.BC3_UNORM,
                     DXGI_FORMAT.BC4_UNORM,
                     DXGI_FORMAT.BC5_UNORM,
@@ -220,6 +222,8 @@ class DDSWriter:
             if use_legacy:
                 if dxgi_format == DXGI_FORMAT.BC1_UNORM:
                     ddpf_dwFourCC = make_fourcc('D', 'X', 'T', '1')
+                elif dxgi_format == DXGI_FORMAT.BC2_UNORM:
+                    ddpf_dwFourCC = make_fourcc('D', 'X', 'T', '3')
                 elif dxgi_format == DXGI_FORMAT.BC3_UNORM:
                     ddpf_dwFourCC = make_fourcc('D', 'X', 'T', '5')
                 elif dxgi_format == DXGI_FORMAT.BC4_UNORM:

@@ -1,0 +1,25 @@
+[package]
+name = "xuastc-dec-cli"
+description = "Command line tool for xuastc-dec: inspect/validate XUASTC LDR .ktx2 files, write .astc and .png"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "../README.md"
+
+[[bin]]
+name = "xuastc-dec"
+path = "src/main.rs"
+# The library's docs are the documentation (`cargo doc` would otherwise write both to target/doc/xuastc_dec).
+doc = false
+
+# Zero external dependencies (uses an internal stored-DEFLATE PNG writer). tex-files: the shared
+# .astc/.dds writers.
+[dependencies]
+xuastc-dec = { path = "../xuastc-dec", version = "0.1.0" }
+tex-files = { path = "../tex-files", version = "0.1.0" }
+
+[lints]
+workspace = true

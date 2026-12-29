@@ -3,32 +3,52 @@ requires = ["setuptools>=65", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "basisu-py"
-version = "0.2.0"
-description = "Python bindings for Basis Universal encoder/transcoder v2.x with native + WASM backend"
+name = "basisu"
+# The version is basisu_py.__version__ (it follows the library version, BASISU_LIB_VERSION: 300 = "3.00")
+dynamic = ["version"]
+description = "Basis Universal supercompressed GPU texture encoder and transcoder (KTX2), with native and WASM backends"
 authors = [
     { name = "Binomial LLC", email = "stephanie@binomial.info" }
 ]
-license = { text = "Apache 2.0" }
-readme = "README.md"
-requires-python = ">=3.8"
+license = { text = "Apache-2.0" }
+readme = "README_PYPI.md"
+requires-python = ">=3.11"
 
+# Pillow is optional (only needed to pass Pillow images, so a caller who does already has it); the example scripts need more: see
+# README.md. wasmtime stays required while the one wheel also serves platforms without a native module.
 dependencies = [
     "numpy",
-    "Pillow",
-    "imageio>=2.22",
     "wasmtime",
 ]
 
+keywords = ["texture", "compression", "gpu", "ktx2", "basis universal", "astc", "bc7", "etc", "transcoder"]
+
 classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Topic :: Multimedia :: Graphics",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Programming Language :: C++",
     "Operating System :: OS Independent",
     "License :: OSI Approved :: Apache Software License",
 ]
 
+[project.urls]
+Homepage = "https://github.com/BinomialLLC/basis_universal"
+Documentation = "https://github.com/BinomialLLC/basis_universal/wiki"
+Issues = "https://github.com/BinomialLLC/basis_universal/issues"
+
+[tool.setuptools.dynamic]
+version = { attr = "basisu_py.__version__" }
+
 [tool.setuptools]
 include-package-data = true
+license-files = ["LICENSE", "NOTICE", "LICENSES/*.txt", "LICENSES_THIRD_PARTY/*"]   # LICENSES_THIRD_PARTY: the WASM modules' runtime
 
 [tool.setuptools.packages.find]
 include = ["basisu_py*"]
@@ -38,7 +58,11 @@ basisu_py = [
     "*.so",
     "*.pyd",
     "*.py",
-    "wasm/*.wasm",
+    "wasm/*_st.wasm",   # the single threaded WASM modules (the *_mt.wasm ones are unused by basisu_py)
     "wasm/*.py",
     "README.md",
 ]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-rs"

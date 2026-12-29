@@ -1,4 +1,18 @@
 // example_transcoding.cpp: Very simple transcoding-only example. Does not depend on the basisu encoder library at all, just basisu_transcoder.cpp.
+// Copyright (C) 2019-2026 Binomial LLC. All Rights Reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 // You can use AMD Compressonator or Microsoft's DirectXTex tools on github to view the written DX10 .DDS file.
 //
 // Two demos run in main():
@@ -13,6 +27,7 @@
 
 #include "../transcoder/basisu_transcoder.h"
 #include "utils.h"
+#include "../encoder/basisu_debug_build.h"
 #include <string>
 
 // ============================================================================================================
@@ -139,20 +154,22 @@ static bool transcode_dds_to_bmps(const char* pName, const char* pOutput_prefix)
 
 int main()
 {
-    basist::basisu_transcoder_init();
+    basisu_print_debug_build_banner(); // first line of Debug builds: "DEBUG build (assertions enabled)" (encoder/basisu_debug_build.h)
+
+    basist::basisu_transcoder_init(true);
 
     // Read the .KTX2 file's data into memory.
     utils::uint8_vec ktx2_file_data;
-    if (!utils::read_file("../test_files/base_xuastc_arith.ktx2", ktx2_file_data))
+    if (!utils::read_file("../test_files/lake_xuastc_arith.ktx2", ktx2_file_data))
     {
-        if (!utils::read_file("base_xuastc_arith.ktx2", ktx2_file_data))
+        if (!utils::read_file("lake_xuastc_arith.ktx2", ktx2_file_data))
         {
-            fprintf(stderr, "Can't read file ../test_files/base_xuastc_arith.ktx2 or base_xuastc_arith.ktx2\n");
+            fprintf(stderr, "Can't read file ../test_files/lake_xuastc_arith.ktx2 or lake_xuastc_arith.ktx2\n");
             return EXIT_FAILURE;
         }
     }
 
-    printf("Read file base_xuastc_arith.ktx2\n");
+    printf("Read file lake_xuastc_arith.ktx2\n");
 
     if (ktx2_file_data.size() > UINT32_MAX)
     {
@@ -189,7 +206,11 @@ int main()
     }
 
     // Begin transcoding (this will be a no-op with UASTC HDR textures, but you still need to do it. For ETC1S it'll unpack the global codebooks).
-    transcoder.start_transcoding();
+    if (!transcoder.start_transcoding())
+    {
+        fprintf(stderr, "transcoder.start_transcoding() failed\n");
+        return EXIT_FAILURE;
+    }
 
     // Transcode to BC7 and write a BC7 .DDS file.
                 

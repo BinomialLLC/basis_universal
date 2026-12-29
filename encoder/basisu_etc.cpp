@@ -209,7 +209,7 @@ namespace basisu
 				{
 					const uint32_t x = *pTable++;
 
-#ifdef _DEBUG
+#if BASISU_DEBUG_CHECKS
 					const uint32_t diff = x & 1;
 					const uint32_t inten = (x >> 1) & 7;
 					const uint32_t selector = (x >> 4) & 3;
@@ -242,8 +242,11 @@ namespace basisu
 		block.m_bytes[3] = static_cast<uint8_t>(((inten | (inten << 3)) << 2) | (diff << 1));
 
 		const uint32_t etc1_selector = g_selector_index_to_etc1[(best_x >> 4) & 3];
-		*reinterpret_cast<uint16_t*>(&block.m_bytes[4]) = (etc1_selector & 2) ? 0xFFFF : 0;
-		*reinterpret_cast<uint16_t*>(&block.m_bytes[6]) = (etc1_selector & 1) ? 0xFFFF : 0;
+		// memcpy, not uint16_t* stores: avoids strict-aliasing UB (m_bytes shares a union with m_uint64). Each half is 0x0000 or 0xFFFF, so
+		// the bytes are the same on any endianness, and the fixed-size memcpy compiles to the same 16-bit stores as the old code.
+		const uint16_t sel_msb = (etc1_selector & 2) ? 0xFFFF : 0, sel_lsb = (etc1_selector & 1) ? 0xFFFF : 0;
+		memcpy(&block.m_bytes[4], &sel_msb, sizeof(sel_msb));
+		memcpy(&block.m_bytes[6], &sel_lsb, sizeof(sel_lsb));
 
 		const uint32_t best_packed_c0 = (best_x >> 8) & 255;
 		if (diff)
@@ -809,7 +812,7 @@ namespace basisu
 		//const uint8_t* pSelectors = &m_best_solution.m_selectors[0];
 		const uint8_t* pSelectors = m_pParams->m_pForce_selectors ? m_pParams->m_pForce_selectors : &m_best_solution.m_selectors[0];
 
-#if defined(DEBUG) || defined(_DEBUG)
+#if BASISU_DEBUG_CHECKS
 		{
 			// Ultimate sanity check on the returned error. 
 			// If this check fails, it likely means the SSE code diverged from C++ somehow, or there was an overflow somewhere.
@@ -1179,7 +1182,9 @@ namespace basisu
 
 			const color_rgba* pSrc_pixels = m_pParams->m_pSrc_pixels;
 						
-			if (!g_cpu_supports_sse41)
+#if BASISU_SUPPORT_SSE
+			if (!(g_use_simd_if_available && g_cpu_supports_sse41))
+#endif
 			{
 				for (uint32_t c = 0; c < n; c++)
 				{
@@ -1226,9 +1231,9 @@ namespace basisu
 						break;
 				}
 			}
+#if BASISU_SUPPORT_SSE
 			else
 			{
-#if BASISU_SUPPORT_SSE
 				if (pSelectors_to_use)
 				{
 					if (m_pParams->m_perceptual)
@@ -1246,8 +1251,8 @@ namespace basisu
 					else
 						find_selectors_linear_rgb_4_N_sse41((int64_t*)&total_error, &m_temp_selectors[0], block_colors, pSrc_pixels, n, trial_solution.m_error);
 				}
-#endif
 			}
+#endif
 
 			if (total_error < trial_solution.m_error)
 			{
@@ -1367,7 +1372,9 @@ namespace basisu
 				}
 				else
 				{
-					if (!g_cpu_supports_sse41)
+#if BASISU_SUPPORT_SSE
+					if (!(g_use_simd_if_available && g_cpu_supports_sse41))
+#endif
 					{
 						uint32_t cur_selector = 0, c;
 						for (c = 0; c < n; c++)
@@ -1389,9 +1396,9 @@ namespace basisu
 							++c;
 						}
 					}
+#if BASISU_SUPPORT_SSE
 					else
 					{
-#if BASISU_SUPPORT_SSE
 						uint32_t cur_selector = 0, c;
 
 						for (c = 0; c < n; c++)
@@ -1417,8 +1424,8 @@ namespace basisu
 						int64_t block_error;
 						perceptual_distance_rgb_4_N_sse41(&block_error, &m_temp_selectors[0], block_colors, pSrc_pixels, n, INT64_MAX);
 						total_error += block_error;
-#endif
 					}
+#endif
 				}
 			}
 			else

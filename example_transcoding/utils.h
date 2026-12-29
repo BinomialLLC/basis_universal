@@ -1797,6 +1797,12 @@ public:
 		m_width(width), m_height(height),
 		m_clip_rect(0, 0, width, height)
 	{
+		// Every pixel index (x + width * y) must fit in uint32_t.
+		if (((uint64_t)width * height) > UINT32_MAX)
+		{
+			fprintf(stderr, "image_u8: invalid dimensions %ux%u\n", width, height);
+			abort();
+		}
 		m_pixels.resize(width * height);
 	}
 
@@ -1840,6 +1846,13 @@ public:
 		m_width = width;
 		m_height = height;
 		m_clip_rect.set(0, 0, width, height);
+
+		// Every pixel index (x + width * y) must fit in uint32_t.
+		if (((uint64_t)width * height) > UINT32_MAX)
+		{
+			fprintf(stderr, "image_u8::init: invalid dimensions %ux%u\n", width, height);
+			abort();
+		}
 		m_pixels.resize(width * height);
 		return *this;
 	}
@@ -2043,10 +2056,6 @@ private:
 	}
 };
 
-//bool load_png(const char* pFilename, image_u8& img);
-
-//bool save_png(const char* pFilename, const image_u8& img, bool save_alpha);
-
 // Writes an uncompressed (no-RLE) Windows .BMP. Self-contained (no PNG library needed). save_alpha=true writes
 // 32-bpp BGRA using a BITMAPV4HEADER with explicit channel masks (so the alpha channel is unambiguously
 // recognized by viewers/tools); save_alpha=false writes 24-bpp BGR (rows padded to 4 bytes). Returns false on
@@ -2237,6 +2246,13 @@ public:
 		{
 			clear();
 			return *this;
+		}
+
+		// The pitch must cover the width, and every pixel index (x + y * pitch) must fit in uint32_t.
+		if ((p < w) || (((uint64_t)p * h) > UINT32_MAX))
+		{
+			fprintf(stderr, "imagef::crop: invalid dimensions %ux%u, pitch %u\n", w, h, p);
+			abort();
 		}
 
 		vec4F_array cur_state;

@@ -191,7 +191,7 @@ namespace basist
 
 	void pack_astc_solid_block(void* pDst_block, const color32& color);
 
-#ifdef _DEBUG
+#if BASISU_DEBUG_CHECKS
 	int astc_compute_texel_partition(int seed, int x, int y, int z, int partitioncount, bool small_block);
 #endif
 
@@ -200,7 +200,6 @@ namespace basist
 		union
 		{
 			uint8_t m_bytes[16];
-			uint32_t m_dwords[4];
 		};
 	};
 
@@ -250,10 +249,19 @@ namespace basist
 	bool transcode_uastc_to_etc1(const uastc_block& src_blk, void* pDst);
 	bool transcode_uastc_to_etc1(const uastc_block& src_blk, void* pDst, uint32_t channel);
 
-	void transcode_uastc_to_etc2_eac_a8(unpacked_uastc_block& unpacked_src_blk, color32 block_pixels[4][4], void* pDst);
+	bool transcode_uastc_to_etc2_eac_a8(unpacked_uastc_block& unpacked_src_blk, color32 block_pixels[4][4], void* pDst); // false if the block's ETC2 hint is invalid (corrupt data)
 	bool transcode_uastc_to_etc2_rgba(const uastc_block& src_blk, void* pDst);
+	// full_etc2: the color half is encoded from the decoded texels with the full ETC2 RGB encoder (etc2f, if BASISD_SUPPORT_FULL_ETC2_ENCODER and
+	// BASISD_SUPPORT_XUASTC are 1; high_quality selects its higher quality level), using the ETC1 block from UASTC's ETC1 hints (what the 2-argument
+	// version writes) as etc2f's ETC1 candidate, so the color half's RGB SSE is never higher than the 2-argument version's. The EAC alpha half is the same.
+	bool transcode_uastc_to_etc2_rgba(const uastc_block& src_blk, void* pDst, bool full_etc2, bool high_quality);
+	// One 8-byte ETC2 RGB block (cTFETC2_RGB). channel -1: RGB, exactly the color half transcode_uastc_to_etc2_rgba(src_blk, pDst, full_etc2, high_quality)
+	// writes at +8. channel 0-3: from that channel as gray (cDecodeFlagsTranscodeAlphaDataToOpaqueFormats uses 3), with transcode_uastc_to_etc1(src_blk, ..., channel)'s
+	// gray ETC1 block as etc2f's hint, so the RGB SSE against (c,c,c) is never higher than that block's. Without etc2f (full_etc2 false, or
+	// BASISD_SUPPORT_FULL_ETC2_ENCODER/BASISD_SUPPORT_XUASTC 0) it writes exactly what transcode_uastc_to_etc1() writes (ETC1 output), for both.
+	bool transcode_uastc_to_etc2_rgb(const uastc_block& src_blk, void* pDst, bool full_etc2, bool high_quality, int channel = -1);
 
-	// Packs 16 scalar values to BC4. Same PSNR as stb_dxt's BC4 encoder, around 13% faster.
+	// Packs 16 scalar values to BC4. Uses 8-value mode by default, and evaluates 6-value mode (a0 <= a1) on blocks containing 0 and/or 255 when it strictly lowers SSE (zero regressions; lossless on {0, c, 255}).
 	void encode_bc4(void* pDst, const uint8_t* pPixels, uint32_t stride);
 
 	void encode_bc1_solid_block(void* pDst, uint32_t fr, uint32_t fg, uint32_t fb);
@@ -266,8 +274,10 @@ namespace basist
 	};
 	void encode_bc1(void* pDst, const uint8_t* pPixels, uint32_t flags);
 
+#if 0
 	// Alternate PCA-free encoder, around 15% faster, same (or slightly higher) avg. PSNR
 	void encode_bc1_alt(void* pDst, const uint8_t* pPixels, uint32_t flags);
+#endif
 
 	void transcode_uastc_to_bc1_hint0(const unpacked_uastc_block& unpacked_src_blk, void* pDst);
 	void transcode_uastc_to_bc1_hint1(const unpacked_uastc_block& unpacked_src_blk, const color32 block_pixels[4][4], void* pDst, bool high_quality);

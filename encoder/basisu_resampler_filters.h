@@ -15,6 +15,7 @@
 #pragma once
 
 #include "../transcoder/basisu.h"
+#include <string>
 
 namespace basisu
 {
@@ -43,5 +44,8 @@ namespace basisu
 	float bell_filter(float t); /* box (*) box (*) box */
 
 	int find_resample_filter(const char *pName);
+
+	// All filter names in g_resample_filters, comma separated ("box, tent, ..."): for "unknown filter" messages.
+	std::string get_resample_filter_names();
 
 } // namespace basisu

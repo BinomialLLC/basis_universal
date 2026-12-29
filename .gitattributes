@@ -1,5 +1,8 @@
 # Normalize EOL for all files that Git considers text files.
 * text=auto eol=lf
+# Always force LF on shell and Python scripts (prevents WSL/Linux failures on Windows checkouts)
+*.sh text eol=lf
+*.py text eol=lf
 # Except for Windows-only / Visual Studio files
 *.bat eol=crlf
 *.sln eol=crlf

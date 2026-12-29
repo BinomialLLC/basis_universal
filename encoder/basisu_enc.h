@@ -15,6 +15,20 @@
 #pragma once
 #include "../transcoder/basisu.h"
 #include "../transcoder/basisu_transcoder_internal.h"
+#include "../transcoder/basisu_transcoder.h" // basist::transcoder_job_pool
+#include "../transcoder/basisu_job_pool.h" // basisu::job_pool, transcoder_job_pool_adapter, transcoder_job_pool_scope (implementation compiled in basisu_enc.cpp)
+
+// KTX2 support is always required (BASISD_SUPPORT_KTX2=1), and the encoder also requires Zstd (BASISD_SUPPORT_KTX2_ZSTD=1, compiling
+// zstd/zstd.c). Only the standalone transcoder (transcoder/basisu_transcoder.cpp on its own) can be built with BASISD_SUPPORT_KTX2_ZSTD=0.
+#if !BASISD_SUPPORT_KTX2
+#error "BASISD_SUPPORT_KTX2 must be 1 (BASISD_SUPPORT_KTX2=0 is no longer supported)."
+#endif
+#if !BASISD_SUPPORT_KTX2_ZSTD
+#error "The Basis Universal encoder requires Zstd (BASISD_SUPPORT_KTX2_ZSTD=1); only the transcoder can be built without it (BASISD_SUPPORT_KTX2_ZSTD=0)."
+#endif
+#ifndef BASISU_DEBUG_CHECKS
+#error "BASISU_DEBUG_CHECKS must be defined before this point (include basisu.h first)"
+#endif
 
 #include <mutex>
 #include <atomic>
@@ -24,12 +38,49 @@
 #include <unordered_map>
 #include <map>
 #include <ostream>
+#include <cmath>
 
 #if !defined(_WIN32) || defined(__MINGW32__)
 #include <libgen.h>
 #endif
 
+// ---- Encoder asserts -----------------------------------------------------------------------------------------------------------------------
+// The encoder's equivalents of the transcoder's BASIST_ASSERT_CALLER_ERROR() and BASIST_ASSERT(x) (see transcoder/basisu.h). New encoder code
+// should use these instead of plain assert(). Existing plain assert()'s are unchanged for now (TODO: convert them). Either macro may be redefined
+// before this header is included; the defaults are plain assert, so Release builds compile them out exactly like assert.
+//
+// Pick by asking what can trigger the condition:
+// 1. Input data (a corrupt or unsupported source image or file): don't assert. Print an error and return the failure.
+// 2. Only the caller (bad or null arguments, out of range parameters, calling in the wrong order): BASISU_ASSERT_CALLER_ERROR(), then the error
+//    message, then the failure return:
+//        if (!pSize) { BASISU_ASSERT_CALLER_ERROR(); error_printf("basis_compress: Need pSize parameter!\n"); return nullptr; }
+//    A build that redefines the macro may continue past it, so whatever follows must be safe: the failure return, never more work.
+// 3. Only a bug in the encoder (an internal invariant that can't fail for any input or caller): BASISU_ASSERT(x). Not safe to continue past.
+// BASISU_ASSERT(x)'s x must have no side effects (it's compiled out in Release).
+#ifndef BASISU_ASSERT_CALLER_ERROR
+#define BASISU_ASSERT_CALLER_ERROR() assert(0)
+#endif
+// The default is object-like so assert stringizes x unexpanded (the same Debug message as a plain assert); a redefinition may be function-like.
+#ifndef BASISU_ASSERT
+#define BASISU_ASSERT assert
+#endif
+
+// Fast math compiler options (gcc/clang -ffast-math, -Ofast or -ffinite-math-only, MSVC /fp:fast) are not supported when building the encoder: they let the compiler
+// assume NaN's/Inf's can't occur (which removes the encoder's checks for them on HDR inputs) and rewrite float comparisons, and gcc/clang also
+// enable flush to zero/denormals are zero, which breaks the half float helpers.
+// __FINITE_MATH_ONLY__ must be tested by value: gcc/clang always define it, as 0 unless finite math only (no NaN's/Inf's) is enabled.
+#if ((defined(__FAST_MATH__) && (__FAST_MATH__ != 0)) || (defined(__FINITE_MATH_ONLY__) && (__FINITE_MATH_ONLY__ != 0)) || (defined(_M_FP_FAST) && (_M_FP_FAST != 0))) && !defined(BASISU_ALLOW_UNSAFE_FP_MATH)
+	#error "Basis Universal requires strict IEEE-754 floating-point semantics (do not compile with -ffast-math / -Ofast / -ffinite-math-only / /fp:fast). Remove fast-math flags for bit-exact cross-ISA encoding, or define BASISU_ALLOW_UNSAFE_FP_MATH to override."
+#endif
+
 // This module is really just a huge grab bag of classes and helper functions needed by the encoder.
+
+// ARM64EC defines _M_X64 (and clang-cl ARM64EC also defines __x86_64__), so disable BASISU_SUPPORT_SSE centrally
+// for all ARM64EC builds (both MSVC cl.exe and clang-cl) to match CMakeLists.txt, .vcxproj files, and astcg/resampler.
+#if defined(BASISU_SUPPORT_SSE) && BASISU_SUPPORT_SSE && defined(_M_ARM64EC)
+#undef BASISU_SUPPORT_SSE
+#define BASISU_SUPPORT_SSE 0
+#endif
 
 #if BASISU_SUPPORT_SSE
 // Declared in basisu_kernels_imp.h, but we can't include that here otherwise it would lead to circular type errors.
@@ -42,22 +93,65 @@ namespace basisu
 	extern const uint8_t g_debug_font8x8_basic[127 - 32 + 1][8];
 	extern float g_srgb_to_linear_table[256]; // sRGB EOTF->linear light [0,1], 1=~100 nits
 
+	// basist::get_build_config_fingerprint() as the encoder library was compiled (its own transcoder build must match it, see basisu_api_test).
+	uint64_t get_lib_transcoder_config_fingerprint();
+
 	// true if basisu_encoder_init() has been called and returned.
 	extern bool g_library_initialized;
 
 	// Encoder library initialization.
 	// This function MUST be called before encoding anything!
 	// Returns false if library initialization fails.
-	bool basisu_encoder_init(bool use_opencl = false, bool opencl_force_serialization = false);
+	// use_simd_if_available: hint; if true (the default), the encoder and the transcoder it initializes use their optional SIMD (SSE 4.1/AVX2/AVX-512 (fpng2)/WASM SIMD/ARM64 NEON)
+	// code paths when compiled in and supported by the CPU (detected at runtime). If false, the encoder never uses them during normal encoding.
+	// Note: basist::basisu_transcoder_init() is strictly one-shot/immutable. If the transcoder was already initialized before basisu_encoder_init() (or across
+	// basisu_encoder_deinit() + re-init): (a) if the transcoder was initialized with SIMD disabled while SIMD is available, basisu_encoder_init(..., true) warns and
+	// disables encoder SIMD to match; (b) if the transcoder was initialized with SIMD enabled, basisu_encoder_init(..., false) warns and keeps encoder SIMD disabled
+	// (the already-initialized transcoder cannot be changed). Explicit non-Auto astcg::encode_params::m_simd_isa overrides (used by self-tests) bypass g_use_simd_if_available.
+	// Assumes default IEEE-754 round-to-nearest-even (FE_TONEAREST) rounding mode; non-default rounding modes are unsupported.
+	bool basisu_encoder_init(bool use_opencl = false, bool opencl_force_serialization = false, bool use_simd_if_available = true);
 	void basisu_encoder_deinit();
+
+	// Global constructor sanity check (a workaround for WASI hosts that don't run C++ global constructors): returns true if the encoder's C++
+	// global constructors (dynamic initializers) have run. Always true in native builds. False if e.g. a WASI command module's exports are called
+	// without running _start: such a module must be built as a reactor (-mexec-model=reactor) and the host must call _initialize once first.
+	bool basisu_encoder_global_ctors_were_called();
+
+	// Runtime IEEE-754 floating-point environment check (detects compiler fast-math, CPU FTZ/DAZ, non-default
+	// rounding mode, and—when BASISU_DETECT_FP_CONTRACTION != 0—FMA contraction). Called once during
+	// basisu_encoder_init(); prints a stderr warning (if only FMA contraction is active; silence with
+	// -DBASISU_DETECT_FP_CONTRACTION=0) or error (if fast-math / FTZ-DAZ / non-default rounding mode is active)
+	// and continues. Quiet (zero output) on normal IEEE-754 compliant builds.
+	struct fp_env_status
+	{
+		bool m_ok;                   // true iff m_fast_math, m_fma_contract, m_ftz_daz, and m_non_default_rounding are all false
+		bool m_fast_math;            // true iff any compiler fast-math issue below was detected
+		bool m_fast_math_macro;      // __FAST_MATH__, __FINITE_MATH_ONLY__ != 0, _M_FP_FAST, or GCC unsafe-FP macro defined
+		bool m_no_nans;              // quiet NaN / Inf semantics broken (-ffinite-math-only / -ffast-math / /fp:fast)
+		bool m_reassociation;        // algebraic reassociation (1 + 2^70) - 2^70 != 0 (-fassociative-math / -ffast-math)
+		bool m_signed_zero_broken;   // (-0.0f) + (+0.0f) != +0.0f (-fno-signed-zeros / -ffast-math / /fp:fast)
+		bool m_reciprocal_approx;    // division rounding broken: 41.0f / 41.0f != 1.0f or 1.0f/3.0f != 0x3eaaaaabU (-freciprocal-math / -mrecip)
+		bool m_fma_contract;         // build contracts a*b+c to FMA (scalar or 4-lane SIMD; missing -ffp-contract=off)
+		bool m_ftz_daz;              // subnormal floats flushed to zero at runtime (crtfastmath.o or MXCSR/FPCR FTZ/DAZ)
+		bool m_non_default_rounding; // non-default IEEE-754 rounding mode active (expected FE_TONEAREST)
+	};
+
+	fp_env_status check_fp_environment();
 
 	// basisu_kernels_sse.cpp - will be a no-op and g_cpu_supports_sse41 will always be false unless compiled with BASISU_SUPPORT_SSE=1
 	extern bool g_cpu_supports_sse41;
+	// Detected at basisu_encoder_init() via astcg::detect_cpu_caps() (full x86-64-v3 / MSVC /arch:AVX2 + OSXSAVE/XGETBV envelope); always false unless compiled with BASISU_SUPPORT_AVX2=1
+	extern bool g_cpu_supports_avx2;
+	// Records the use_simd_if_available flag passed to basisu_encoder_init() (checked by all encoder SIMD paths:
+	// CPPSPMD ETC1S [SSE 4.1/WASM SIMD], astcg/bc7e_scalar/metrics_fast [SSE 4.1/WASM SIMD/AVX2/NEON], and
+	// resampler_fast [SSE 4.1/WASM SIMD/NEON]; basisu_encoder_init() also passes it to fpng2 via fpng2::fpng_set_simd_level()).
+	extern bool g_use_simd_if_available;
 
 	extern void detect_sse41();
+	extern void detect_avx2();
 		
-	void error_vprintf(const char* pFmt, va_list args);
-	void error_printf(const char *pFmt, ...);
+	void error_vprintf(const char* pFmt, va_list args) BASISU_PRINTF_FORMAT(1, 0);
+	void error_printf(const char *pFmt, ...) BASISU_PRINTF_FORMAT(1, 2);
 	
 	template <typename... Args>
 	inline void fmt_error_printf(const char* pFmt, Args&&... args)
@@ -66,6 +160,20 @@ namespace basisu
 		if (!fmt_variants(res, pFmt, fmt_variant_vec{ fmt_variant(std::forward<Args>(args))... }))
 			return;
 		error_printf("%s", res.c_str());
+	}
+
+	// Warnings: "Warning: " prefix, always stdout, never suppressed by -quiet (stderr is for errors only).
+	// Pass the message without its own "Warning:" prefix.
+	void warning_vprintf(const char* pFmt, va_list args) BASISU_PRINTF_FORMAT(1, 0);
+	void warning_printf(const char* pFmt, ...) BASISU_PRINTF_FORMAT(1, 2);
+
+	template <typename... Args>
+	inline void fmt_warning_printf(const char* pFmt, Args&&... args)
+	{
+		std::string res;
+		if (!fmt_variants(res, pFmt, fmt_variant_vec{ fmt_variant(std::forward<Args>(args))... }))
+			return;
+		warning_printf("%s", res.c_str());
 	}
 
 	void platform_sleep(uint32_t ms);
@@ -220,7 +328,182 @@ namespace basisu
 		return n;
 	}
 
+	// Pure-ASCII case helpers: fold ONLY 'A'..'Z' <-> 'a'..'z', leaving bytes >= 0x80 (e.g. UTF-8) untouched and ignoring LC_CTYPE
+	// (e.g. Turkish 'I'/'i' and single-byte locale high-byte case folding).
+	inline char ascii_tolower(char c)
+	{
+		return ((c >= 'A') && (c <= 'Z')) ? (char)(c + ('a' - 'A')) : c;
+	}
+
+	inline char ascii_toupper(char c)
+	{
+		return ((c >= 'a') && (c <= 'z')) ? (char)(c - ('a' - 'A')) : c;
+	}
+
+	inline int ascii_strcasecmp(const char* pA, const char* pB)
+	{
+		assert(pA && pB);
+		for (; ; pA++, pB++)
+		{
+			const int ca = (unsigned char)ascii_tolower(*pA);
+			const int cb = (unsigned char)ascii_tolower(*pB);
+			if (ca != cb)
+				return ca - cb;
+			if (!ca)
+				return 0;
+		}
+	}
+
+	inline int ascii_strncasecmp(const char* pA, const char* pB, size_t n)
+	{
+		assert((!n) || (pA && pB));
+		for (size_t i = 0; i < n; i++)
+		{
+			const int ca = (unsigned char)ascii_tolower(pA[i]);
+			const int cb = (unsigned char)ascii_tolower(pB[i]);
+			if (ca != cb)
+				return ca - cb;
+			if (!ca)
+				return 0;
+		}
+		return 0;
+	}
+
 	bool string_begins_with(const std::string& str, const char* pPhrase);
+
+	// Formats v exactly like printf("%f") (g_format false) or printf("%g") (g_format true) in the "C" locale, whatever the process's C locale is:
+	// printf's digits, sign and exponent don't depend on the locale, only its decimal separator does (e.g. ',' after setlocale(LC_ALL, "de-DE")),
+	// and that's put back to '.'. For numbers written into files (e.g. the LDRUpconversionMultiplier key value; read back with
+	// basist::parse_decimal_float()). When precision >= 0, uses "%.*f" / "%.*g"; when precision < 0, uses default precision.
+	std::string format_float_c_locale(double v, bool g_format);
+	std::string format_float_c_locale(double v, bool g_format, int precision);
+
+	// Locale-independent "C"-locale ASCII decimal float parser (always uses '.' as the decimal point, never ',').
+	// Parses standard decimal floats ([ws*][+|-](digits[.digits*]|.digits)[(e|E)[+|-]digits]) identically across all platforms
+	// (rejecting inf, nan, and 0x hex floats). Optional ppEnd points to the first unconsumed character (or pStr on no conversion).
+	// Thread-safe and leak-free via cached _strtod_l/strtod_l on MSVC, glibc, macOS, FreeBSD, and Android API 26+;
+	// on minimal targets without strtod_l (e.g. WASI/Emscripten/MinGW/musl) falls back to localeconv()/strtod().
+	double parse_double_c_locale(const char* pStr, const char** ppEnd = nullptr);
+
+	// True if the len bytes at pStr are well-formed UTF-8 (RFC 3629: no overlongs, surrogates, > U+10FFFF, stray or truncated sequences); 0 bytes are valid.
+	bool is_valid_utf8(const char* pStr, size_t len);
+	inline bool is_valid_utf8(const std::string& str) { return is_valid_utf8(str.data(), str.size()); }
+
+	// File identity helpers, e.g. to refuse writing an output over an input or over an earlier output. Why this way:
+	// - Not std::filesystem (equivalent/weakly_canonical): on Windows it throws on non-UTF-8 names (that crashed basisu.exe), guarding it
+	//   needs try/catch (basisu avoids exceptions; WASI builds use -fno-exceptions), and it differs across platforms (realpath doesn't fold case
+	//   on WSL /mnt).
+	// - Path strings alone miss hard links, symlinks, case aliases and other spellings. So an existing file is identified by the OS: get_file_id(),
+	//   POSIX/WASI stat()'s (st_dev, st_ino); Windows the volume serial + 128-bit file ID (FileIdInfo, which ReFS needs), else
+	//   GetFileInformationByHandle()'s 64-bit index. Only C/OS APIs that return error codes.
+	// - Windows names are UTF-8 (the tools assume the UTF-8 manifest on Windows).
+	// - A file that doesn't exist yet (e.g. an output a later input would also write) has no ID: get_path_key() gives a normalized absolute path for it.
+	// - Fail open: any failure (missing file, a NUL in the name, invalid UTF-8 on Windows, an OS call failing, an all-zero ID) gives no ID / an empty
+	//   key, which never matches. Callers treat that as "different", so a bug here can never block a write: no regression vs. no check at all.
+	struct file_id
+	{
+		uint64_t m_dev;
+		uint64_t m_index;
+		uint64_t m_index_hi;
+
+		// An all-zero index (the device is ignored) is no ID: get_file_id() never returns one and file_registry treats one as no ID.
+		bool is_zero() const { return (!m_index) && (!m_index_hi); }
+		bool operator==(const file_id& rhs) const { return (m_dev == rhs.m_dev) && (m_index == rhs.m_index) && (m_index_hi == rhs.m_index_hi); }
+		bool operator!=(const file_id& rhs) const { return !(*this == rhs); }
+		bool operator<(const file_id& rhs) const
+		{
+			if (m_dev != rhs.m_dev)
+				return m_dev < rhs.m_dev;
+			if (m_index != rhs.m_index)
+				return m_index < rhs.m_index;
+			return m_index_hi < rhs.m_index_hi;
+		}
+	};
+	struct file_id_hasher
+	{
+		size_t operator()(const file_id& id) const { return (size_t)((id.m_index * 0x9E3779B97F4A7C15ull) ^ (id.m_index_hi * 0xC2B2AE3D27D4EB4Full) ^ id.m_dev); }
+	};
+	// False if the file doesn't exist or anything fails (also for an all-zero ID: some file systems report 0 for every file).
+	bool get_file_id(const std::string& filename, file_id& id);
+
+	// The absolute path of a file, for messages: Windows GetFullPathNameW() ('\' separators; the file needn't exist); POSIX realpath() (it must
+	// exist); WASI not available. Empty on failure.
+	std::string get_full_path(const std::string& filename);
+
+	// A normalized absolute path, for comparing names of files that may not exist yet. Windows: GetFullPathNameW(), case folded (as UTF-8). POSIX:
+	// realpath() of the file, else realpath() of its directory + the name, else getcwd() + the name normalized lexically; WASI: the lexical form.
+	// Lexical forms don't resolve symlinks (so "out/x" and "out/sub/../x" can differ when sub doesn't exist): they're only used for files that
+	// don't exist, which can't be overwritten anyway. Empty on any failure.
+	std::string get_path_key(const std::string& filename);
+
+	// True if a and b name the same file: both file IDs read -> they're equal; only one read (one exists, the other doesn't) -> false; neither ->
+	// both path keys are non-empty and equal. Fail open: false when nothing can be determined.
+	bool is_same_file(const std::string& a, const std::string& b);
+
+	// Files and their owners (e.g. the inputs, or the outputs written so far, with an index as the owner), found in O(1), with the same rule as
+	// is_same_file(): an entry whose file ID was read is matched by ID only (a path key match can't override IDs that differ); an entry without an
+	// ID (the file didn't exist yet, or its ID couldn't be read) is matched by path key. add() records the ID, or else the key; call it again after
+	// writing a file to switch that entry to its ID (it keeps the key entry's owner). The first owner of an ID or key is kept. An all-zero ID is
+	// no ID. find() returns the owner, or -1. Fail open.
+	class file_registry
+	{
+	public:
+		file_registry() { }
+		explicit file_registry(const basisu::vector<std::string>& filenames) { add(filenames); }
+
+		void add(const std::string& filename, int owner);
+		void add(const basisu::vector<std::string>& filenames);	// owner = the position in filenames
+		int find(const std::string& filename) const;
+
+		// The same with the key and ID given (pId nullptr: no ID), e.g. for tests.
+		void add_entry(const std::string& key, const file_id* pId, int owner);
+		int find_entry(const std::string& key, const file_id* pId) const;
+
+	private:
+		struct string_hasher { size_t operator()(const std::string& s) const; };
+		basisu::hash_map<file_id, int, file_id_hasher> m_ids;
+		basisu::hash_map<std::string, int, string_hasher> m_keys_no_id;
+	};
+
+	// The tools' shared output checks; each prints its error (error_printf) and returns false. check_output_not_input(): out_filename is one of
+	// the inputs registered in inputs (owner = index into in_filenames); with pMsg the message is returned there instead of printed (e.g. for
+	// worker threads, which report errors through their own path). check_output_path_dir(): -output_path certainly isn't an existing directory
+	// (missing, or a file); when it can't be determined it passes (the writes report their own errors).
+	bool check_output_not_input(const std::string& out_filename, const file_registry& inputs, const basisu::vector<std::string>& in_filenames, std::string* pMsg = nullptr);
+	bool check_output_path_dir(const std::string& output_path);
+
+	// Strict number parsing for the command line tools: no exceptions, no locale changes, no isdigit()/isspace() (safe on any char). On failure
+	// val is untouched. Leading whitespace (" \t\n\v\f\r") is skipped; anything after the number (even whitespace), an empty string, overflow
+	// and a value outside [lo,hi] are errors. A null pStr or lo > hi is a caller error (debug assert, then false); bad text never asserts.
+	// - parse_int_strict(): [+|-] decimal digits (leading zeros are decimal, not octal).
+	// - parse_uint_strict(): [+] digits; any '-' is an error (even "-0"). base 10, or 16 with an optional 0x/0X.
+	// - parse_float_strict(): [+|-] (digits [. digits*] | . digits) [(e|E) [+|-] digits], then parse_double_c_locale(), which must take all of it. Hex floats,
+	//   inf and nan are errors, and so is a value too large for a double; an underflow is not (correctly rounded 0 or denormal).
+	bool parse_int_strict(const char* pStr, int64_t lo, int64_t hi, int64_t& val);
+	bool parse_uint_strict(const char* pStr, uint64_t lo, uint64_t hi, uint64_t& val, uint32_t base = 10);
+	bool parse_float_strict(const char* pStr, double lo, double hi, double& val);
+
+	// The same for an option's value, with the tools' shared message in err on failure (callers print it): "-opt: expected an integer in
+	// [lo,hi], got "X"" (without the range when it's the type's whole range; "a hex value" for base 16; "a number" for floats).
+	// parse_opt_float() rounds to float first, then checks the range; |v| > FLT_MAX is an error.
+	bool parse_opt_int(const char* pOpt, const char* pStr, int lo, int hi, int& val, std::string& err);
+	bool parse_opt_uint32(const char* pOpt, const char* pStr, uint32_t lo, uint32_t hi, uint32_t& val, std::string& err, uint32_t base = 10);
+	bool parse_opt_float(const char* pOpt, const char* pStr, float lo, float hi, float& val, std::string& err);
+
+	// The tools' -transcode_channels <c0> <c1> (basisu, basisu_unpack): parse_opt_int() of both values, each in [-1,3] (the transcoder's
+	// channel0/channel1: Source channels (0-3 = R,G,B,A) for BC4/EAC R11 (channel0) and BC5/EAC RG11 (both). -1 = auto (the default): BC4/R11 R; BC5/RG11 R,G, or R,A if a .ktx2/.basis written by basisu has alpha.) On failure err holds the shared message and c0/c1 are untouched.
+	bool parse_opt_transcode_channels(const char* pOpt, const char* pC0, const char* pC1, int& c0, int& c1, std::string& err);
+
+	// basisu_image's -swizzle <xyzw> value: exactly 4 characters, the sources of output R,G,B,A. Channel letters from ONE set, r g b a or x y z w (any
+	// case; mixing the sets is an error); '0' = the constant 0 and '1' = the constant 255 (as basisu_unpack -out_swizzle; unlike basisu's own -swizzle,
+	// whose digits are channel indices). On success swizzle[i] = 0-3 (a channel), 4 (basist::cImageSwizzleZero) or 5 (basist::cImageSwizzleOne);
+	// on failure err holds the message and swizzle is untouched.
+	bool parse_opt_swizzle(const char* pOpt, const char* pStr, int swizzle[4], std::string& err);
+
+	// What's at a path (following symlinks), without exceptions or std::filesystem. cMissing: nothing can exist there (not found, a missing parent,
+	// a bad name); cUnknown: it couldn't be determined (e.g. permission denied, invalid UTF-8 on Windows), so callers should not report an error.
+	enum class path_status { cUnknown, cMissing, cNotDirectory, cDirectory };
+	path_status get_path_status(const std::string& path);
 
 	// Case sensitive, returns -1 if can't find
 	inline int string_find_first(const std::string& str, const char* pPhrase)
@@ -348,6 +631,16 @@ namespace basisu
 	};
 
 	// Linear algebra
+	template <typename T>
+	inline T typed_sqrt(T x) noexcept
+	{
+		if constexpr (std::is_same_v<T, float>)
+			return sqrtf(x);
+		else if constexpr (std::is_same_v<T, double> || std::is_same_v<T, long double>)
+			return std::sqrt(x);
+		else
+			return static_cast<T>(std::sqrt(static_cast<double>(x)));
+	}
 			
 	template <uint32_t N, typename T>
 	class vec
@@ -477,12 +770,12 @@ namespace basisu
 		inline T dot3(const vec& rhs) const { return dot_product3(*this, rhs); }
 
 		inline T norm() const { return dot_product(*this, *this); }
-		inline T length() const { return sqrt(norm()); }
+		inline T length() const { return typed_sqrt(norm()); }
 
 		inline T squared_distance(const vec &other) const { T d2 = 0; for (uint32_t i = 0; i < N; i++) { T d = m_v[i] - other.m_v[i]; d2 += d * d; } return d2; }
 		inline double squared_distance_d(const vec& other) const { double d2 = 0; for (uint32_t i = 0; i < N; i++) { double d = (double)m_v[i] - (double)other.m_v[i]; d2 += d * d; } return d2; }
 
-		inline T distance(const vec &other) const { return static_cast<T>(sqrt(squared_distance(other))); }
+		inline T distance(const vec &other) const { return typed_sqrt(squared_distance(other)); }
 		inline double distance_d(const vec& other) const { return sqrt(squared_distance_d(other)); }
 
 		inline vec &normalize_in_place() { T len = length(); if (len != 0.0f) *this *= (1.0f / len); return *this; }
@@ -524,7 +817,7 @@ namespace basisu
 		{
 			vec res;
 			for (uint32_t i = 0; i < N; i++)
-				res[i] = sqrt(a[i]);
+				res[i] = typed_sqrt(a[i]);
 			return res;
 		}
 
@@ -653,10 +946,15 @@ namespace basisu
 		for (uint32_t i = 0; i < num_indices; i++)
 			pIndices[i] = i;
 
-		std::sort(
+		basisu::sort(
 			pIndices,
 			pIndices + num_indices,
-			[pKeys](uint32_t a, uint32_t b) { return pKeys[a] < pKeys[b]; }
+			[pKeys](uint32_t a, uint32_t b)
+			{
+				if (pKeys[a] < pKeys[b]) return true;
+				if (pKeys[b] < pKeys[a]) return false;
+				return a < b;
+			}
 		);
 	}
 
@@ -818,40 +1116,6 @@ namespace basisu
 
 #undef BASISU_GET_KEY
 	
-	// Very simple job pool with no dependencies.
-	class job_pool
-	{
-		BASISU_NO_EQUALS_OR_COPY_CONSTRUCT(job_pool);
-
-	public:
-		// num_threads is the TOTAL number of job pool threads, including the calling thread! So 2=1 new thread, 3=2 new threads, etc.
-		job_pool(uint32_t num_threads);
-		~job_pool();
-				
-		void add_job(const std::function<void()>& job);
-		void add_job(std::function<void()>&& job);
-
-		void wait_for_all();
-
-		size_t get_total_threads() const { return 1 + m_threads.size(); }
-		
-	private:
-		std::vector<std::thread> m_threads;
-		std::vector<std::function<void()> > m_queue;
-		
-		std::mutex m_mutex;
-		std::condition_variable m_has_work;
-		std::condition_variable m_no_more_jobs;
-		
-		uint32_t m_num_active_jobs;
-		
-		std::atomic<bool> m_kill_flag;
-
-		std::atomic<int> m_num_active_workers;
-
-		void job_thread(uint32_t index);
-	};
-
 	// Simple 64-bit color class
 
 	class color_rgba_i16
@@ -1156,7 +1420,7 @@ namespace basisu
 				((((uint32_t)(delta_cr * delta_cr) >> 5U) * 26U) >> 7U) +
 				((((uint32_t)(delta_cb * delta_cb) >> 5U) * 3U) >> 7U);
 
-#if defined(DEBUG) || defined(_DEBUG)
+#if BASISU_DEBUG_CHECKS
 			// Shouldn't need 64-bit now, but make sure
 			{
 				int64_t alt_delta_l = dr * 14 + dg * 45 + db * 5;
@@ -1179,7 +1443,7 @@ namespace basisu
 				uint32_t ea = ((uint32_t)(da * da) >> 7U);
 				id += ea;
 
-#if defined(DEBUG) || defined(_DEBUG)
+#if BASISU_DEBUG_CHECKS
 				// Make sure it can't overflow
 				assert((((int64_t)da * (int64_t)da) >> 7) == ea);
 #endif
@@ -1251,7 +1515,7 @@ namespace basisu
 		std::string result(s);
 		for (size_t i = 0; i < result.size(); i++)
 		{
-			result[i] = (char)tolower((uint8_t)(result[i]));
+			result[i] = ascii_tolower(result[i]);
 		}
 		return result;
 	}
@@ -1407,49 +1671,115 @@ namespace basisu
 	class rand
 	{
 		std::mt19937 m_mt;
-		std::normal_distribution<float> m_norm;
+		bool m_has_spare = false;
+		float m_spare = 0.0f;
 
 	public:
-		rand() {	}
+		rand() { }
 
-		inline explicit rand(uint32_t s) { seed(s); }
+		inline explicit rand(uint32_t s) : m_mt(s) { }
 
-		inline void seed(uint32_t s) { m_mt.seed(s); m_norm.reset(); }
+		inline void seed(uint32_t s) { m_mt.seed(s); m_has_spare = false; m_spare = 0.0f; }
 
-		// between [l,h]
-		inline int irand(int l, int h) { std::uniform_int_distribution<int> d(l, h); return d(m_mt); }
+		// Uniform 32-bit value directly from standardized std::mt19937 (cross-STL deterministic).
+		inline uint32_t urand32() { return static_cast<uint32_t>(m_mt()); }
+
+		// Uniform integer in [l, h] inclusive using cross-STL deterministic unbiased top-bits rejection sampling.
+		inline int irand(int l, int h)
+		{
+			static_assert(sizeof(int) == 4, "basisu::rand::irand assumes 32-bit int");
+			assert(l <= h);
+			if (l >= h)
+				return l;
+
+			const uint64_t range = static_cast<uint64_t>(static_cast<int64_t>(h) - static_cast<int64_t>(l)) + 1ULL;
+			if (range >= 0x100000000ULL)
+				return static_cast<int>(static_cast<int64_t>(l) + static_cast<int64_t>(urand32()));
+
+			const uint32_t scaling = static_cast<uint32_t>(0x100000000ULL / range);
+			const uint64_t past = range * static_cast<uint64_t>(scaling);
+			for (; ; )
+			{
+				const uint32_t r = urand32();
+				if (static_cast<uint64_t>(r) < past)
+					return static_cast<int>(static_cast<int64_t>(l) + static_cast<int64_t>(r / scaling));
+			}
+		}
 
 		// p=[0,100]
 		inline bool iprob(int p) { assert((p >= 0) && (p <= 100)); return irand(0, 99) < p; }
-				
-		inline uint32_t urand32() { return std::uniform_int_distribution<uint32_t>(0, std::numeric_limits<uint32_t>::max())(m_mt);	}
 
 		inline bool bit() { return irand(0, 1) == 1; }
 
 		inline uint8_t byte() { return static_cast<uint8_t>(urand32()); }
 
-		// between [l,h)
-		float frand(float l, float h) 
-		{ 
+		// Uniform float in [l, h) (cross-STL deterministic 24-bit mantissa draw from std::mt19937;
+		// interpolated in double to avoid (h - l) float overflow on wide ranges such as (-FLT_MAX, FLT_MAX)).
+		inline float frand(float l, float h)
+		{
 			assert(l <= h);
 
 			if (l >= h)
 				return l;
 
-			std::uniform_real_distribution<float> d(l, h); 
-			float x = d(m_mt); 
-			
-			// paranoia for buggy implementations
-			if (x < l)
+			const double dl = static_cast<double>(l);
+			const double dh = static_cast<double>(h);
+			const double u = static_cast<double>(urand32() >> 8) * (1.0 / 16777216.0);
+			float x = static_cast<float>(dl + (dh - dl) * u);
+
+			// Guard against rounding up to h or NaN.
+			if (!(x >= l))
 				x = l;
 			else if (x >= h)
-				x = std::nextafter(h, l);
+				x = std::nextafterf(h, l);
 
 			return x;
 		}
-				
-		// use standard N(0,1), scale manually
-		inline float gaussian(float mean, float stddev) { assert(stddev >= 0.0f); return mean + stddev * m_norm(m_mt); }
+
+		// Standard normal N(mean, stddev) via cross-STL deterministic Marsaglia polar method on the
+		// symmetric open unit disk { (u, v) : 0 < u^2 + v^2 < 1 }.
+		// Computes log/sqrt in double precision; narrowing the 53-bit double result by 29 bits to float32
+		// eliminates cross-libm ULP differences across MSVC UCRT, glibc, Apple libSystem, and musl.
+		// Note: assumes FP contraction is disabled (per Basis Universal build requirements); if compiled
+		// with FMA contraction or x87 extended precision enabled, `mean + stddev * z` can differ by 1 ULP.
+		inline float gaussian(float mean, float stddev)
+		{
+			assert(stddev >= 0.0f);
+			if (m_has_spare)
+			{
+				m_has_spare = false;
+#if defined(_MSC_VER) && defined(_M_IX86) && !defined(__clang__)
+				// 32-bit MSVC folds `return mean + stddev * m_spare` into x87 ST(0) (53-bit intermediate
+				// and unsealed 53-bit ST(0) return value) when out-of-line, even under /arch:SSE2
+				// /fp:strict; force float32 rounding of both the product and the returned sum.
+				volatile float prod = stddev * m_spare;
+				volatile float res = mean + prod;
+				return res;
+#else
+				return mean + stddev * m_spare;
+#endif
+			}
+
+			for (; ; )
+			{
+				const double u = static_cast<double>(urand32() >> 8) * (2.0 / 16777216.0) - 1.0;
+				const double v = static_cast<double>(urand32() >> 8) * (2.0 / 16777216.0) - 1.0;
+				const double s = u * u + v * v;
+				if ((s > 0.0) && (s < 1.0))
+				{
+					const double mul = std::sqrt(-2.0 * std::log(s) / s);
+					m_spare = static_cast<float>(v * mul);
+					m_has_spare = true;
+#if defined(_MSC_VER) && defined(_M_IX86) && !defined(__clang__)
+					volatile float prod = stddev * static_cast<float>(u * mul);
+					volatile float res = mean + prod;
+					return res;
+#else
+					return mean + stddev * static_cast<float>(u * mul);
+#endif
+				}
+			}
+		}
 	};
 
 	class priority_queue
@@ -1805,7 +2135,17 @@ namespace basisu
 
 			matrix<N, N, float> cmatrix;
 
-			if ((N != 16) || (!g_cpu_supports_sse41))
+#if BASISU_SUPPORT_SSE
+			if ((N == 16) && g_use_simd_if_available && g_cpu_supports_sse41)
+			{
+				// Specialize the case with 16x16 matrices, which are quite expensive without SIMD.
+				// This SSE function takes pointers to void types, so do some sanity checks.
+				assert(sizeof(TrainingVectorType) == sizeof(float) * 16);
+				assert(sizeof(training_vec_with_weight) == sizeof(std::pair<vec16F, uint64_t>));
+				update_covar_matrix_16x16_sse41(node.m_training_vecs.size_u32(), m_training_vecs.data(), &node.m_origin, node.m_training_vecs.data(), &cmatrix);
+			}
+			else
+#endif
 			{
 				cmatrix.set_zero();
 
@@ -1819,16 +2159,6 @@ namespace basisu
 						for (uint32_t y = x; y < N; y++)
 							cmatrix[x][y] = cmatrix[x][y] + v[x] * w[y];
 				}
-			}
-			else
-			{
-#if BASISU_SUPPORT_SSE
-				// Specialize the case with 16x16 matrices, which are quite expensive without SIMD.
-				// This SSE function takes pointers to void types, so do some sanity checks.
-				assert(sizeof(TrainingVectorType) == sizeof(float) * 16);
-				assert(sizeof(training_vec_with_weight) == sizeof(std::pair<vec16F, uint64_t>));
-				update_covar_matrix_16x16_sse41(node.m_training_vecs.size_u32(), m_training_vecs.data(), &node.m_origin, node.m_training_vecs.data(), &cmatrix);
-#endif
 			}
 
 			const float renorm_scale = 1.0f / node.m_weight;
@@ -2088,12 +2418,16 @@ namespace basisu
 		uint32_t max_codebook_size, uint32_t max_parent_codebook_size,
 		basisu::vector<uint_vec>& codebook,
 		basisu::vector<uint_vec>& parent_codebook,
-		uint32_t max_threads, bool limit_clusterizers, job_pool *pJob_pool)
+		uint32_t num_partitions, bool limit_clusterizers, job_pool *pJob_pool)
 	{
 		codebook.resize(0);
 		parent_codebook.resize(0);
 
-		if ((max_threads <= 1) || (q.get_training_vecs().size() < 256) || (max_codebook_size < max_threads * 16))
+		const uint32_t cMaxPartitions = 16;
+		if (num_partitions > cMaxPartitions)
+			num_partitions = cMaxPartitions;
+
+		if ((num_partitions <= 1) || (q.get_training_vecs().size() < 256) || (max_codebook_size < num_partitions * 16))
 		{
 			if (!q.generate(max_codebook_size))
 				return false;
@@ -2106,18 +2440,14 @@ namespace basisu
 			return true;
 		}
 
-		const uint32_t cMaxThreads = 16;
-		if (max_threads > cMaxThreads)
-			max_threads = cMaxThreads;
-
-		if (!q.generate(max_threads))
+		if (!q.generate(num_partitions))
 			return false;
 
 		basisu::vector<uint_vec> initial_codebook;
 
 		q.retrieve(initial_codebook);
 
-		if (initial_codebook.size() < max_threads)
+		if (initial_codebook.size() < num_partitions)
 		{
 			codebook = initial_codebook;
 
@@ -2127,88 +2457,104 @@ namespace basisu
 			return true;
 		}
 
-		Quantizer quantizers[cMaxThreads];
-		
-		bool success_flags[cMaxThreads];
+		Quantizer quantizers[cMaxPartitions];
+
+		bool success_flags[cMaxPartitions];
 		clear_obj(success_flags);
 
-		basisu::vector<uint_vec> local_clusters[cMaxThreads];
-		basisu::vector<uint_vec> local_parent_clusters[cMaxThreads];
+		basisu::vector<uint_vec> local_clusters[cMaxPartitions];
+		basisu::vector<uint_vec> local_parent_clusters[cMaxPartitions];
 
-		for (uint32_t thread_iter = 0; thread_iter < max_threads; thread_iter++)
+		auto run_partition = [&local_clusters, &local_parent_clusters, &success_flags, &quantizers, &initial_codebook, &q, limit_clusterizers, max_codebook_size, num_partitions, max_parent_codebook_size](uint32_t part_index) {
+
+			Quantizer& lq = quantizers[part_index];
+			const uint_vec& cluster_indices = initial_codebook[part_index];
+
+			uint_vec local_to_global(cluster_indices.size());
+
+			for (uint32_t i = 0; i < cluster_indices.size(); i++)
+			{
+				const uint32_t global_training_vec_index = cluster_indices[i];
+				local_to_global[i] = global_training_vec_index;
+
+				lq.add_training_vec(q.get_training_vecs()[global_training_vec_index].first, q.get_training_vecs()[global_training_vec_index].second);
+			}
+
+			const uint32_t max_clusters = limit_clusterizers ? ((max_codebook_size + num_partitions - 1) / num_partitions) : (uint32_t)lq.get_total_training_vecs();
+
+			success_flags[part_index] = lq.generate(max_clusters);
+
+			if (success_flags[part_index])
+			{
+				lq.retrieve(local_clusters[part_index]);
+
+				for (uint32_t i = 0; i < local_clusters[part_index].size(); i++)
+				{
+					for (uint32_t j = 0; j < local_clusters[part_index][i].size(); j++)
+						local_clusters[part_index][i][j] = local_to_global[local_clusters[part_index][i][j]];
+				}
+
+				if (max_parent_codebook_size)
+				{
+					lq.retrieve((max_parent_codebook_size + num_partitions - 1) / num_partitions, local_parent_clusters[part_index]);
+
+					for (uint32_t i = 0; i < local_parent_clusters[part_index].size(); i++)
+					{
+						for (uint32_t j = 0; j < local_parent_clusters[part_index][i].size(); j++)
+							local_parent_clusters[part_index][i][j] = local_to_global[local_parent_clusters[part_index][i][j]];
+					}
+				}
+			}
+
+		};
+
+		const bool use_job_pool = (pJob_pool != nullptr) && (pJob_pool->get_total_threads() > 1);
+		debug_printf("generate_hierarchical_codebook_threaded_internal: %u partitions, parallel=%u\n", num_partitions, (uint32_t)use_job_pool);
+
+		if (use_job_pool)
 		{
-			pJob_pool->add_job( [thread_iter, &local_clusters, &local_parent_clusters, &success_flags, &quantizers, &initial_codebook, &q, &limit_clusterizers, &max_codebook_size, &max_threads, &max_parent_codebook_size] {
+			for (uint32_t part_index = 0; part_index < num_partitions; part_index++)
+			{
+				pJob_pool->add_job([part_index, &run_partition] {
+					run_partition(part_index);
+				});
+			}
 
-				Quantizer& lq = quantizers[thread_iter];
-				uint_vec& cluster_indices = initial_codebook[thread_iter];
-
-				uint_vec local_to_global(cluster_indices.size());
-
-				for (uint32_t i = 0; i < cluster_indices.size(); i++)
-				{
-					const uint32_t global_training_vec_index = cluster_indices[i];
-					local_to_global[i] = global_training_vec_index;
-
-					lq.add_training_vec(q.get_training_vecs()[global_training_vec_index].first, q.get_training_vecs()[global_training_vec_index].second);
-				}
-
-				const uint32_t max_clusters = limit_clusterizers ? ((max_codebook_size + max_threads - 1) / max_threads) : (uint32_t)lq.get_total_training_vecs();
-
-				success_flags[thread_iter] = lq.generate(max_clusters);
-
-				if (success_flags[thread_iter])
-				{
-					lq.retrieve(local_clusters[thread_iter]);
-
-					for (uint32_t i = 0; i < local_clusters[thread_iter].size(); i++)
-					{
-						for (uint32_t j = 0; j < local_clusters[thread_iter][i].size(); j++)
-							local_clusters[thread_iter][i][j] = local_to_global[local_clusters[thread_iter][i][j]];
-					}
-
-					if (max_parent_codebook_size)
-					{
-						lq.retrieve((max_parent_codebook_size + max_threads - 1) / max_threads, local_parent_clusters[thread_iter]);
-
-						for (uint32_t i = 0; i < local_parent_clusters[thread_iter].size(); i++)
-						{
-							for (uint32_t j = 0; j < local_parent_clusters[thread_iter][i].size(); j++)
-								local_parent_clusters[thread_iter][i][j] = local_to_global[local_parent_clusters[thread_iter][i][j]];
-						}
-					}
-				}
-
-			} );
-
-		} // thread_iter
-
-		pJob_pool->wait_for_all();
+			pJob_pool->wait_for_all();
+		}
+		else
+		{
+			for (uint32_t part_index = 0; part_index < num_partitions; part_index++)
+			{
+				run_partition(part_index);
+			}
+		}
 
 		uint32_t total_clusters = 0, total_parent_clusters = 0;
 
-		for (int thread_iter = 0; thread_iter < (int)max_threads; thread_iter++)
+		for (uint32_t part_index = 0; part_index < num_partitions; part_index++)
 		{
-			if (!success_flags[thread_iter])
+			if (!success_flags[part_index])
 				return false;
-			total_clusters += (uint32_t)local_clusters[thread_iter].size();
-			total_parent_clusters += (uint32_t)local_parent_clusters[thread_iter].size();
+			total_clusters += (uint32_t)local_clusters[part_index].size();
+			total_parent_clusters += (uint32_t)local_parent_clusters[part_index].size();
 		}
 
 		codebook.reserve(total_clusters);
 		parent_codebook.reserve(total_parent_clusters);
 
-		for (uint32_t thread_iter = 0; thread_iter < max_threads; thread_iter++)
+		for (uint32_t part_index = 0; part_index < num_partitions; part_index++)
 		{
-			for (uint32_t j = 0; j < local_clusters[thread_iter].size(); j++)
+			for (uint32_t j = 0; j < local_clusters[part_index].size(); j++)
 			{
 				codebook.resize(codebook.size() + 1);
-				codebook.back().swap(local_clusters[thread_iter][j]);
+				codebook.back().swap(local_clusters[part_index][j]);
 			}
 
-			for (uint32_t j = 0; j < local_parent_clusters[thread_iter].size(); j++)
+			for (uint32_t j = 0; j < local_parent_clusters[part_index].size(); j++)
 			{
 				parent_codebook.resize(parent_codebook.size() + 1);
-				parent_codebook.back().swap(local_parent_clusters[thread_iter][j]);
+				parent_codebook.back().swap(local_parent_clusters[part_index][j]);
 			}
 		}
 
@@ -2220,7 +2566,7 @@ namespace basisu
 		uint32_t max_codebook_size, uint32_t max_parent_codebook_size,
 		basisu::vector<uint_vec>& codebook,
 		basisu::vector<uint_vec>& parent_codebook,
-		uint32_t max_threads, job_pool *pJob_pool,
+		uint32_t num_partitions, job_pool *pJob_pool,
 		bool even_odd_input_pairs_equal)
 	{
 		//typedef bit_hasher<typename Quantizer::training_vec_type> training_vec_bit_hasher;
@@ -2289,7 +2635,7 @@ namespace basisu
 		}
 
 		//debug_printf("generate_hierarchical_codebook_threaded: %u training vectors, %u unique training vectors, %3.3f secs\n", q.get_total_training_vecs(), (uint32_t)unique_vecs.size(), tm.get_elapsed_secs());
-		debug_printf("generate_hierarchical_codebook_threaded: %u training vectors, %u unique training vectors\n", q.get_total_training_vecs(), (uint32_t)unique_vecs.size());
+		debug_printf("generate_hierarchical_codebook_threaded: %u training vectors, %u unique training vectors\n", (uint32_t)q.get_total_training_vecs(), (uint32_t)unique_vecs.size());
 
 		Quantizer group_quant;
 		typedef typename group_hash::const_iterator group_hash_const_iter;
@@ -2313,7 +2659,7 @@ namespace basisu
 			max_codebook_size, max_parent_codebook_size,
 			group_codebook,
 			group_parent_codebook,
-			(unique_vecs.size() < 65536*4) ? 1 : max_threads, limit_clusterizers, pJob_pool);
+			(unique_vecs.size() < 65536*4) ? 1 : num_partitions, limit_clusterizers, pJob_pool);
 
 		if (!status)
 			return false;
@@ -2404,8 +2750,8 @@ namespace basisu
 			if (total == 0.0f)
 				return 0.0f;
 
-			const double inv_total = 1.0f / total;
-			const double neg_inv_log2 = -1.0f / log(2.0f);
+			const double inv_total = 1.0 / total;
+			const double neg_inv_log2 = -1.0 / log(2.0);
 			
 			double e = 0.0f;
 			for (uint32_t i = 0; i < m_hist.size(); i++)
@@ -2781,7 +3127,7 @@ namespace basisu
 		uint32_t m_bits_per_sym, m_total_syms_per_group, m_cur_sym_bits, m_cur_num_syms, m_next_decoder_group_index, m_decode_syms_remaining;
 	};
 
-	bool huffman_test(int rand_seed);
+	bool huffman_test(int rand_seed, uint32_t num_iters = 500000);
 
 	// VQ index reordering
 	
@@ -2951,7 +3297,7 @@ namespace basisu
 			{
 				for (uint32_t x = 0; x < width; x++)
 				{
-					const uint8_t *pSrc = &pImage[(x + y * width) * comps];
+					const uint8_t *pSrc = &pImage[((size_t)x + (size_t)y * width) * comps];
 					color_rgba &dst = (*this)(x, y);
 
 					if (comps == 1)
@@ -3040,6 +3386,13 @@ namespace basisu
 			if ((!p) || (!w) || (!h))
 				return *this;
 
+			// The pitch must cover the width, and every pixel index (x + y * pitch) must fit in uint32_t.
+			if ((p < w) || (((uint64_t)p * h) > UINT32_MAX))
+			{
+				assert(0);
+				container_abort("image::grant_ownership: invalid dimensions %ux%u, pitch %u\n", w, h, p);
+			}
+
 			m_pixels.grant_ownership(pPixels, p * h, p * h);
 
 			m_width = w;
@@ -3061,6 +3414,13 @@ namespace basisu
 			{
 				clear();
 				return *this;
+			}
+
+			// The pitch must cover the width, and every pixel index (x + y * pitch) must fit in uint32_t.
+			if ((p < w) || (((uint64_t)p * h) > UINT32_MAX))
+			{
+				assert(0);
+				container_abort("image::crop: invalid dimensions %ux%u, pitch %u\n", w, h, p);
 			}
 
 			color_rgba_vec cur_state;
@@ -3280,13 +3640,13 @@ namespace basisu
 					{
 						c.set(128, 128, 128, c.a);
 					}
-					else if (fabs(length - 1.0f) > cValidThresh)
+					else if (fabsf(length - 1.0f) > cValidThresh)
 					{
 						if (length)
 							v /= length;
 
 						for (uint32_t i = 0; i < 3; i++)
-							c[i] = static_cast<uint8_t>(clamp<float>(floor((v[i] + 1.0f) * 255.0f * .5f + .5f), 0.0f, 255.0f));
+							c[i] = static_cast<uint8_t>(clamp<float>(floorf((v[i] + 1.0f) * 255.0f * .5f + .5f), 0.0f, 255.0f));
 
 						if ((c.g == 128) && (c.r == 128))
 						{
@@ -3307,7 +3667,7 @@ namespace basisu
 				std::swap(v.r, v.b);
 		}
 
-		void debug_text(uint32_t x_ofs, uint32_t y_ofs, uint32_t x_scale, uint32_t y_scale, const color_rgba &fg, const color_rgba *pBG, bool alpha_only, const char* p, ...);
+		void debug_text(uint32_t x_ofs, uint32_t y_ofs, uint32_t x_scale, uint32_t y_scale, const color_rgba &fg, const color_rgba *pBG, bool alpha_only, const char* p, ...) BASISU_PRINTF_FORMAT(9, 10);
 				
 		// bilinear filtering
 		vec4F get_filtered_vec4F(float x, float y) const
@@ -3508,6 +3868,25 @@ namespace basisu
 			return *this;
 		}
 
+		// Allocates a w x h image (pitch w) with every pixel set to background, discarding the old contents. Unlike resize(), returns false (leaving
+		// the image unchanged) instead of aborting if the allocation fails.
+		bool try_alloc(uint32_t w, uint32_t h, const vec4F& background = vec4F(0,0,0,1))
+		{
+			// Every pixel index must fit in uint32_t (also keeps (size_t)w * h from wrapping in 32-bit builds).
+			if (((uint64_t)w * h) > UINT32_MAX)
+				return false;
+
+			vec4F_vec pixels;
+			if (!pixels.try_resize((size_t)w * h))
+				return false;
+			pixels.set_all(background);
+			m_pixels.swap(pixels);
+			m_width = w;
+			m_height = h;
+			m_pitch = w;
+			return true;
+		}
+
 		imagef &fill_box(uint32_t x, uint32_t y, uint32_t w, uint32_t h, const vec4F &c)
 		{
 			for (uint32_t iy = 0; iy < h; iy++)
@@ -3528,6 +3907,13 @@ namespace basisu
 			{
 				clear();
 				return *this;
+			}
+
+			// The pitch must cover the width, and every pixel index (x + y * pitch) must fit in uint32_t.
+			if ((p < w) || (((uint64_t)p * h) > UINT32_MAX))
+			{
+				assert(0);
+				container_abort("imagef::crop: invalid dimensions %ux%u, pitch %u\n", w, h, p);
 			}
 
 			vec4F_vec cur_state;
@@ -3690,7 +4076,7 @@ namespace basisu
 							{
 								if (!nan_msg)
 								{
-									fprintf(stderr, "One or more input pixels was NaN, setting to 0.\n");
+									warning_printf("One or more input pixels was NaN, setting to 0.\n");
 									nan_msg = true;
 								}
 							}
@@ -3699,7 +4085,7 @@ namespace basisu
 							{
 								if (!inf_msg)
 								{
-									fprintf(stderr, "One or more input pixels was INF, setting to 0.\n");
+									warning_printf("One or more input pixels was INF, setting to 0.\n");
 									inf_msg = true;
 								}
 							}
@@ -3708,7 +4094,7 @@ namespace basisu
 							{
 								if (!neg_zero_msg)
 								{
-									fprintf(stderr, "One or more input pixels was -0, setting them to 0.\n");
+									warning_printf("One or more input pixels was -0, setting them to 0.\n");
 									neg_zero_msg = true;
 								}
 							}
@@ -3725,7 +4111,7 @@ namespace basisu
 
 								if (!neg_msg)
 								{
-									fprintf(stderr, "One or more input pixels was negative -- setting these pixel components to 0 because ASTC HDR doesn't support signed values.\n");
+									warning_printf("One or more input pixels was negative -- setting these pixel components to 0, because basisu's HDR input processing doesn't support negative values.\n");
 									neg_msg = true;
 								}
 								
@@ -3738,7 +4124,7 @@ namespace basisu
 								
 								if (!clamp_msg)
 								{
-									fprintf(stderr, "One or more input pixels had to be clamped to %f.\n", highest_mag);
+									warning_printf("One or more input pixels had to be clamped to %f.\n", highest_mag);
 									clamp_msg = true;
 								}
 
@@ -3897,15 +4283,24 @@ namespace basisu
 		void print(const char *pPrefix = nullptr)	
 		{ 
 			//fmt_printf("{}Max: {3.3} Mean: {3.3} RMS: {3.3} PSNR: {2.3} dB, Sums: {} {}, Dim: {}x{}\n", pPrefix ? pPrefix : "", m_max, m_mean, m_rms, m_psnr, m_sum_a, m_sum_b, m_width, m_height);
-			fmt_printf("{}Max: {3.3} Mean: {3.3} RMS: {3.3} PSNR: {2.3} dB\n", pPrefix ? pPrefix : "", m_max, m_mean, m_rms, m_psnr);
+			// Identical images (max error 0) print "lossless": the PSNR value is clamped (100 dB for 8-bit, 1000 dB for float/half),
+			// so the clamped number can't tell exact from nearly exact.
+			if (m_max == 0.0)
+				fmt_printf("{}Max: {3.3} Mean: {3.3} RMS: {3.3} PSNR: lossless\n", pPrefix ? pPrefix : "", m_max, m_mean, m_rms);
+			else
+				fmt_printf("{}Max: {3.3} Mean: {3.3} RMS: {3.3} PSNR: {2.3} dB\n", pPrefix ? pPrefix : "", m_max, m_mean, m_rms, m_psnr);
 		}
 
 		void print_hp(const char* pPrefix = nullptr) 
 		{ 
 			//fmt_printf("{}Max: {3.6} Mean: {3.6} RMS: {3.6} PSNR: {2.6} dB, Any Neg: {}, Half float overflow: {}, Any NaN/Inf: {}, Sums: {} {}, Dim: {}x{}\n", 
 			//	pPrefix ? pPrefix : "", m_max, m_mean, m_rms, m_psnr, m_has_neg, m_hf_mag_overflow, m_any_abnormal, m_sum_a, m_sum_b, m_width, m_height); 
-			fmt_printf("{}Max: {3.6} Mean: {3.6} RMS: {3.6} PSNR: {2.6} dB, Any Neg: {}, Half float overflow: {}, Any NaN/Inf: {}\n",
-				pPrefix ? pPrefix : "", m_max, m_mean, m_rms, m_psnr, m_has_neg, m_hf_mag_overflow, m_any_abnormal);
+			if (m_max == 0.0)
+				fmt_printf("{}Max: {3.6} Mean: {3.6} RMS: {3.6} PSNR: lossless, Any Neg: {}, Half float overflow: {}, Any NaN/Inf: {}\n",
+					pPrefix ? pPrefix : "", m_max, m_mean, m_rms, m_has_neg, m_hf_mag_overflow, m_any_abnormal);
+			else
+				fmt_printf("{}Max: {3.6} Mean: {3.6} RMS: {3.6} PSNR: {2.6} dB, Any Neg: {}, Half float overflow: {}, Any NaN/Inf: {}\n",
+					pPrefix ? pPrefix : "", m_max, m_mean, m_rms, m_psnr, m_has_neg, m_hf_mag_overflow, m_any_abnormal);
 		}
 
 		void calc(const imagef& a, const imagef& b, uint32_t first_chan = 0, uint32_t total_chans = 0, bool avg_comp_error = true, bool log = false);
@@ -3982,18 +4377,24 @@ namespace basisu
 
 	// Image saving/loading/resampling
 
-	// BASISU_USE_WUFFS_LDR_LOADER: 1 (default) = load_png(), load_tga(), load_jpg() and load_qoi() (and everything built on them: load_image(),
-	// the LDR paths of load_image_hdr()) decode with Google's Wuffs (encoder/3rdparty/wuffs-v0.4.c, used under Apache-2.0, compiled by
-	// encoder/3rdparty/basisu_wuffs.cpp). Wuffs' accept/reject decisions and pixels are final: there is no fallback to the older decoders.
-	// 0 = the older built-in decoders (pvpngreader, read_tga(), jpgd, qoi.h). Their source stays in the tree either way (qoi.h is also still
-	// used for writing .QOI). .HDR, .EXR, .DDS/.KTX etc. are never affected.
-#ifndef BASISU_USE_WUFFS_LDR_LOADER
-#define BASISU_USE_WUFFS_LDR_LOADER 1
+	// load_png(), load_tga(), load_jpg(), load_qoi() and load_webp() (and everything built on them: load_image(), the LDR paths of
+	// load_image_hdr()) decode with Google's Wuffs (3rdparty/wuffs/wuffs-v0.4.c, used under Apache-2.0, compiled by
+	// 3rdparty/wuffs/basisu_wuffs.cpp). Wuffs' accept/reject decisions and pixels are final. .HDR, .EXR, .DDS/.KTX etc. are not affected.
+	// The older built-in LDR decoders (pvpngreader, read_tga(), jpgd) and the BASISU_USE_WUFFS_LDR_LOADER=0 option that selected them were
+	// removed. qoi.h is still used for writing .QOI; its decoder (qoi_decode()) is still compiled but no longer used.
+#if defined(BASISU_USE_WUFFS_LDR_LOADER) && !BASISU_USE_WUFFS_LDR_LOADER
+#error "BASISU_USE_WUFFS_LDR_LOADER=0 is no longer supported: the older LDR image loaders were removed and Wuffs is always used. Remove the define."
 #endif
 
-#if BASISU_USE_WUFFS_LDR_LOADER
+	// BASISU_SUPPORT_WEBP: 1 (default) = .WEBP loading (load_webp(), load_image(), get_ldr_image_info()) via Wuffs' WEBP and VP8 modules.
+	// 0 = those modules aren't compiled in (saves ~80 KB of code) and load_webp() always fails.
+	// The WebGL (Emscripten) encoder builds default it to 0 (CMake option), since their wrappers don't load .WEBP.
+#ifndef BASISU_SUPPORT_WEBP
+#define BASISU_SUPPORT_WEBP 1
+#endif
+
 	// Decode caps, checked from the image header BEFORE any pixel or work buffer is allocated. Override with -D.
-	// Maximum width/height. Default: basist::BASISU_MAX_SUPPORTED_TEXTURE_DIMENSION (16384) = read_tga()'s MAX_TGA_IMAGE_SIZE. (The older pv_png and jpgd loaders accepted up to 32768.)
+	// Maximum width/height. Default: basist::BASISU_MAX_SUPPORTED_TEXTURE_DIMENSION (16384).
 #ifndef BASISU_WUFFS_LDR_MAX_DIM
 #define BASISU_WUFFS_LDR_MAX_DIM basist::BASISU_MAX_SUPPORTED_TEXTURE_DIMENSION
 #endif
@@ -4006,10 +4407,8 @@ namespace basisu
 #define BASISU_WUFFS_LDR_MAX_WORKBUF_BYTES ((1ULL << 30) + 65536)
 #endif
 
-	// Header-only query (no pixel decode, no size cap): true dimensions of a .PNG/.TGA/.JPG/.QOI file, even one larger than the decode cap.
-	// Only declared when BASISU_USE_WUFFS_LDR_LOADER is 1: define BASISU_USE_WUFFS_LDR_LOADER identically in every TU and in code using the library.
+	// Header-only query (no pixel decode, no size cap): true dimensions of a .PNG/.TGA/.JPG/.QOI/.WEBP file, even one larger than the decode cap.
 	bool get_ldr_image_info(const uint8_t* pBuf, size_t buf_size, const char* pExt, uint32_t& width, uint32_t& height);
-#endif
 
 	bool load_png(const uint8_t* pBuf, size_t buf_size, image& img, const char* pFilename = nullptr);
 	bool load_png(const char* pFilename, image& img);
@@ -4024,12 +4423,21 @@ namespace basisu
 	bool load_jpg(const char *pFilename, image& img);
 	bool load_jpg(const uint8_t* pBuf, size_t buf_size, image& img);
 	inline bool load_jpg(const std::string &filename, image &img) { return load_jpg(filename.c_str(), img); }
+
+	// .WEBP still images (lossless and lossy; animated .WEBP and lossless .WEBP with ICC/EXIF/XMP metadata are rejected): requires
+	// BASISU_SUPPORT_WEBP=1, otherwise always fails.
+	bool load_webp(const uint8_t* pBuf, size_t buf_size, image& img, const char* pFilename = nullptr);
+	bool load_webp(const char* pFilename, image& img);
+	inline bool load_webp(const std::string &filename, image &img) { return load_webp(filename.c_str(), img); }
 	
-	// Currently loads .PNG, .TGA, or .JPG
+	// Loads .PNG, .TGA, .QOI, .JPG/.JPEG/.JFIF or .WEBP (by file extension)
 	bool load_image(const char* pFilename, image& img);
 	inline bool load_image(const std::string &filename, image &img) { return load_image(filename.c_str(), img); }
 
 	bool is_image_filename_hdr(const char* pFilename);
+
+	// Peeks at a .dds file's header: is_hdr = half or float RGBA (as basis_compressor's DDS loader decides). False if unreadable / not DDS.
+	bool peek_dds_is_hdr(const char* pFilename, bool& is_hdr);
 
 	void convert_ldr_to_hdr_image(imagef& img, const image& ldr_img, bool ldr_srgb_to_linear, float linear_nit_multiplier = 1.0f, float ldr_black_bias = 0.0f);
 
@@ -4050,14 +4458,12 @@ namespace basisu
 		cHITHDRImage = 4,
 		cHITJPGImage = 5,
 		cHITQOIImage = 6,
-		cHITRGBA8Image = 7 // plain LDR/SDR image to be upconverted
+		cHITRGBA8Image = 7, // plain LDR/SDR image to be upconverted
+		cHITWEBPImage = 8 // .WEBP file (requires BASISU_SUPPORT_WEBP=1)
 	};
 
 	bool load_image_hdr(const void* pMem, size_t mem_size, imagef& img, uint32_t width, uint32_t height, hdr_image_type img_type, bool ldr_srgb_to_linear, float linear_nit_multiplier = 1.0f, float ldr_black_bias = 0.0f);
 
-	uint8_t *read_tga(const uint8_t *pBuf, uint32_t buf_size, int &width, int &height, int &n_chans);
-	uint8_t *read_tga(const char *pFilename, int &width, int &height, int &n_chans);
-		
 	struct rgbe_header_info
 	{
 		std::string m_program;
@@ -4104,6 +4510,21 @@ namespace basisu
 		cImageSaveIgnoreAlpha = 2
 	};
 
+#ifndef BASISU_SUPPORT_FPNG
+#define BASISU_SUPPORT_FPNG 1
+#endif
+
+	// Default PNG writer mode. cMiniz selects the miniz fallback in save_png();
+	// write_png_to_memory() always uses fpng2 when BASISU_SUPPORT_FPNG=1 (using cFPNG_Fast when cMiniz is set).
+	enum class png_writer_mode
+	{
+		cFPNG_Fast = 0,
+		cFPNG_Slower = 1,
+		cMiniz = 2
+	};
+	void set_default_png_writer_mode(png_writer_mode mode);
+	png_writer_mode get_default_png_writer_mode();
+
 	bool save_png(const char* pFilename, const image& img, uint32_t image_save_flags = 0, uint32_t grayscale_comp = 0);
 	inline bool save_png(const std::string &filename, const image &img, uint32_t image_save_flags = 0, uint32_t grayscale_comp = 0) { return save_png(filename.c_str(), img, image_save_flags, grayscale_comp); }
 
@@ -4111,21 +4532,53 @@ namespace basisu
 	inline bool save_qoi(const std::string& filename, const image& img, uint32_t qoi_colorspace = 0) { return save_qoi(filename.c_str(), img, qoi_colorspace); }
 	
 	bool read_file_to_vec(const char* pFilename, uint8_vec& data);
+
+	// UTF-16 (no BOM; big_endian picks the byte order) -> UTF-8, portable. False with err_msg for an odd byte count, an unpaired surrogate or a
+	// U+0000 (naming the line).
+	bool utf16_to_utf8(const uint8_t* pData, size_t size, bool big_endian, std::string& out, std::string& err_msg);
+
+	// A listing file's bytes (e.g. @list files of filenames) -> its UTF-8 text without a BOM: ASCII, UTF-8 (BOM optional) or UTF-16 with a byte
+	// order mark (FF FE LE, FE FF BE; converted like utf16_to_utf8(), then checked like UTF-8). At most one byte order mark, at the very start
+	// (UTF-8 or UTF-16), which is absorbed; any other U+FEFF (a second BOM, one later in a line or at the start of a later line) is an error naming
+	// the line. UTF-32 (a BOM), BOM-less UTF-16 (NUL bytes) and invalid UTF-8 are errors too (err_msg names the encoding or the line).
+	bool listing_file_text_to_utf8(const uint8_t* pData, size_t size, std::string& text, std::string& err_msg);
+
+	// Reads a listing text file as lines, e.g. a list of filenames: ASCII, UTF-8 or UTF-16 with a BOM (listing_file_text_to_utf8()); LF and CRLF line
+	// ends are accepted, leading and trailing ASCII whitespace (spaces, tabs, CR, ...) is trimmed and empty lines are skipped; everything else is kept
+	// verbatim (names are UTF-8). Anything listing_file_text_to_utf8() rejects is an error. The file is read as a stream (fread() to EOF), so pipes
+	// and process substitution (@<(...), /dev/stdin) work; at most 256 MB. Returns false with *pError (optional) set to cReadTextFileOpenError if
+	// the file can't be opened, cReadTextFileReadError on a read error, else to a description of the problem (too large, the encoding).
+	extern const char* const cReadTextFileOpenError;
+	extern const char* const cReadTextFileReadError;
+	bool read_text_file_lines(const char* pFilename, basisu::vector<std::string>& lines, std::string* pError = nullptr);
 	bool read_file_to_data(const char* pFilename, void *pData, size_t len);	
 
 	bool write_data_to_file(const char* pFilename, const void* pData, size_t len);
 	
 	inline bool write_vec_to_file(const char* pFilename, const uint8_vec& v) {	return v.size() ? write_data_to_file(pFilename, &v[0], v.size()) : write_data_to_file(pFilename, "", 0); }
 		
+	// Resamples src to dst's size (dst must already be sized). pFilter: a Resampler filter name (an unknown name fails with an error).
+	// filter_scale (and filter_scale_y): the kernel scale; < 1.0 narrows the kernel (sharper), > 1.0 widens it (blurrier). A scale so small
+	// that no source pixel falls under the kernel for this resize (e.g. the box filter below 0.5 when halving; in general below
+	// 0.25 / filter support) can't produce an image: the Resampler fails to initialize. In that rare, user-chosen case these functions print
+	// a warning and retry once with a scale of 1.0, which always works. Returns false on failure (never uses a failed Resampler).
+	// pUsed_filter_scale (optional): receives the kernel scale really used (filter_scale, or 1.0 after that retry), and then the retry
+	// warning is the caller's job (it can name the setting and print it once): these functions don't print it.
+	// use_fast_resampler: when true (default), uses the SIMD-accelerated 2D fast RGBA resampler (bit-exact with the classic scalar Resampler
+	// when first_comp == 0 and num_comps is 3 or 4); set false to force the classic scalar Resampler.
 	bool image_resample(const image &src, image &dst, bool srgb = false,
-		const char *pFilter = "lanczos4", float filter_scale = 1.0f, 
+		const char *pFilter = "lanczos4", float filter_scale = 1.0f,
 		bool wrapping = false,
-		uint32_t first_comp = 0, uint32_t num_comps = 4, float filter_scale_y = -1.0f);
+		uint32_t first_comp = 0, uint32_t num_comps = 4, float filter_scale_y = -1.0f, float* pUsed_filter_scale = nullptr,
+		bool use_fast_resampler = true);
 
-	bool image_resample(const imagef& src, imagef& dst, 
+	// HDR version: same filter, kernel scale, failure, retry, pUsed_filter_scale, and use_fast_resampler rules as above; filters linear float
+	// values (no sRGB handling).
+	bool image_resample(const imagef& src, imagef& dst,
 		const char* pFilter = "lanczos4", float filter_scale = 1.0f,
 		bool wrapping = false,
-		uint32_t first_comp = 0, uint32_t num_comps = 4);
+		uint32_t first_comp = 0, uint32_t num_comps = 4, float* pUsed_filter_scale = nullptr,
+		bool use_fast_resampler = true);
 		
 	// Timing
 			
@@ -4187,6 +4640,10 @@ namespace basisu
 	//                  drawing each sample's tail/bulk choice randomly (lower-variance count).
 	//   recenter       if true, subtract the realized sample mean afterwards, then re-clamp to
 	//                  [-half_span, half_span].
+	// WARNING (determinism): Do NOT call from codec/encoder output paths. Uses STL <random>
+	// distributions (std::uniform_real_distribution, std::bernoulli_distribution, std::generate_canonical,
+	// and std::random_device when seed == 0), which produce different outputs across libstdc++, libc++,
+	// and MSVC STL. Use basisu::rand for deterministic sampling.
 	std::vector<float> bounded_samples(
 		size_t num_samples,
 		float half_span,                 // H: hard bound, all returned samples lie in [-H, H]
@@ -4232,7 +4689,7 @@ namespace basisu
 
 		inline void clear() { clear_obj(*this); }
 
-		inline bool operator== (const pixel_block& rhs) const
+		inline bool operator== (const pixel_block_hdr& rhs) const
 		{
 			return memcmp(m_pixels, rhs.m_pixels, sizeof(m_pixels)) == 0;
 		}
@@ -4529,6 +4986,7 @@ namespace basisu
 		float f;
 	};
 
+	// Note: these fast half<->float helpers handle half denormals via float math. Under flush-to-zero / denormals-are-zero FP modes (e.g. gcc/clang -ffast-math, which links crtfastmath.o and sets FTZ/DAZ) half denormals flush to 0 (except in fast_float_to_half_no_clamp_neg_nan_or_inf(), which sends inputs below 2^-14 through basist::float_to_half()). A compiler-flags issue: build without FTZ/DAZ for exact results.
 	// Supports positive and denormals only. No NaN or Inf.
 	BASISU_FORCE_INLINE float fast_half_to_float_pos_not_inf_or_nan(basist::half_float h)
 	{
@@ -4578,6 +5036,11 @@ namespace basisu
 	{
 		assert(!isnan(f) && !isinf(f));
 		assert((f >= 0.0f) && (f <= basist::MAX_HALF_FLOAT));
+
+		// Below 2^-14 (the smallest normal half) the float product below is a denormal: it would be rounded twice (once by the multiply, again at 13 bits), and flushed to zero under FTZ/DAZ.
+		// basist::float_to_half() rounds once there, and never forms a denormal.
+		if (f < 6.103515625e-05f)
+			return basist::float_to_half(f);
 
 		// Sutract 112 from the exponent, to change the bias from 127 to 15.
 		static const fu32 g_f_to_h{ 0x7800000 };
@@ -4724,7 +5187,7 @@ namespace basisu
 
 			if (m_type == cConvarFloat)
 			{
-				res = fmt_string("{}", m_float.m_cur);
+				res = format_float_c_locale(m_float.m_cur, false);
 			}
 			else if (m_type == cConvarInt)
 			{
@@ -4809,7 +5272,24 @@ namespace basisu
 	void print_convar(const std::string& name);
 	void reset_convar(const std::string& name);
 	void set_convar(const std::string& name, const std::string &val);
-									
+
+	// .basis files: true if the file's header passes the transcoder's quick checks and it has a key/value ("extended") section, but that section is
+	// malformed (basist::basisu_transcoder::get_key_values() fails). Such a file is invalid (validate_header(), get_file_info() and start_transcoding()
+	// reject it); tools use this to say why a file was rejected.
+	bool basis_file_has_malformed_key_values(const void* pData, uint32_t data_size);
+
+	// Checks and cleans the key/value pairs the encoder writes to an output file (KTX2 and .basis). The owner's rule (2026-11-15), from KTX 2.0
+	// section 3.11 ("Keys must not appear more than once"; the entries are "sorted by the Unicode code points of the keys"):
+	// - Each key is at least 1 byte plus its NUL terminator (m_key's last byte), with no other zero byte: a key ends at its first NUL (KTX2
+	//   section 3.11.1, .basis likewise), so such a key would be written corrupt. A value may hold any bytes, NULs included.
+	// - Entries with the same key and the same value collapse into the first one. The same key with different values is an error.
+	// - sort_keys (KTX2): then sorts by key. key_value::operator< is strcmp(), which compares bytes as unsigned char (C standard 7.24.4), and a
+	//   byte-wise order of NUL-terminated UTF-8 is Unicode code point order, as section 3.11 requires. Otherwise (.basis, which has no order
+	//   rule) the remaining entries keep their order.
+	// Returns false with err naming the key (and key_values unchanged) on an invalid key or conflicting values. Every caller passes keys from its
+	// own caller (basis_compressor_params::m_key_values, basis_compress_extra_params::m_key_values), so a failure is a caller error.
+	bool check_and_dedup_key_values(basist::key_value_vec& key_values, bool sort_keys, std::string& err);
+
 } // namespace basisu
 
 #include "basisu_math.h"

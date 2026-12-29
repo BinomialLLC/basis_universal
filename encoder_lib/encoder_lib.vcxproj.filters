@@ -45,12 +45,6 @@
     <ClCompile Include="..\encoder\basisu_comp.cpp">
       <Filter>Source Files\encoder</Filter>
     </ClCompile>
-    <ClCompile Include="..\encoder\basisu_bc15_spmd.cpp">
-      <Filter>Source Files\encoder</Filter>
-    </ClCompile>
-    <ClCompile Include="..\encoder\basisu_bc15_spmd_sse.cpp">
-      <Filter>Source Files\encoder</Filter>
-    </ClCompile>
     <ClCompile Include="..\encoder\basisu_enc.cpp">
       <Filter>Source Files\encoder</Filter>
     </ClCompile>
@@ -78,6 +72,9 @@
     <ClCompile Include="..\encoder\basisu_resampler.cpp">
       <Filter>Source Files\encoder</Filter>
     </ClCompile>
+    <ClCompile Include="..\encoder\basisu_resampler_fast.cpp">
+      <Filter>Source Files\encoder</Filter>
+    </ClCompile>
     <ClCompile Include="..\encoder\basisu_ssim.cpp">
       <Filter>Source Files\encoder</Filter>
     </ClCompile>
@@ -87,13 +84,31 @@
     <ClCompile Include="..\encoder\basisu_bc7e_scalar.cpp">
       <Filter>Source Files\encoder</Filter>
     </ClCompile>
-    <ClCompile Include="..\encoder\basisu_dds_export.cpp">
+    <ClCompile Include="..\encoder\basisu_bc7e_scalar_avx2.cpp">
       <Filter>Source Files\encoder</Filter>
     </ClCompile>
-    <ClCompile Include="..\encoder\jpgd.cpp">
+    <ClCompile Include="..\encoder\basisu_tex_pack.cpp">
       <Filter>Source Files\encoder</Filter>
     </ClCompile>
-    <ClCompile Include="..\encoder\pvpngreader.cpp">
+    <ClCompile Include="..\encoder\basisu_tex_pack_containers.cpp">
+      <Filter>Source Files\encoder</Filter>
+    </ClCompile>
+    <ClCompile Include="..\encoder\basisu_tex_unpack.cpp">
+      <Filter>Source Files\encoder</Filter>
+    </ClCompile>
+    <ClCompile Include="..\encoder\basisu_tex_unpack_writers.cpp">
+      <Filter>Source Files\encoder</Filter>
+    </ClCompile>
+    <ClCompile Include="..\encoder\basisu_tex_unpack_readers.cpp">
+      <Filter>Source Files\encoder</Filter>
+    </ClCompile>
+    <ClCompile Include="..\encoder\basisu_tex_unpacker.cpp">
+      <Filter>Source Files\encoder</Filter>
+    </ClCompile>
+    <ClCompile Include="..\encoder\basisu_format_names.cpp">
+      <Filter>Source Files\encoder</Filter>
+    </ClCompile>
+    <ClCompile Include="..\encoder\fpng2.cpp">
       <Filter>Source Files\encoder</Filter>
     </ClCompile>
     <ClCompile Include="..\zstd\zstd.c">
@@ -102,7 +117,7 @@
     <ClCompile Include="..\encoder\3rdparty\android_astc_decomp.cpp">
       <Filter>Source Files\encoder\3rdparty</Filter>
     </ClCompile>
-    <ClCompile Include="..\encoder\3rdparty\basisu_wuffs.cpp">
+    <ClCompile Include="..\3rdparty\wuffs\basisu_wuffs.cpp">
       <Filter>Source Files\encoder\3rdparty</Filter>
     </ClCompile>
     <ClCompile Include="..\encoder\basisu_astc_hdr_common.cpp">
@@ -117,6 +132,9 @@
     <ClCompile Include="..\encoder\basisu_astc_ldr_encode.cpp">
       <Filter>Source Files\encoder</Filter>
     </ClCompile>
+    <ClCompile Include="..\encoder\basisu_astc_ldr_full_encode.cpp">
+      <Filter>Source Files\encoder</Filter>
+    </ClCompile>
     <ClCompile Include="..\encoder\basisu_xbc7_encode.cpp">
       <Filter>Source Files\encoder</Filter>
     </ClCompile>
@@ -126,15 +144,39 @@
     <ClCompile Include="..\encoder\basisu_astc_ldr_fencode.cpp">
       <Filter>Source Files\encoder</Filter>
     </ClCompile>
+    <ClCompile Include="..\encoder\basisu_astc_ldr_gencode.cpp">
+      <Filter>Source Files\encoder</Filter>
+    </ClCompile>
+    <ClCompile Include="..\encoder\basisu_astc_ldr_gencode_cpuid.cpp">
+      <Filter>Source Files\encoder</Filter>
+    </ClCompile>
+    <ClCompile Include="..\encoder\basisu_astc_ldr_gencode_sse41_emu.cpp">
+      <Filter>Source Files\encoder</Filter>
+    </ClCompile>
+    <ClCompile Include="..\encoder\basisu_astc_ldr_gencode_avx2.cpp">
+      <Filter>Source Files\encoder</Filter>
+    </ClCompile>
+    <ClCompile Include="..\encoder\basisu_metrics_fast.cpp">
+      <Filter>Source Files\encoder</Filter>
+    </ClCompile>
+    <ClCompile Include="..\encoder\basisu_metrics_fast_avx2.cpp">
+      <Filter>Source Files\encoder</Filter>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="..\transcoder\basisu_astc_helpers.h">
+      <Filter>Source Files\transcoder</Filter>
+    </ClInclude>
+    <ClInclude Include="..\transcoder\basisu_job_pool.h">
       <Filter>Source Files\transcoder</Filter>
     </ClInclude>
     <ClInclude Include="..\transcoder\basisu.h">
       <Filter>Source Files\transcoder</Filter>
     </ClInclude>
     <ClInclude Include="..\transcoder\basisu_astc_hdr_core.h">
+      <Filter>Source Files\transcoder</Filter>
+    </ClInclude>
+    <ClInclude Include="..\transcoder\basisu_astc_hdr_4x4_rt_enc.h">
       <Filter>Source Files\transcoder</Filter>
     </ClInclude>
     <ClInclude Include="..\transcoder\basisu_containers.h">
@@ -179,10 +221,19 @@
     <ClInclude Include="..\encoder\basisu_basis_file.h">
       <Filter>Source Files\encoder</Filter>
     </ClInclude>
-    <ClInclude Include="..\encoder\basisu_bc15_spmd.h">
+    <ClInclude Include="..\encoder\basisu_astc_ldr_lrdo.inl">
       <Filter>Source Files\encoder</Filter>
     </ClInclude>
-    <ClInclude Include="..\encoder\basisu_bc15_spmd_kernels.inl">
+    <ClInclude Include="..\encoder\basisu_astc_ldr_lrdo_zstd.inl">
+      <Filter>Source Files\encoder</Filter>
+    </ClInclude>
+    <ClInclude Include="..\encoder\basisu_astc_ldr_lzrdo.inl">
+      <Filter>Source Files\encoder</Filter>
+    </ClInclude>
+    <ClInclude Include="..\encoder\basisu_astc_ldr_pseudoinv_tab.inl">
+      <Filter>Source Files\encoder</Filter>
+    </ClInclude>
+    <ClInclude Include="..\encoder\basisu_astc_ldr_sharpen.inl">
       <Filter>Source Files\encoder</Filter>
     </ClInclude>
     <ClInclude Include="..\encoder\basisu_bc7enc.h">
@@ -224,6 +275,9 @@
     <ClInclude Include="..\encoder\basisu_resampler.h">
       <Filter>Source Files\encoder</Filter>
     </ClInclude>
+    <ClInclude Include="..\encoder\basisu_resampler_fast.h">
+      <Filter>Source Files\encoder</Filter>
+    </ClInclude>
     <ClInclude Include="..\encoder\basisu_resampler_filters.h">
       <Filter>Source Files\encoder</Filter>
     </ClInclude>
@@ -233,28 +287,61 @@
     <ClInclude Include="..\encoder\basisu_uastc_enc.h">
       <Filter>Source Files\encoder</Filter>
     </ClInclude>
+    <ClInclude Include="..\encoder\basisu_uastc_legacy_bc1.inl">
+      <Filter>Source Files\encoder</Filter>
+    </ClInclude>
     <ClInclude Include="..\encoder\basisu_bc7e_scalar.h">
       <Filter>Source Files\encoder</Filter>
     </ClInclude>
-    <ClInclude Include="..\encoder\basisu_dds_export.h">
+    <ClInclude Include="..\encoder\basisu_bc7e_scalar_simd.h">
       <Filter>Source Files\encoder</Filter>
     </ClInclude>
-    <ClInclude Include="..\encoder\jpgd.h">
+    <ClInclude Include="..\encoder\basisu_bc7e_scalar_simd_tables.inl">
       <Filter>Source Files\encoder</Filter>
     </ClInclude>
-    <ClInclude Include="..\encoder\pvpngreader.h">
+    <ClInclude Include="..\encoder\basisu_bc7e_scalar_simd_kernels.inl">
       <Filter>Source Files\encoder</Filter>
+    </ClInclude>
+    <ClInclude Include="..\encoder\basisu_tex_pack.h">
+      <Filter>Source Files\encoder</Filter>
+    </ClInclude>
+    <ClInclude Include="..\encoder\basisu_tex_pack_containers.h">
+      <Filter>Source Files\encoder</Filter>
+    </ClInclude>
+    <ClInclude Include="..\encoder\basisu_tex_unpack.h">
+      <Filter>Source Files\encoder</Filter>
+    </ClInclude>
+    <ClInclude Include="..\encoder\basisu_format_names.h">
+      <Filter>Source Files\encoder</Filter>
+    </ClInclude>
+    <ClInclude Include="..\encoder\basisu_debug_build.h">
+      <Filter>Source Files\encoder</Filter>
+    </ClInclude>
+    <ClInclude Include="..\encoder\fpng2.h">
+      <Filter>Source Files\encoder</Filter>
+    </ClInclude>
+    <ClInclude Include="..\encoder\3rdparty\exr_reader.hh">
+      <Filter>Source Files\encoder\3rdparty</Filter>
     </ClInclude>
     <ClInclude Include="..\encoder\3rdparty\qoi.h">
       <Filter>Source Files\encoder\3rdparty</Filter>
     </ClInclude>
-    <ClInclude Include="..\encoder\3rdparty\basisu_wuffs_config.h">
+    <ClInclude Include="..\encoder\3rdparty\streamreader.hh">
+      <Filter>Source Files\encoder\3rdparty</Filter>
+    </ClInclude>
+    <ClInclude Include="..\3rdparty\wuffs\basisu_wuffs_config.h">
       <Filter>Source Files\encoder\3rdparty</Filter>
     </ClInclude>
     <ClInclude Include="..\encoder\3rdparty\tinydds.h">
       <Filter>Source Files\encoder\3rdparty</Filter>
     </ClInclude>
     <ClInclude Include="..\encoder\3rdparty\tinyexr.h">
+      <Filter>Source Files\encoder\3rdparty</Filter>
+    </ClInclude>
+    <ClInclude Include="..\zstd\zstd.h">
+      <Filter>Source Files\encoder\3rdparty</Filter>
+    </ClInclude>
+    <ClInclude Include="..\zstd\zstd_errors.h">
       <Filter>Source Files\encoder\3rdparty</Filter>
     </ClInclude>
     <ClInclude Include="..\encoder\basisu_astc_hdr_common.h">
@@ -278,7 +365,61 @@
     <ClInclude Include="..\transcoder\basisu_idct.h">
       <Filter>Source Files\transcoder</Filter>
     </ClInclude>
+    <ClInclude Include="..\transcoder\basisu_idct_simd_tables.h">
+      <Filter>Source Files\transcoder</Filter>
+    </ClInclude>
+    <ClInclude Include="..\transcoder\basisu_idct_scalar.h">
+      <Filter>Source Files\transcoder</Filter>
+    </ClInclude>
+    <ClInclude Include="..\transcoder\basisu_idct_sse41.h">
+      <Filter>Source Files\transcoder</Filter>
+    </ClInclude>
+    <ClInclude Include="..\transcoder\basisu_idct_neon.h">
+      <Filter>Source Files\transcoder</Filter>
+    </ClInclude>
     <ClInclude Include="..\encoder\basisu_astc_ldr_fencode.h">
+      <Filter>Source Files\encoder</Filter>
+    </ClInclude>
+    <ClInclude Include="..\encoder\basisu_astc_ldr_gencode.h">
+      <Filter>Source Files\encoder</Filter>
+    </ClInclude>
+    <ClInclude Include="..\encoder\basisu_astc_ldr_gencode_cpuid.h">
+      <Filter>Source Files\encoder</Filter>
+    </ClInclude>
+    <ClInclude Include="..\encoder\basisu_astc_ldr_gencode_simd.h">
+      <Filter>Source Files\encoder</Filter>
+    </ClInclude>
+    <ClInclude Include="..\encoder\basisu_astc_ldr_gencode_simd_helpers.inl">
+      <Filter>Source Files\encoder</Filter>
+    </ClInclude>
+    <ClInclude Include="..\encoder\basisu_astc_ldr_gencode_scalar_fast.inl">
+      <Filter>Source Files\encoder</Filter>
+    </ClInclude>
+    <ClInclude Include="..\encoder\basisu_astc_ldr_gencode_simd_kernels.inl">
+      <Filter>Source Files\encoder</Filter>
+    </ClInclude>
+    <ClInclude Include="..\encoder\basisu_astc_ldr_gencode_sse41_kernels.inl">
+      <Filter>Source Files\encoder</Filter>
+    </ClInclude>
+    <ClInclude Include="..\encoder\basisu_sse41_emu.h">
+      <Filter>Source Files\encoder</Filter>
+    </ClInclude>
+    <ClInclude Include="..\encoder\basisu_sse41_emu_map_begin.inl">
+      <Filter>Source Files\encoder</Filter>
+    </ClInclude>
+    <ClInclude Include="..\encoder\basisu_sse41_emu_map_end.inl">
+      <Filter>Source Files\encoder</Filter>
+    </ClInclude>
+    <ClInclude Include="..\encoder\basisu_metrics_fast.h">
+      <Filter>Source Files\encoder</Filter>
+    </ClInclude>
+    <ClInclude Include="..\encoder\basisu_metrics_fast_simd.h">
+      <Filter>Source Files\encoder</Filter>
+    </ClInclude>
+    <ClInclude Include="..\encoder\basisu_metrics_fast_kernels.inl">
+      <Filter>Source Files\encoder</Filter>
+    </ClInclude>
+    <ClInclude Include="..\encoder\basisu_astc_ldr_gencode_centiles.inl">
       <Filter>Source Files\encoder</Filter>
     </ClInclude>
     <ClInclude Include="..\transcoder\basisu_xbc7_decoder.h">
@@ -310,6 +451,12 @@
     <None Include="..\transcoder\basisu_transcoder_tables_dxt1_6.inc">
       <Filter>Source Files\transcoder</Filter>
     </None>
+    <None Include="..\transcoder\basisu_transcoder_tables_pvrtc2_45.inc">
+      <Filter>Source Files\transcoder</Filter>
+    </None>
+    <None Include="..\transcoder\basisu_transcoder_tables_pvrtc2_alpha_33.inc">
+      <Filter>Source Files\transcoder</Filter>
+    </None>
     <None Include="..\bin\ocl_kernels.cl">
       <Filter>Source Files\encoder</Filter>
     </None>
@@ -320,6 +467,93 @@
       <Filter>Source Files\transcoder</Filter>
     </None>
     <None Include="..\transcoder\basisu_dds_transcoder.inl">
+      <Filter>Source Files\transcoder</Filter>
+    </None>
+    <None Include="..\transcoder\basisu_ktx2_bc_transcoder.inl">
+      <Filter>Source Files\transcoder</Filter>
+    </None>
+    <None Include="..\transcoder\basisu_bc6h_decoder.inl">
+      <Filter>Source Files\transcoder</Filter>
+    </None>
+    <None Include="..\transcoder\basisu_astc_hdr_4x4_rt_enc.inl">
+      <Filter>Source Files\transcoder</Filter>
+    </None>
+    <None Include="..\transcoder\basisu_astc_dec_sse41.inl">
+      <Filter>Source Files\transcoder</Filter>
+    </None>
+    <None Include="..\transcoder\basisu_astc_dec_neon.inl">
+      <Filter>Source Files\transcoder</Filter>
+    </None>
+    <None Include="..\transcoder\basisu_astc_pack.inl">
+      <Filter>Source Files\transcoder</Filter>
+    </None>
+    <None Include="..\transcoder\basisu_astc_pack_sse41.inl">
+      <Filter>Source Files\transcoder</Filter>
+    </None>
+    <None Include="..\transcoder\basisu_astc_pack_neon.inl">
+      <Filter>Source Files\transcoder</Filter>
+    </None>
+    <None Include="..\transcoder\basisu_bc4_sse41.inl">
+      <Filter>Source Files\transcoder</Filter>
+    </None>
+    <None Include="..\transcoder\basisu_bc4_neon.inl">
+      <Filter>Source Files\transcoder</Filter>
+    </None>
+    <None Include="..\transcoder\basisu_bc7f_sse41.inl">
+      <Filter>Source Files\transcoder</Filter>
+    </None>
+    <None Include="..\transcoder\basisu_bc7f_neon.inl">
+      <Filter>Source Files\transcoder</Filter>
+    </None>
+    <None Include="..\transcoder\basisu_deblock.inl">
+      <Filter>Source Files\transcoder</Filter>
+    </None>
+    <None Include="..\transcoder\basisu_deblock_sse41.inl">
+      <Filter>Source Files\transcoder</Filter>
+    </None>
+    <None Include="..\transcoder\basisu_deblock_neon.inl">
+      <Filter>Source Files\transcoder</Filter>
+    </None>
+    <None Include="..\transcoder\basisu_etc1_mods.inl">
+      <Filter>Source Files\transcoder</Filter>
+    </None>
+    <None Include="..\transcoder\basisu_etc1f_sse41.inl">
+      <Filter>Source Files\transcoder</Filter>
+    </None>
+    <None Include="..\transcoder\basisu_etc1f_neon.inl">
+      <Filter>Source Files\transcoder</Filter>
+    </None>
+    <None Include="..\transcoder\basisu_eac_sse41.inl">
+      <Filter>Source Files\transcoder</Filter>
+    </None>
+    <None Include="..\transcoder\basisu_eac_neon.inl">
+      <Filter>Source Files\transcoder</Filter>
+    </None>
+    <None Include="..\transcoder\basisu_bc7_astc_sse41.inl">
+      <Filter>Source Files\transcoder</Filter>
+    </None>
+    <None Include="..\transcoder\basisu_bc7_astc_neon.inl">
+      <Filter>Source Files\transcoder</Filter>
+    </None>
+    <None Include="..\transcoder\basisu_etc2f.inl">
+      <Filter>Source Files\transcoder</Filter>
+    </None>
+    <None Include="..\transcoder\basisu_etc2f_sse41.inl">
+      <Filter>Source Files\transcoder</Filter>
+    </None>
+    <None Include="..\transcoder\basisu_etc2f_neon.inl">
+      <Filter>Source Files\transcoder</Filter>
+    </None>
+    <None Include="..\transcoder\basisu_rt_encode.inl">
+      <Filter>Source Files\transcoder</Filter>
+    </None>
+    <None Include="..\transcoder\basisu_image_common.inl">
+      <Filter>Source Files\transcoder</Filter>
+    </None>
+    <None Include="..\transcoder\basisu_hdr_image_transcoder.inl">
+      <Filter>Source Files\transcoder</Filter>
+    </None>
+    <None Include="..\transcoder\basisu_image_transcoder.inl">
       <Filter>Source Files\transcoder</Filter>
     </None>
   </ItemGroup>

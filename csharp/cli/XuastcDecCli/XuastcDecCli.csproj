@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <RollForward>Major</RollForward>
+    <IsPackable>false</IsPackable>
+    <RootNamespace>BasisUniversal.XuastcDecCli</RootNamespace>
+    <AssemblyName>xuastc-dec</AssemblyName>
+    <Version>0.1.0</Version>
+    <Description>xuastc-dec: command line tool for inspecting, validating, and decoding XUASTC LDR .ktx2 files (Basis Universal, C#).</Description>
+    <PublishAot Condition="'$(EnableNativeAot)' == 'true'">true</PublishAot>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\BasisUniversal.AstcHelpers\BasisUniversal.AstcHelpers.csproj" />
+    <ProjectReference Include="..\..\src\BasisUniversal.Bc7f\BasisUniversal.Bc7f.csproj" />
+    <ProjectReference Include="..\..\src\BasisUniversal.Bc7fAstc\BasisUniversal.Bc7fAstc.csproj" />
+    <ProjectReference Include="..\..\src\BasisUniversal.XuastcDec\BasisUniversal.XuastcDec.csproj" />
+    <ProjectReference Include="..\..\src\BasisUniversal.XuastcDec.ZstdSharp\BasisUniversal.XuastcDec.ZstdSharp.csproj" />
+    <ProjectReference Include="..\..\src\BasisUniversal.TexFiles\BasisUniversal.TexFiles.csproj" />
+  </ItemGroup>
+</Project>

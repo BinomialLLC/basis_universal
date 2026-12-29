@@ -1,0 +1,6 @@
+# Generated binary data (the embedded ASTC partition table); never apply text/EOL conversion.
+*.bin binary
+
+# Line endings for the build scripts.
+*.sh text eol=lf
+*.bat text eol=crlf

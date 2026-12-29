@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>netstandard2.1</TargetFramework>
+    <RootNamespace>BasisUniversal.XuastcDec.ZstdSharp</RootNamespace>
+    <AssemblyName>BasisUniversal.XuastcDec.ZstdSharp</AssemblyName>
+    <Description>Optional pure-managed IZstdDecompressor adapter over MIT-licensed ZstdSharp.Port for BasisUniversal.XuastcDec.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\BasisUniversal.XuastcDec\BasisUniversal.XuastcDec.csproj" />
+    <PackageReference Include="ZstdSharp.Port" Version="0.8.5" />
+  </ItemGroup>
+</Project>

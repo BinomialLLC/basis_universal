@@ -37,7 +37,7 @@ static void atomic_max(std::atomic<uint32_t>& atomic_var, uint32_t new_value)
 	uint32_t current = atomic_var.load(std::memory_order_relaxed);
 	for ( ; ; )
 	{
-		uint32_t new_max = std::max(current, new_value);
+		uint32_t new_max = (std::max)(current, new_value);
 		if (atomic_var.compare_exchange_weak(current, new_max, std::memory_order_relaxed, std::memory_order_relaxed)) 
 			break;
 	}
@@ -151,8 +151,8 @@ static float forwardPQ(float Y)
 	// 10,000 here is an absolute scale - it's in nits (cd per square meter)
 	float L = Y * (1.0f / 10000.0f);
 
-	float num = powf(L, m1);
-	float N = powf((c1 + c2 * num) / (1 + c3 * num), m2);
+	float num = basisu::det_powf(L, m1);
+	float N = basisu::det_powf((c1 + c2 * num) / (1.0f + c3 * num), m2);
 
 	return N;
 }
@@ -217,6 +217,9 @@ static inline float forwardPQTab(float v)
 	if (v == 0.0f)
 		return 0.0f;
 
+	// TODO: FT-X87-OPT-ASSERTS-2 [x87-exposed float asserts]: bf is made from v rounded to float. If this function is inlined into a caller that still holds
+	// v unrounded in an x87 register, v can sit a hair below bfloat16_to_float(bf), so this assert and the lerp_factor assert below can fail by ~1e-8. Harmless
+	// without asserts (lerp_factor ~-1e-8, never an index); not seen in testing. Fix if needed: clamp lerp_factor to [0,1] ahead of its assert.
 	bfloat16 bf = float_to_bfloat16(v, false);
 	assert(v >= bfloat16_to_float(bf));
 
@@ -1080,8 +1083,8 @@ private:
 			stats<double> s;
 			s.calc(float_dists.size_u32(), float_dists.data());
 
-			std::sort(dists.begin(), dists.end(), [](const auto &a, const auto &b) {
-				return a.first < b.first;
+			basisu::sort(dists.begin(), dists.end(), [](const auto &a, const auto &b) {
+				return (a.first < b.first) || ((a.first == b.first) && (a.second < b.second));
 				});
 
 			const uint32_t num_dists = dists.size_u32();
@@ -1166,7 +1169,7 @@ vp_tree g_part2_vp_tree;
 static inline vec3F vec3F_norm_approx(vec3F axis)
 {
 	float l = axis.norm();
-	axis = (fabs(l) >= SMALL_FLOAT_VAL) ? (axis * bu_math::inv_sqrt(l)) : vec3F(0.577350269f);
+	axis = (fabsf(l) >= SMALL_FLOAT_VAL) ? (axis * bu_math::inv_sqrt(l)) : vec3F(0.577350269f);
 	return axis;
 }
 
@@ -1365,7 +1368,7 @@ static bool estimate_partition2_6x6(
 
 	} // part_index;
 
-	std::sort(part_similarity, part_similarity + NUM_UNIQUE_PARTITIONS2);
+	basisu::sort(part_similarity, part_similarity + NUM_UNIQUE_PARTITIONS2);
 
 	for (uint32_t i = 0; i < num_best_parts; i++)
 		pBest_parts[i] = part_similarity[(NUM_UNIQUE_PARTITIONS2 - 1) - i] & 0xFFFF;
@@ -1780,7 +1783,7 @@ static bool estimate_partition3_6x6(
 
 	} // part_index;
 
-	std::sort(part_similarity, part_similarity + NUM_UNIQUE_PARTITIONS3);
+	basisu::sort(part_similarity, part_similarity + NUM_UNIQUE_PARTITIONS3);
 		
 	for (uint32_t i = 0; i < num_best_parts; i++)
 		pBest_parts[i] = part_similarity[i] & 0xFFFF;
@@ -2511,7 +2514,7 @@ static void create_smooth_maps2(
 
 				float yl = clampf(max_std_dev / params.m_max_smooth_std_dev, 0.0f, 1.0f);
 				//yl = powf(yl, 2.0f);
-				yl = powf(yl, 1.0f / 2.0f); // substantially less bits
+				yl = sqrtf(yl); // substantially less bits
 
 				smooth_block_mse_scales(x, y) = lerp(params.m_smooth_max_mse_scale, 1.0f, yl);
 
@@ -2574,7 +2577,7 @@ static void create_smooth_maps2(
 					max_std_dev = basisu::maximum(max_std_dev, (float)comp_stats[i].get_std_dev());
 
 				float yl = clampf(max_std_dev / params.m_max_ultra_smooth_std_dev, 0.0f, 1.0f);
-				yl = powf(yl, 2.0f);
+				yl = yl * yl;
 				
 				smooth_block_mse_scales(x, y) = lerp(params.m_ultra_smooth_max_mse_scale, smooth_block_mse_scales(x, y), yl);
 
@@ -2669,9 +2672,7 @@ static float compute_block_ssim_itp(uint32_t block_w, uint32_t block_h, const ve
 	float ssim[3];
 	const double d = 1.0f, k1 = .01f, k2 = .03f;
 
-	// weight mean error more highly to reduce blocking
-	float ap = 1.5f, bp = 1.0f, cp = 1.0f;
-
+	// weight mean error more highly to reduce blocking (ap = 1.5f, bp = 1.0f, cp = 1.0f)
 	const double s_c1 = square(k1 * d), s_c2 = square(k2 * d);
 	const double s_c3(s_c2 * .5f);
 
@@ -2686,7 +2687,7 @@ static float compute_block_ssim_itp(uint32_t block_w, uint32_t block_h, const ve
 		float str = (float)((xy_cov[c].m_cov + s_c3) / (x_stats[c].m_std_dev * y_stats[c].m_std_dev + s_c3));
 		str = saturate(str);
 
-		ssim[c] = powf(lum, ap) * powf(con, bp) * powf(str, cp);
+		ssim[c] = (lum * sqrtf(lum)) * con * str;
 	}
 
 #if 0
@@ -3438,7 +3439,7 @@ static bool pack_bc6h_image(const imagef &src_img, vector2D<basist::bc6h_block> 
 			if (pPacked_bc6h_img)
 			{
 				basist::half_float unpacked_blk[16 * 3];
-				bool status = unpack_bc6h(&bc6h_blk, unpacked_blk, false);
+				bool status = basist::bcu::unpack_bc6h(&bc6h_blk, unpacked_blk, false);
 				assert(status);
 				if (!status)
 				{
@@ -3500,7 +3501,7 @@ static void estimate_partitions_mode7_and_11(
 	{
 		float m_total_sq_dist;
 		uint32_t m_index;
-		bool operator< (const candidate_res& rhs) const { return m_total_sq_dist < rhs.m_total_sq_dist; }
+		bool operator< (const candidate_res& rhs) const { return (m_total_sq_dist < rhs.m_total_sq_dist) || ((m_total_sq_dist == rhs.m_total_sq_dist) && (m_index < rhs.m_index)); }
 	};
 
 	const uint32_t MAX_CANDIDATES = 1024;
@@ -3692,8 +3693,8 @@ static void estimate_partitions_mode7_and_11(
 
 	} // examine_iter
 
-	std::sort(&mode11_candidates[0], &mode11_candidates[num_pats_to_examine]);
-	std::sort(&mode7_candidates[0], &mode7_candidates[num_pats_to_examine]);
+	basisu::sort(&mode11_candidates[0], &mode11_candidates[num_pats_to_examine]);
+	basisu::sort(&mode7_candidates[0], &mode7_candidates[num_pats_to_examine]);
 
 	for (uint32_t i = 0; i < num_desired_pats; i++)
 		pDesired_pat_indices_mode11[i] = mode11_candidates[i].m_index;
@@ -3720,7 +3721,7 @@ static void estimate_partitions_mode7(
 	{
 		float m_total_sq_dist;
 		uint32_t m_index;
-		bool operator< (const candidate_res& rhs) const { return m_total_sq_dist < rhs.m_total_sq_dist; }
+		bool operator< (const candidate_res& rhs) const { return (m_total_sq_dist < rhs.m_total_sq_dist) || ((m_total_sq_dist == rhs.m_total_sq_dist) && (m_index < rhs.m_index)); }
 	};
 
 	const uint32_t MAX_CANDIDATES = 1024;
@@ -3779,7 +3780,7 @@ static void estimate_partitions_mode7(
 
 	} // examine_iter
 
-	std::sort(&candidates[0], &candidates[num_pats_to_examine]);
+	basisu::sort(&candidates[0], &candidates[num_pats_to_examine]);
 
 	for (uint32_t i = 0; i < num_desired_pats; i++)
 		pDesired_pat_indices[i] = candidates[i].m_index;
@@ -3858,18 +3859,30 @@ static bool calc_strip_size(
 	uint32_t& res_total_strips, uint32_t& res_rows_per_strip, astc_hdr_6x6_global_config &global_cfg)
 {
 	uint32_t total_strips = 1;
+	uint32_t rows_per_strip = 0;
 
 	if (lambda == 0.0f)
 	{
-		if (!force_one_strip)
+		if (force_one_strip || (num_blocks_y <= 6))
 		{
-			total_strips = total_threads;
+			rows_per_strip = num_blocks_y;
+		}
+		else
+		{
+			// Dimension-based strip sizing (100% independent of total_threads so 1T..200T+ produce bit-exact output).
+			// Strictly caps total_strips <= MAX_STRIPS_NO_RDO (16) by rounding rows_per_strip UP to an even number >= 6.
+			const uint32_t MAX_STRIPS_NO_RDO = 16;
+			const uint32_t MIN_ROWS_PER_STRIP_NO_RDO = 6; // even, >= 2
+			const uint32_t min_rows_for_cap = ((num_blocks_y + MAX_STRIPS_NO_RDO - 1) / MAX_STRIPS_NO_RDO + 1) & ~1u;
+			rows_per_strip = maximum<uint32_t>(MIN_ROWS_PER_STRIP_NO_RDO, min_rows_for_cap);
+			if (rows_per_strip >= num_blocks_y)
+				rows_per_strip = num_blocks_y;
 		}
 	}
 	else
 	{
 		const uint32_t MIN_DESIRED_STRIPS = 8;
-		const uint32_t MAX_TARGET_STRIPS = 32;
+		const uint32_t MAX_TARGET_STRIPS = 16;
 		const uint32_t TARGET_ASTC_6X6_ROWS_PER_STRIP = 12;
 
 		if (!force_one_strip)
@@ -3881,24 +3894,26 @@ static bool calc_strip_size(
 		}
 
 		total_strips = minimum(total_strips, MAX_TARGET_STRIPS);
+
+		if (total_strips <= 1)
+		{
+			rows_per_strip = num_blocks_y;
+		}
+		else
+		{
+			// Round UP to an even row count >= 6 so final total_strips is strictly <= MAX_TARGET_STRIPS (16).
+			rows_per_strip = ((num_blocks_y + total_strips - 1) / total_strips + 1) & ~1u;
+			if (rows_per_strip < 6)
+				rows_per_strip = 6;
+			if (rows_per_strip >= num_blocks_y)
+				rows_per_strip = num_blocks_y;
+		}
 	}
 
-	uint32_t rows_per_strip = 0;
-	if (total_strips <= 1)
-	{
-		rows_per_strip = num_blocks_y;
-	}
-	else
-	{
-		rows_per_strip = (num_blocks_y / total_strips) & ~1;
-		
-		if (rows_per_strip < 2)
-			rows_per_strip = 2;// num_blocks_y;
-	}
-		
 	assert((rows_per_strip == num_blocks_y) || ((rows_per_strip & 1) == 0));
 
 	total_strips = (num_blocks_y + rows_per_strip - 1) / rows_per_strip;
+	assert(total_strips <= 16);
 	
 	if (global_cfg.m_debug_output)
 	{
@@ -4903,9 +4918,9 @@ static bool compress_strip_task(
 								solid_block = false;
 							}
 
-							r += log2f(block_pixels[y][x][0] + LOG_BIAS);
-							g += log2f(block_pixels[y][x][1] + LOG_BIAS);
-							b += log2f(block_pixels[y][x][2] + LOG_BIAS);
+							r += basisu::det_log2f(block_pixels[y][x][0] + LOG_BIAS);
+							g += basisu::det_log2f(block_pixels[y][x][1] + LOG_BIAS);
+							b += basisu::det_log2f(block_pixels[y][x][2] + LOG_BIAS);
 						}
 					}
 
@@ -4917,9 +4932,9 @@ static bool compress_strip_task(
 					}
 					else
 					{
-						r = maximum<float>(0.0f, powf(2.0f, r * (1.0f / (float)NUM_BLOCK_PIXELS)) - LOG_BIAS);
-						g = maximum<float>(0.0f, powf(2.0f, g * (1.0f / (float)NUM_BLOCK_PIXELS)) - LOG_BIAS);
-						b = maximum<float>(0.0f, powf(2.0f, b * (1.0f / (float)NUM_BLOCK_PIXELS)) - LOG_BIAS);
+						r = maximum<float>(0.0f, basisu::det_exp2f(r * (1.0f / (float)NUM_BLOCK_PIXELS)) - LOG_BIAS);
+						g = maximum<float>(0.0f, basisu::det_exp2f(g * (1.0f / (float)NUM_BLOCK_PIXELS)) - LOG_BIAS);
+						b = maximum<float>(0.0f, basisu::det_exp2f(b * (1.0f / (float)NUM_BLOCK_PIXELS)) - LOG_BIAS);
 
 						r = minimum<float>(r, basist::MAX_HALF_FLOAT);
 						g = minimum<float>(g, basist::MAX_HALF_FLOAT);
@@ -6152,10 +6167,8 @@ static bool compress_strip_task(
 						
 						double candidate_d = (double)candidate_mse * mode_penalty;
 
-						const float D_POWER = 2.0f;
-						
-						// this value can get VERY large after squaring on random (fuzzed) HDR inputs
-						double candidate_t = perceptual_scale * pow(candidate_d, D_POWER) + candidate_bits * (global_cfg.m_lambda * 1000.0f); 
+						// D_POWER = 2.0; this value can get VERY large after squaring on random (fuzzed) HDR inputs
+						double candidate_t = perceptual_scale * (candidate_d * candidate_d) + candidate_bits * (global_cfg.m_lambda * 1000.0f); 
 
 						candidate.m_t = candidate_t;
 						candidate.m_d = candidate_d;
@@ -6615,7 +6628,7 @@ bool compress_photo(const basisu::imagef &orig_src_img, const astc_hdr_6x6_globa
 			{
 				float f = enc_state.src_img(x, y)[c];
 
-				if (std::isinf(f) || std::isnan(f) || (f < 0.0f))
+				if (std::isinf(f) || std::isnan(f) || (f <= 0.0f))
 					f = 0;
 				else if (f > basist::ASTC_HDR_MAX_VAL)
 					f = basist::ASTC_HDR_MAX_VAL;
@@ -6655,10 +6668,18 @@ bool compress_photo(const basisu::imagef &orig_src_img, const astc_hdr_6x6_globa
 		fmt_printf("Blurring image\n");
 
 	enc_state.src_img_filtered1.resize(width, height);
-	image_resample(enc_state.src_img, enc_state.src_img_filtered1, "gaussian", global_cfg.m_gaussian1_strength); //1.45f);
+	if (!image_resample(enc_state.src_img, enc_state.src_img_filtered1, "gaussian", global_cfg.m_gaussian1_strength)) //1.45f);
+	{
+		fmt_error_printf("compress_photo: image_resample() failed\n");
+		return false;
+	}
 	
 	enc_state.src_img_filtered2.resize(width, height);
-	image_resample(enc_state.src_img, enc_state.src_img_filtered2, "gaussian", global_cfg.m_gaussian2_strength); //1.83f);
+	if (!image_resample(enc_state.src_img, enc_state.src_img_filtered2, "gaussian", global_cfg.m_gaussian2_strength)) //1.83f);
+	{
+		fmt_error_printf("compress_photo: image_resample() failed\n");
+		return false;
+	}
 		
 	if (global_cfg.m_debug_images)
 	{

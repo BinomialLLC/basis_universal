@@ -387,6 +387,12 @@ static bool compute_least_squares_endpoints_rgb(
 	iz10 = -z10 * det;
 	iz11 = z00 * det;
 		
+	// NOTE: Algebraically pXl/pXh are reversed here: row 0 (iz00/iz01; z00 = sum(w^2), q00 = sum(w*c), q10 = sum((1-w)*c))
+	// solves for w=1 (pXh) and row 1 (iz10/iz11) solves for w=0 (pXl), unlike compute_weighted_least_squares_endpoints_rgb() below.
+	// Intentionally left unchanged: try_mode11*() callers re-select weights, and pack_astc_mode11_submode()/pack_astc_mode11_direct()
+	// are order-invariant for unique-max / unequal-sum inputs (edge-case ties, e.g. FT-HDR-MODE11-TIECLAMP-1, and equal-sum direct
+	// pairs remain order-dependent). Benchmarking the swap across 121 HDR lightprobes (4x4 L0/L1/uber/L3 & 6x6 L2/L4/RDO) showed
+	// no clear net Log2 RGB PSNR gain (~+0.001 dB on 4x4, -0.0004..-0.0008 dB on 6x6), so avoid churning output.
 	(*pXl)[0] = (float)(iz00 * q00_r + iz01 * q10_r);
 	(*pXh)[0] = (float)(iz10 * q00_r + iz11 * q10_r);
 
@@ -496,6 +502,9 @@ static bool compute_least_squares_endpoints_rgb_raw_weights(
 	iz10 = -z10 * det;
 	iz11 = z00 * det;
 
+	// NOTE: Algebraically pXl/pXh are reversed here (see compute_least_squares_endpoints_rgb() above); intentionally left unchanged.
+	// Unlike try_mode11*() paths, refine_endpoints_mode11() (and the immediate pack_mode11() check in downsampled mode) evaluates
+	// fixed raw weights without re-selecting them, relying on packer order-invariance (with the same tie/equal-sum caveats).
 	(*pXl)[0] = (float)(iz00 * q00_r + iz01 * q10_r);
 	(*pXh)[0] = (float)(iz10 * q00_r + iz11 * q10_r);
 
@@ -593,6 +602,7 @@ static bool compute_least_squares_endpoints_2D(
 	iz10 = -z10 * det;
 	iz11 = z00 * det;
 
+	// Note: algebraically pXl/pXh are reversed here (see compute_least_squares_endpoints_rgb() comment above); intentionally left unchanged.
 	(*pXl)[0] = (float)(iz00 * q00_r + iz01 * q10_r);
 	(*pXh)[0] = (float)(iz10 * q00_r + iz11 * q10_r);
 
@@ -657,6 +667,7 @@ static bool compute_least_squares_endpoints_1D(
 	iz10 = -z10 * det;
 	iz11 = z00 * det;
 
+	// Note: algebraically pXl/pXh are reversed here (see compute_least_squares_endpoints_rgb() comment above); intentionally left unchanged.
 	(*pXl)[0] = (float)(iz00 * q00_r + iz01 * q10_r);
 	(*pXh)[0] = (float)(iz10 * q00_r + iz11 * q10_r);
 
@@ -792,7 +803,7 @@ static void encode_astc_hdr_init()
 		for (uint32_t i = 0; i < num_levels; i++)
 			s[i] = (g_ise_weight_lerps[ise_range][1 + i] << 8) + i;
 
-		std::sort(s, s + num_levels);
+		basisu::sort(s, s + num_levels);
 
 		for (uint32_t i = 0; i < num_levels; i++)
 			g_map_linear_to_astc_order[ise_range][i] = (uint8_t)(s[i] & 0xFF);
@@ -937,7 +948,7 @@ double eval_selectors_f(
 
 	double total_error = 0;
 
-#ifdef _DEBUG
+#if BASISU_DEBUG_CHECKS
 	for (uint32_t i = 0; i < num_weight_levels; i++)
 	{
 		assert(!is_half_inf_or_nan(pDecoded_half[i * 3 + 0]));
@@ -1025,7 +1036,7 @@ double eval_selectors(
 
 	uint64_t total_error = 0;
 
-#ifdef _DEBUG
+#if BASISU_DEBUG_CHECKS
 	for (uint32_t i = 0; i < num_weight_levels; i++)
 	{
 		assert(!is_half_inf_or_nan(pDecoded_half[i * 3 + 0]));
@@ -1229,7 +1240,7 @@ double eval_selectors_dual_plane(
 
 	double total_error = 0;
 
-#ifdef _DEBUG
+#if BASISU_DEBUG_CHECKS
 	for (uint32_t i = 0; i < num_weight_levels; i++)
 	{
 		assert(!is_half_inf_or_nan(pDecoded_half[i * 3 + 0]));
@@ -1432,7 +1443,8 @@ static inline int compute_clamped_val(int v, int l, int h, bool& did_clamp, int&
 //--------------------------------------------------------------------------------------------------------------------------
 
 const uint8_t s_b_bits[8] = { 7, 8, 6, 7,  8, 6, 7, 6 };
-const uint8_t s_c_bits[8] = { 6, 6, 7, 7,  6, 7, 7, 7 };
+// Khronos ASTC spec Table 100: Mode 5 has 6 base bits + X2=c7, X3=c6 = 8 bits (fixes pack_astc_mode11_submode, pack_mode11, and unpack_mode11 assert).
+const uint8_t s_c_bits[8] = { 6, 6, 7, 7,  6, 8, 7, 7 };
 const uint8_t s_d_bits[8] = { 7, 6, 7, 6,  5, 6, 5, 6 };
 
 // val_q[] must be already packed to qlog9-qlog12.
@@ -1587,6 +1599,18 @@ bool pack_astc_mode11_submode(uint32_t submode, uint8_t* pEndpoints, int val_q[2
 
 		// we had a tie and it did clamp, try swapping L/H for a potential slight gain
 
+		// NOTE: FT-HDR-MODE11-TIECLAMP-1 [tie+clamp path ignores the clamp limit]: measured harmless, possibly intentional - leave as is.
+		// With a tie for the major component and early_out_if_clamped, a pass 0 that clamped by MORE than max_clamp_mag_accept_thresh doesn't
+		// early out (only pass 1 does, above), and can win the distance comparison below. The winner's clamp magnitude is never stored
+		// (best_max_clamp_mag stays 0), so this returns did_clamp=true with max_clamp_mag=0 and the caller's "> thresh" rejection doesn't fire.
+		// So in the tie case the reconstructed distance decides, not the clamp limit (the limit is only a pre-filter: callers rank candidates by
+		// decoded endpoint distance, which already includes the clamping damage). Asymmetry: if pass 0 is acceptable but pass 1 over-clamps, the
+		// early out above rejects the whole submode.
+		// Measured 2026-10-25 with the real-time ASTC HDR 4x4 encoder (transcoder/basisu_astc_hdr_4x4_rt_enc.inl, a byte-exact port of this
+		// function) on 121 HDR lightprobes + 123 LDR->HDR images (~39M blocks): this behavior, a strict limit (both passes filtered, magnitude
+		// kept), the tie decided by distance only (no asymmetric reject), and no clamp limit at all all gave identical MSLE and log2 RMS to 5
+		// significant digits; no limit at all was ~8% slower (more candidates decoded).
+
 		const uint32_t r_dist1 = basisu::square<int>(r_e0 - val_q[1][0]) + basisu::square<int>(r_e1 - val_q[1][1]) + basisu::square<int>(r_e2 - val_q[1][2]);
 		const uint32_t r_dist0 = basisu::square<int>(r_f0 - val_q[0][0]) + basisu::square<int>(r_f1 - val_q[0][1]) + basisu::square<int>(r_f2 - val_q[0][2]);
 
@@ -1686,7 +1710,7 @@ bool pack_astc_mode11_submode(uint32_t submode, uint8_t* pEndpoints, int val_q[2
 	pEndpoints[4] = (uint8_t)v4;
 	pEndpoints[5] = (uint8_t)v5;
 
-#ifdef _DEBUG
+#if BASISU_DEBUG_CHECKS
 	// Test for valid pack by unpacking
 	{
 		if (highest_comp)
@@ -2082,7 +2106,7 @@ bool pack_astc_mode7_submode(uint32_t submode, uint8_t* pEndpoints, const vec3F&
 	pEndpoints[2] = (uint8_t)((get_bit(mode, 3) << 7) | (x2 << 6) | (x3 << 5) | b);
 	pEndpoints[3] = (uint8_t)((x4 << 7) | (x5 << 6) | (x6 << 5) | s);
 
-#ifdef _DEBUG
+#if BASISU_DEBUG_CHECKS
 	// Test for valid pack by unpacking
 	{
 		const int inv_shift = 12 - prec_bits;
@@ -3380,12 +3404,21 @@ double encode_astc_hdr_block_mode_11(
 				vec3F k(vec3F(pBlock_pixels_q16[i]) - block_mean_color_q16);
 				float kd = k.dot(block_axis_q16);
 
+				// Always clamp first, in all builds: kd is recomputed here, and in x87 extended precision the unrounded value can fall just outside its own
+				// float-rounded min/max [l, h] (by less than a float ulp). The assert below is valid and stays (it still catches NaN's).
+				kd = clamp(kd, l, h);
 				assert((kd >= l) && (kd <= h));
 
 				float v = (kd - l) / (h - l);
 										
 				if (v < mid)
 					v = lerp(lw, mw, v / mid);
+				// NOTE: FT-HDR-MODE11-EMPHASIS-LERP-1 [deliberately kept curve]: "(v - mid) * (1.0f - mid)" looks like a typo for "/ (1.0f - mid)" (the low branch
+				// divides by mid), and it means the weight above mid only falls from mw toward hw by (1-mid)^2 (~1.19 at v=1, mid=0.5, instead of 1.0). It is kept
+				// on purpose: measured on 121 HDR and upconverted LDR images (6x6 default, level 4, 6x6i with lambda 1000), the "/" version is worse on Log2 RGB
+				// PSNR in all three settings (mean -0.007..-0.010 dB, worse on ~2/3 of images, statistically significant) and no better on half-float PSNR.
+				// The gain comes from keeping the bright side of the block (the PCA axis points toward brighter values) weighted near mw: "/" with hw = 1.2
+				// was statistically equivalent to this line, while the same lopsidedness moved to the dark side lost like "/".
 				else
 					v = lerp(mw, hw, (v - mid) * (1.0f - mid));
 
@@ -3736,12 +3769,16 @@ double encode_astc_hdr_block_downsampled_mode_11(
 					vec3F k(vec3F(pBlock_pixels_q16[i]) - block_mean_color_q16);
 					float kd = k.dot(block_axis_q16);
 
+					// Always clamp first, in all builds: in x87 extended precision the recomputed kd can fall just outside its own float-rounded min/max [l, h]
+					// (see encode_astc_hdr_block_mode_11()). The assert below is valid and stays.
+					kd = clamp(kd, l, h);
 					assert((kd >= l) && (kd <= h));
 
 					float v = (kd - l) / (h - l);
 
 					if (v < mid)
 						v = lerp(lw, mw, v / mid);
+					// NOTE: FT-HDR-MODE11-EMPHASIS-LERP-1 [deliberately kept curve]: "*" not "/" on purpose, measured better (see encode_astc_hdr_block_mode_11()).
 					else
 						v = lerp(mw, hw, (v - mid) * (1.0f - mid));
 
@@ -3753,8 +3790,11 @@ double encode_astc_hdr_block_downsampled_mode_11(
 			for (uint32_t i = 0; i < num_pixels; i++)
 				trial_upsampled_raw_weightsf[i] = (float)trial_upsampled_raw_weights[i] * (1.0f / 64.0f);
 
+			// If the weighted solve fails, stop refining like the ordinary least squares branch below: the best block so far is already in
+			// pBlk_endpoints/pBlk_weights with cur_block_error its real error, or nothing beat the passed-in cur_block_error (returned as is, like the
+			// other exits). (This used to be `return false;`, which returned an error of 0.0.)
 			if (!compute_weighted_least_squares_endpoints_rgb(num_pixels, nullptr, nullptr, trial_upsampled_raw_weightsf, emphasis_weights, &low_color_q16, &high_color_q16, pBlock_pixels_q16, color_box_q16))
-				return false;
+				break;
 		}
 		else
 		{
@@ -3816,6 +3856,10 @@ double encode_astc_hdr_block_mode_11_dual_plane(
 	assert(last_submode <= MAX_MODE11_SUBMODE_INDEX);
 	
 	assert(num_pixels <= MAX_ASTC_HDR_ENC_BLOCK_PIXELS);
+
+	// Clamp the count (free, once per call): lets gcc see temp_block_pixels_q16[] is written before calc_rgb_pca() reads it (gcc 12
+	// -Wmaybe-uninitialized), and keeps it in bounds whatever num_pixels is.
+	num_pixels = clamp<uint32_t>(num_pixels, 1, MAX_ASTC_HDR_ENC_BLOCK_PIXELS);
 
 	best_submode = 0;
 
@@ -4164,7 +4208,7 @@ double encode_astc_hdr_block_mode_7(
 
 		vec3F cur_h_q16((float)(e[1][0] << 4), (float)(e[1][1] << 4), (float)(e[1][2] << 4));
 
-		if (fabs(t) > .0000125f)
+		if (fabsf(t) > .0000125f)
 		{
 			float s_r = (cur_h_q16[0] - block_mean_color_q16[0]) / t;
 			float s_g = (cur_h_q16[1] - block_mean_color_q16[1]) / t;
@@ -5986,12 +6030,16 @@ static bool refine_endpoints_mode11(
 				vec3F k(vec3F(pBlock_pixels_q16[i]) - block_mean_color_q16);
 				float kd = k.dot(block_axis_q16);
 
+				// Always clamp first, in all builds: in x87 extended precision the recomputed kd can fall just outside its own float-rounded min/max [l, h]
+				// (see encode_astc_hdr_block_mode_11()). The assert below is valid and stays.
+				kd = clamp(kd, l, h);
 				assert((kd >= l) && (kd <= h));
 
 				float v = (kd - l) / (h - l);
 
 				if (v < mid)
 					v = lerp(lw, mw, v / mid);
+				// NOTE: FT-HDR-MODE11-EMPHASIS-LERP-1 [deliberately kept curve]: "*" not "/" on purpose, measured better (see encode_astc_hdr_block_mode_11()).
 				else
 					v = lerp(mw, hw, (v - mid) * (1.0f - mid));
 
@@ -6215,7 +6263,7 @@ static bool refine_endpoints_mode7(
 
 	t *= one_over_num_pixels;
 	
-	if (fabs(t) < .0000125f)
+	if (fabsf(t) < .0000125f)
 		return false;
 
 	uint8_t trial_endpoints[NUM_MODE7_ENDPOINTS];

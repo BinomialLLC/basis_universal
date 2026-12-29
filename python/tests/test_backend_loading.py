@@ -1,70 +1,49 @@
-#!/usr/bin/env python3
-import numpy as np
-from PIL import Image
+# Encoder backend loading: native and WASM load, basic memory ops, version, capability queries, no stdout prints.
+import pytest
 
 from basisu_py.codec import Encoder, EncoderBackend
-from basisu_py.constants import BasisTexFormat
+from basisu_py.constants import BasisFlags
 
-print("========== BACKEND LOADING TEST ==========\n")
+from tests.conftest import get_backend, log
 
-# --------------------------------------------------------------
-# 1. Test native backend (if available)
-# --------------------------------------------------------------
-print("Testing native backend...")
 
-try:
-    enc_native = Encoder(backend=EncoderBackend.NATIVE)
-    print("  [OK] Native backend loaded")
-except Exception as e:
-    print("  [FAIL] Native backend failed to load:", e)
-    enc_native = None
+def test_encoder_backend_basic_ops(encoder):
+    b = encoder._native if encoder._native else encoder._wasm
+    assert b is not None
 
-# If native loaded, test very basic functionality
-if enc_native:
-    try:
-        version = enc_native._native.get_version()
-        print(f"  Native get_version() ? {version}")
+    version = b.get_version()
+    assert isinstance(version, int) and version >= 250
+    log.info("%s encoder version %d", encoder.backend_name, version)
 
-        ptr = enc_native._native.alloc(16)
-        print(f"  Native alloc() returned ptr = {ptr}")
+    ptr = b.alloc(16)
+    assert ptr != 0
+    b.free(ptr)
 
-        enc_native._native.free(ptr)
-        print(f"  Native free() OK")
 
-        print("  [OK] Native basic operations working.\n")
-    except Exception as e:
-        print("  [FAIL] Native operations error:", e)
-else:
-    print("  Skipping native basic operations.\n")
+def test_encoder_known_flags(encoder):
+    known = encoder.get_known_flags()
+    assert known is not None, "backend library predates bu_get_known_flags"
+    assert known & 0xFFFFFFFF == 0xFFFFFFFF
+    assert known & BasisFlags.XUASTC_LDR_NO_MODEL_PRIMING
+    assert known & BasisFlags.XUASTC_LDR_NO_STRIPES
+    lrdo_bits = BasisFlags.LRDO_LEVEL_MASK << BasisFlags.LRDO_LEVEL_SHIFT
+    assert known & lrdo_bits == lrdo_bits
+    # bit 41 is NORMAL_MAP, bit 42 XUBC7_EXACT_OPAQUE_ALPHA (in libraries that know them), bits 43-63 are reserved
+    assert known >> 43 == 0
 
-# --------------------------------------------------------------
-# 2. Test WASM backend
-# --------------------------------------------------------------
-print("\nTesting WASM backend...")
 
-try:
-    enc_wasm = Encoder(backend=EncoderBackend.WASM)
-    print("  [OK] WASM backend loaded")
-except Exception as e:
-    print("  [FAIL] WASM backend failed to load:", e)
-    enc_wasm = None
+def test_encoder_versions_match():
+    native = get_backend("enc", "native")
+    wasm = get_backend("enc", "wasm")
+    assert native._native.get_version() == wasm._wasm.get_version()
 
-# If WASM loaded, test basic methods
-if enc_wasm and enc_wasm._wasm is not None:
-    try:
-        version = enc_wasm._wasm.get_version()
-        print(f"  WASM get_version() ? {version}")
 
-        ptr = enc_wasm._wasm.alloc(16)
-        print(f"  WASM alloc() returned ptr = {ptr}")
-
-        enc_wasm._wasm.free(ptr)
-        print(f"  WASM free() OK")
-
-        print("  [OK] WASM basic operations working.\n")
-    except Exception as e:
-        print("  [FAIL] WASM operations error:", e)
-else:
-    print("  Skipping WASM basic operations.\n")
-
-print("\n========== DONE ==========\n")
+@pytest.mark.parametrize("backend_name", ["native", "wasm"])
+def test_encoder_load_prints_nothing(backend_name, capfd):
+    get_backend("enc", backend_name)  # skip/fail consistently if unavailable
+    capfd.readouterr()
+    enc = Encoder(backend=EncoderBackend.NATIVE if backend_name == "native" else EncoderBackend.WASM)
+    b = enc._native if enc._native else enc._wasm
+    b.get_version()
+    out, err = capfd.readouterr()
+    assert out == "", f"library printed to stdout: {out!r}"

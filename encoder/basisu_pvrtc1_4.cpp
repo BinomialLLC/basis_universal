@@ -561,4 +561,174 @@ namespace basisu
 		return e03_err_1;
 	}
 
+	//------------------------------------------------------------------------------------------------
+	// PVRTC1 2bpp decoding (see basisu_pvrtc1_4.h; based on the Khronos Data Format Specification's PVRTC chapter).
+
+	void get_pvrtc1_2bpp_grid(uint32_t width, uint32_t height, uint32_t& words_x, uint32_t& words_y)
+	{
+		words_x = maximum<uint32_t>((uint32_t)(((uint64_t)width + 7) / 8), 2);
+		words_y = maximum<uint32_t>((uint32_t)(((uint64_t)height + 3) / 4), 2);
+	}
+
+	namespace
+	{
+		// The deswizzled words plus each word's two colors expanded to the 5554 working precision (section 2.2).
+		struct pvrtc2bpp_decoder
+		{
+			uint32_t m_nx = 0, m_ny = 0;		// words per row / column
+			uint32_t m_pw = 0, m_ph = 0;		// the padded image: 8 * m_nx by 4 * m_ny texels
+			basisu::vector<uint32_t> m_mod;		// per word (raster order): modulation data
+			basisu::vector<uint32_t> m_col;		// per word: color data (bit 0 = the modulation mode M)
+			basisu::vector<uint8_t> m_5554;		// per word: A (r, g, b, a) then B (r, g, b, a)
+
+			// The weight of a texel whose own value is stored (section 3: stored_weight): direct mode 0/8, interpolated mode the 2-bit table value.
+			// x, y: padded-image coordinates (already wrapped).
+			int stored_weight(uint32_t x, uint32_t y) const
+			{
+				const uint32_t w = (y >> 2) * m_nx + (x >> 3);
+				const uint32_t lx = x & 7, ly = y & 3;
+				const uint32_t mod = m_mod[w];
+				if (!(m_col[w] & 1))
+					return ((mod >> (ly * 8 + lx)) & 1) ? 8 : 0;
+
+				// Interpolated: only (x + y) even texels are stored, 2 bits each, k = y * 4 + x / 2.
+				uint32_t v = (mod >> (2 * (ly * 4 + (lx >> 1)))) & 3;
+				// Texels whose LSB is a flag keep only their MSB, replicated: (0,0) always (bit 0), (4,2) when bit 0 is set (bit 20 = F).
+				if ((lx == 0) && (ly == 0))
+					v = (mod & 2) ? 3 : 0;
+				else if ((lx == 4) && (ly == 2) && (mod & 1))
+					v = ((mod >> 21) & 1) ? 3 : 0;
+				static const int s_weights[4] = { 0, 3, 5, 8 };
+				return s_weights[v];
+			}
+
+			// The modulation weight (0..8) of padded texel (x, y) (section 3).
+			int weight(uint32_t x, uint32_t y) const
+			{
+				const uint32_t w = (y >> 2) * m_nx + (x >> 3);
+				if (!(m_col[w] & 1) || !((x + y) & 1))
+					return stored_weight(x, y);
+
+				// Unstored texel of an interpolated word: average its stored neighbors (global coordinates, toroidal wrap). The mode comes from
+				// this texel's own word.
+				const uint32_t mod = m_mod[w];
+				const uint32_t xl = (x + m_pw - 1) % m_pw, xr = (x + 1) % m_pw, yu = (y + m_ph - 1) % m_ph, yd = (y + 1) % m_ph;
+				if (!(mod & 1))
+					return (stored_weight(xl, y) + stored_weight(xr, y) + stored_weight(x, yu) + stored_weight(x, yd) + 2) >> 2;
+				if (mod & (1u << 20))
+					return (stored_weight(x, yu) + stored_weight(x, yd) + 1) >> 1;	// V only
+				return (stored_weight(xl, y) + stored_weight(xr, y) + 1) >> 1;		// H only
+			}
+		};
+	}
+
+	bool unpack_pvrtc1_2bpp(const void* pWords, size_t data_size, uint32_t width, uint32_t height, bool rgb, image& img, std::string& error_msg)
+	{
+		error_msg.clear();
+		if (!width || !height || (((uint64_t)width * height) > UINT32_MAX) || (!pWords && data_size))
+		{
+			error_msg = "PVRTC1 2bpp: invalid image size";
+			return false;
+		}
+
+		pvrtc2bpp_decoder d;
+		// The padded size (8 * words_x by 4 * words_y texels) must fit in 32 bits.
+		if ((width > (1u << 24)) || (height > (1u << 24)))
+		{
+			error_msg = string_format("PVRTC1 2bpp image %ux%u is too large", width, height);
+			return false;
+		}
+		get_pvrtc1_2bpp_grid(width, height, d.m_nx, d.m_ny);
+		if (!is_pow2(d.m_nx) || !is_pow2(d.m_ny))
+		{
+			error_msg = string_format("PVRTC1 2bpp image %ux%u: the word grid (%ux%u) isn't a power of 2 in each dimension", width, height, d.m_nx, d.m_ny);
+			return false;
+		}
+		const uint64_t num_words = (uint64_t)d.m_nx * d.m_ny;
+		if ((num_words * 8) > data_size)
+		{
+			error_msg = string_format("PVRTC1 2bpp image %ux%u needs %llu bytes, only %llu available", width, height,
+				(unsigned long long)(num_words * 8), (unsigned long long)data_size);
+			return false;
+		}
+		d.m_pw = d.m_nx * 8;
+		d.m_ph = d.m_ny * 4;
+
+		if (!d.m_mod.try_resize((size_t)num_words) || !d.m_col.try_resize((size_t)num_words) || !d.m_5554.try_resize((size_t)num_words * 8))
+		{
+			error_msg = "PVRTC1 2bpp: out of memory";
+			return false;
+		}
+		if (((img.get_width() != width) || (img.get_height() != height)) && !img.try_alloc(width, height))
+		{
+			error_msg = "PVRTC1 2bpp: out of memory";
+			return false;
+		}
+
+		// Deswizzle (section 6) and expand the colors (section 2.2, pvrtc4_block::get_endpoint_5554()).
+		const uint8_t* pSrc = static_cast<const uint8_t*>(pWords);
+		for (uint32_t y = 0; y < d.m_ny; y++)
+		{
+			for (uint32_t x = 0; x < d.m_nx; x++)
+			{
+				const uint8_t* p = pSrc + (size_t)pvrtc4_swizzle_uv(d.m_nx, d.m_ny, x, y) * 8;
+				pvrtc4_block blk;
+				blk.m_modulation = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+				blk.m_endpoints = (uint32_t)p[4] | ((uint32_t)p[5] << 8) | ((uint32_t)p[6] << 16) | ((uint32_t)p[7] << 24);
+
+				const uint32_t w = y * d.m_nx + x;
+				d.m_mod[w] = blk.m_modulation;
+				d.m_col[w] = blk.m_endpoints;
+				for (uint32_t e = 0; e < 2; e++)
+				{
+					const color_rgba c = blk.get_endpoint_5554(e);
+					for (uint32_t ch = 0; ch < 4; ch++)
+						d.m_5554[(size_t)w * 8 + e * 4 + ch] = c[ch];
+				}
+			}
+		}
+
+		// Each texel of the (cropped) image: bilinear upscale of the A and B colors from the four nearest word centers (section 4), then the
+		// blend by the modulation weight (section 5).
+		for (uint32_t y = 0; y < height; y++)
+		{
+			const int v = (int)y - 2;
+			const int y0 = v >> 2;					// floor((y - 2) / 4)
+			const int fy = v - y0 * 4;
+			const uint32_t wy0 = (uint32_t)((y0 + (int)d.m_ny) % (int)d.m_ny), wy1 = (wy0 + 1) % d.m_ny;
+
+			for (uint32_t x = 0; x < width; x++)
+			{
+				const int u = (int)x - 4;
+				const int x0 = u >> 3;				// floor((x - 4) / 8)
+				const int fx = u - x0 * 8;
+				const uint32_t wx0 = (uint32_t)((x0 + (int)d.m_nx) % (int)d.m_nx), wx1 = (wx0 + 1) % d.m_nx;
+
+				const uint8_t* pP = &d.m_5554[((size_t)wy0 * d.m_nx + wx0) * 8];
+				const uint8_t* pQ = &d.m_5554[((size_t)wy0 * d.m_nx + wx1) * 8];
+				const uint8_t* pR = &d.m_5554[((size_t)wy1 * d.m_nx + wx0) * 8];
+				const uint8_t* pS = &d.m_5554[((size_t)wy1 * d.m_nx + wx1) * 8];
+				const int kp = (8 - fx) * (4 - fy), kq = fx * (4 - fy), kr = (8 - fx) * fy, ks = fx * fy;
+
+				const int wgt = d.weight(x, y);
+				color_rgba& out = img(x, y);
+				for (uint32_t ch = 0; ch < 4; ch++)
+				{
+					int c8[2];
+					for (uint32_t e = 0; e < 2; e++)
+					{
+						const uint32_t i = e * 4 + ch;
+						const int c = pP[i] * kp + pQ[i] * kq + pR[i] * kr + pS[i] * ks;		// total weight 32
+						c8[e] = (ch < 3) ? ((c >> 2) + (c >> 7)) : ((c >> 1) + (c >> 5));	// 5.5 / 4.5 fixed point to 8 bits
+					}
+					out.m_comps[ch] = (uint8_t)((c8[0] * (8 - wgt) + c8[1] * wgt) >> 3);
+				}
+				if (rgb)
+					out.a = 255;
+			}
+		}
+
+		return true;
+	}
+
 } // basisu

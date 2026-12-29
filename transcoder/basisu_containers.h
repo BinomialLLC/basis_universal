@@ -3,10 +3,31 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <stdarg.h>
+#include <string.h>
 #include <assert.h>
+// The primary BASIST_ASSERT and BASISU_DEBUG_CHECKS definitions are in basisu.h; the same defaults are repeated here so this header stays self-contained.
+#ifndef BASIST_ASSERT
+#define BASIST_ASSERT assert
+#endif
+#ifndef BASISU_DEBUG_CHECKS
+	#if ((defined(_DEBUG) && ((0 - _DEBUG - 1) != -1)) || (defined(DEBUG) && ((0 - DEBUG - 1) != -1))) && !defined(NDEBUG)
+		#define BASISU_DEBUG_CHECKS 1
+	#else
+		#define BASISU_DEBUG_CHECKS 0
+	#endif
+#endif
+#if BASISU_DEBUG_CHECKS && defined(NDEBUG)
+	#error "BASISU_DEBUG_CHECKS=1 requires NDEBUG to be undefined (assert/BASIST_ASSERT checks inside BASISU_DEBUG_CHECKS blocks would be compiled out)."
+#endif
 #include <algorithm>
+#include <iterator>
+#include <limits>
+#include <string>
+#include <type_traits>
+#include <utility>
 
-#if defined(__linux__) && !defined(ANDROID)
+#if defined(__linux__) && !defined(ANDROID) && !defined(__ANDROID__)
 // Only for malloc_usable_size() in basisu_containers_impl.h
 #include <malloc.h>
 #define HAS_MALLOC_USABLE_SIZE 1
@@ -18,10 +39,30 @@
 // If 1, the vector container will not query the CRT to get the size of resized memory blocks.
 #define BASISU_VECTOR_DETERMINISTIC 1
 
+// If 1, basisu::sort() and basisu::partial_sort() delegate directly to std::sort() and std::partial_sort()
+// for testing/benchmarking (disables cross-STL deterministic tie ordering). Default 0.
+#ifndef BASISU_USE_STD_SORT
+#define BASISU_USE_STD_SORT 0
+#endif
+
+#if BASISU_USE_STD_SORT
+#include <functional>
+#endif
+
 #ifdef _MSC_VER
 #define BASISU_FORCE_INLINE __forceinline
 #else
 #define BASISU_FORCE_INLINE inline
+#endif
+
+// Lets GCC/clang check printf-style format strings against their arguments (-Wformat).
+// fmt_index/first_arg_index are 1-based; a member function's implicit this is argument 1. first_arg_index is 0 for va_list functions.
+#ifndef BASISU_PRINTF_FORMAT
+	#if defined(__GNUC__) || defined(__clang__)
+		#define BASISU_PRINTF_FORMAT(fmt_index, first_arg_index) __attribute__((format(printf, fmt_index, first_arg_index)))
+	#else
+		#define BASISU_PRINTF_FORMAT(fmt_index, first_arg_index)
+	#endif
 #endif
 
 #define BASISU_HASHMAP_TEST 0
@@ -45,7 +86,7 @@ namespace basisu
 #else
 	[[noreturn]]
 #endif
-	void container_abort(const char* pMsg, ...);
+	void container_abort(const char* pMsg, ...) BASISU_PRINTF_FORMAT(1, 2);
 
 	namespace helpers
 	{
@@ -100,6 +141,402 @@ namespace basisu
 			return val + 1;
 		}
 	} // namespace helpers
+
+	// Why Basis Universal provides its own sort() and partial_sort() instead of calling std::sort() directly:
+	// Different C++ standard libraries (MSVC STL, libstdc++, libc++) implement std::sort/std::partial_sort differently,
+	// producing different element orders on tied keys, different suffix layouts after partial_sort, and varying
+	// performance characteristics across platforms. Providing our own deterministic, allocation-free implementation
+	// guarantees both bit-exact cross-library output determinism and predictable performance everywhere.
+#if BASISU_USE_STD_SORT
+	template<typename RandomIt, typename Compare>
+	inline void sort(RandomIt first, RandomIt last, Compare comp)
+	{
+		std::sort(first, last, std::ref(comp));
+	}
+
+	template<typename RandomIt>
+	inline void sort(RandomIt first, RandomIt last)
+	{
+		std::sort(first, last);
+	}
+
+	template<typename RandomIt, typename Compare>
+	inline void partial_sort(RandomIt first, RandomIt middle, RandomIt last, Compare comp)
+	{
+		BASIST_ASSERT((first <= middle) && (middle <= last));
+		if (first == middle)
+			return;
+		std::partial_sort(first, middle, last, std::ref(comp));
+	}
+
+	template<typename RandomIt>
+	inline void partial_sort(RandomIt first, RandomIt middle, RandomIt last)
+	{
+		BASIST_ASSERT((first <= middle) && (middle <= last));
+		if (first == middle)
+			return;
+		std::partial_sort(first, middle, last);
+	}
+#else
+	// Clean-room, zero-allocation, degenerate-proof, cross-OS/cross-STL deterministic introsort & max-heap partial_sort (not stable).
+	// Given identical input sequences and a deterministic, non-throwing strict weak ordering comparator (and non-throwing
+	// element moves/swaps), produces identical element ordering across libstdc++, libc++, and MSVC STL including tied keys,
+	// with O(N log N) worst-case comparisons (Musser introsort + Floyd/Williams heapsort fallback) and O(log N) stack depth.
+	namespace sort_detail
+	{
+		static constexpr size_t cInsertionSortThreshold = 16;
+
+		struct default_less
+		{
+			template<typename T, typename U>
+			inline bool operator()(const T& a, const U& b) const
+			{
+				return a < b;
+			}
+		};
+
+#if BASISU_DEBUG_CHECKS
+		// Checks asymmetry on every true comparison in Debug builds (catches `<=`, inconsistent multi-key,
+		// and inverted NaN comparators like `!(a >= b)`). Only performs the reverse check when both operands
+		// can safely be inspected twice (lvalues or trivially copyable proxies), avoiding reuse of moved-from
+		// consuming proxy objects. Does not validate transitivity or transitivity of equivalence. Zero cost in Release.
+		template<typename Compare>
+		struct debug_checked_comp
+		{
+			Compare& m_comp;
+
+			template<typename A, typename B>
+			inline void check_reverse(std::true_type, A&& a, B&& b)
+			{
+				BASIST_ASSERT(!m_comp(std::forward<B>(b), std::forward<A>(a)));
+			}
+
+			template<typename A, typename B>
+			inline void check_reverse(std::false_type, A&&, B&&)
+			{
+			}
+
+			template<typename A, typename B>
+			inline bool operator()(A&& a, B&& b)
+			{
+				const bool lt = m_comp(std::forward<A>(a), std::forward<B>(b));
+				if (lt)
+				{
+					typedef std::integral_constant<bool,
+						(std::is_lvalue_reference<A>::value || std::is_trivially_copyable<typename std::remove_reference<A>::type>::value) &&
+						(std::is_lvalue_reference<B>::value || std::is_trivially_copyable<typename std::remove_reference<B>::type>::value)
+					> can_recheck_t;
+					check_reverse(can_recheck_t{}, std::forward<A>(a), std::forward<B>(b));
+				}
+				return lt;
+			}
+		};
+#endif
+
+		inline uint32_t floor_log2_size(size_t n)
+		{
+			uint32_t lg = 0;
+			while (n > 1)
+			{
+				n >>= 1;
+				++lg;
+			}
+			return lg;
+		}
+
+		template<typename RandomIt, typename Compare>
+		inline void insertion_sort(RandomIt first, RandomIt last, Compare& comp)
+		{
+			using value_t = typename std::iterator_traits<RandomIt>::value_type;
+
+			if ((last - first) <= 1)
+				return;
+
+			for (RandomIt i = first + 1; i != last; ++i)
+			{
+				RandomIt prev = i - 1;
+				if (comp(*i, *prev))
+				{
+					value_t val(std::move(*i));
+					RandomIt hole = i;
+					do
+					{
+						*hole = std::move(*prev);
+						hole = prev;
+						if (hole == first)
+							break;
+						--prev;
+					} while (comp(val, *prev));
+					*hole = std::move(val);
+				}
+			}
+		}
+
+		template<typename RandomIt, typename Compare>
+		inline void sift_down(RandomIt first, size_t count, size_t root, Compare& comp)
+		{
+			using diff_t = typename std::iterator_traits<RandomIt>::difference_type;
+			using value_t = typename std::iterator_traits<RandomIt>::value_type;
+
+			if (count <= 1)
+				return;
+
+			value_t val(std::move(*(first + static_cast<diff_t>(root))));
+			size_t hole = root;
+			const size_t half = count >> 1;
+
+			while (hole < half)
+			{
+				size_t child = (hole << 1) + 1;
+				const size_t right = child + 1;
+				if ((right < count) && comp(*(first + static_cast<diff_t>(child)), *(first + static_cast<diff_t>(right))))
+					child = right;
+
+				if (!comp(val, *(first + static_cast<diff_t>(child))))
+					break;
+
+				*(first + static_cast<diff_t>(hole)) = std::move(*(first + static_cast<diff_t>(child)));
+				hole = child;
+			}
+
+			*(first + static_cast<diff_t>(hole)) = std::move(val);
+		}
+
+		template<typename RandomIt, typename Compare>
+		inline void make_heap(RandomIt first, size_t count, Compare& comp)
+		{
+			for (size_t i = count >> 1; i > 0; --i)
+				::basisu::sort_detail::sift_down(first, count, i - 1, comp);
+		}
+
+		template<typename RandomIt, typename Compare>
+		inline void sort_heap(RandomIt first, size_t count, Compare& comp)
+		{
+			using diff_t = typename std::iterator_traits<RandomIt>::difference_type;
+
+			while (count > 1)
+			{
+				--count;
+				std::iter_swap(first, first + static_cast<diff_t>(count));
+				::basisu::sort_detail::sift_down(first, count, 0, comp);
+			}
+		}
+
+		template<typename RandomIt, typename Compare>
+		inline void heapsort(RandomIt first, RandomIt last, Compare& comp)
+		{
+			const size_t count = static_cast<size_t>(last - first);
+			if (count <= 1)
+				return;
+
+			::basisu::sort_detail::make_heap(first, count, comp);
+			::basisu::sort_detail::sort_heap(first, count, comp);
+		}
+
+		template<typename RandomIt, typename Compare>
+		inline RandomIt partition_hoare_med3(RandomIt first, RandomIt last, Compare& comp)
+		{
+			using diff_t = typename std::iterator_traits<RandomIt>::difference_type;
+
+			const size_t n = static_cast<size_t>(last - first);
+			BASIST_ASSERT(n >= 3);
+
+			RandomIt mid = first + static_cast<diff_t>(n >> 1);
+			RandomIt back = last - 1;
+
+			// Sort (*first, *mid, *back) into non-decreasing order so *first <= *mid <= *back.
+			if (comp(*mid, *first))
+				std::iter_swap(mid, first);
+			if (comp(*back, *mid))
+			{
+				std::iter_swap(back, mid);
+				if (comp(*mid, *first))
+					std::iter_swap(mid, first);
+			}
+
+			// Place the median pivot at first + 1 (*pivot <= *back).
+			// The forward scan is bounded by *back, and the backward scan is bounded by *pivot.
+			RandomIt pivot = first + 1;
+			if (mid != pivot)
+				std::iter_swap(mid, pivot);
+
+#if BASISU_DEBUG_CHECKS
+			// Catch non-irreflexive comparators (e.g. `<=`) before `--hi` can scan past `pivot`.
+			BASIST_ASSERT(!comp(*pivot, *pivot));
+#endif
+
+			RandomIt lo = pivot;
+			RandomIt hi = back;
+			for (;;)
+			{
+				do { ++lo; } while (comp(*lo, *pivot));
+				do { --hi; } while (comp(*pivot, *hi));
+				if (lo >= hi)
+					break;
+				std::iter_swap(lo, hi);
+			}
+
+			if (hi != pivot)
+				std::iter_swap(pivot, hi);
+
+			return hi;
+		}
+
+		template<typename RandomIt, typename Compare>
+		inline void introsort_loop(RandomIt first, RandomIt last, uint32_t depth_limit, Compare& comp)
+		{
+			while (static_cast<size_t>(last - first) > cInsertionSortThreshold)
+			{
+				if (depth_limit == 0)
+				{
+					::basisu::sort_detail::heapsort(first, last, comp);
+					return;
+				}
+				--depth_limit;
+
+				RandomIt pivot = ::basisu::sort_detail::partition_hoare_med3(first, last, comp);
+
+				// Recurse on the smaller partition and tail-loop on the larger partition (stack depth <= floor(log2(n))).
+				const size_t left_len = static_cast<size_t>(pivot - first);
+				const size_t right_len = static_cast<size_t>(last - (pivot + 1));
+
+				if (left_len < right_len)
+				{
+					if (left_len > 1)
+						::basisu::sort_detail::introsort_loop(first, pivot, depth_limit, comp);
+					first = pivot + 1;
+				}
+				else
+				{
+					if (right_len > 1)
+						::basisu::sort_detail::introsort_loop(pivot + 1, last, depth_limit, comp);
+					last = pivot;
+				}
+			}
+
+			::basisu::sort_detail::insertion_sort(first, last, comp);
+		}
+
+		template<typename RandomIt, typename Compare>
+		inline void sort_impl(RandomIt first, RandomIt last, Compare& comp)
+		{
+			BASIST_ASSERT(first <= last);
+			const auto diff = last - first;
+			if (diff <= 1)
+			{
+#if BASISU_DEBUG_CHECKS
+				if (diff == 1)
+				{
+					BASIST_ASSERT(!comp(*first, *first));
+				}
+#endif
+				return;
+			}
+
+#if BASISU_DEBUG_CHECKS
+			::basisu::sort_detail::debug_checked_comp<Compare> active_comp{ comp };
+#else
+			Compare& active_comp = comp;
+#endif
+
+			const size_t n = static_cast<size_t>(diff);
+			if (n <= cInsertionSortThreshold)
+			{
+				::basisu::sort_detail::insertion_sort(first, last, active_comp);
+			}
+			else
+			{
+				const uint32_t depth_limit = ::basisu::sort_detail::floor_log2_size(n) * 2u;
+				::basisu::sort_detail::introsort_loop(first, last, depth_limit, active_comp);
+			}
+
+#if BASISU_DEBUG_CHECKS
+			BASIST_ASSERT(!comp(*first, *first));
+			RandomIt highest = first;
+			for (RandomIt it = first + 1; it < last; ++it)
+			{
+				BASIST_ASSERT(!comp(*it, *it));
+				BASIST_ASSERT(!comp(*it, *(it - 1)));
+				// Also track running max so non-transitive NaN keys (e.g. {2, NaN, 1}) trip in Debug.
+				BASIST_ASSERT(!comp(*it, *highest));
+				if (comp(*highest, *it))
+					highest = it;
+			}
+#endif
+		}
+	} // namespace sort_detail
+
+	template<typename RandomIt, typename Compare>
+	inline void sort(RandomIt first, RandomIt last, Compare comp)
+	{
+		::basisu::sort_detail::sort_impl(first, last, comp);
+	}
+
+	template<typename RandomIt>
+	inline void sort(RandomIt first, RandomIt last)
+	{
+		::basisu::sort(first, last, ::basisu::sort_detail::default_less{});
+	}
+
+	template<typename RandomIt, typename Compare>
+	inline void partial_sort(RandomIt first, RandomIt middle, RandomIt last, Compare comp)
+	{
+		BASIST_ASSERT((first <= middle) && (middle <= last));
+		if (first == middle)
+			return;
+
+		if (middle == last)
+		{
+			::basisu::sort_detail::sort_impl(first, last, comp);
+			return;
+		}
+
+#if BASISU_DEBUG_CHECKS
+		::basisu::sort_detail::debug_checked_comp<Compare> active_comp{ comp };
+#else
+		Compare& active_comp = comp;
+#endif
+
+		const size_t k = static_cast<size_t>(middle - first);
+		::basisu::sort_detail::make_heap(first, k, active_comp);
+
+		for (RandomIt it = middle; it != last; ++it)
+		{
+			if (active_comp(*it, *first))
+			{
+				std::iter_swap(it, first);
+				::basisu::sort_detail::sift_down(first, k, 0, active_comp);
+			}
+		}
+
+		::basisu::sort_detail::sort_heap(first, k, active_comp);
+
+#if BASISU_DEBUG_CHECKS
+		BASIST_ASSERT(!comp(*first, *first));
+		RandomIt highest = first;
+		for (RandomIt it = first + 1; it < middle; ++it)
+		{
+			BASIST_ASSERT(!comp(*it, *it));
+			BASIST_ASSERT(!comp(*it, *(it - 1)));
+			BASIST_ASSERT(!comp(*it, *highest));
+			if (comp(*highest, *it))
+				highest = it;
+		}
+		for (RandomIt it = middle; it < last; ++it)
+		{
+			BASIST_ASSERT(!comp(*it, *it));
+			BASIST_ASSERT(!comp(*it, *(middle - 1)));
+			BASIST_ASSERT(!comp(*it, *highest));
+		}
+#endif
+	}
+
+	template<typename RandomIt>
+	inline void partial_sort(RandomIt first, RandomIt middle, RandomIt last)
+	{
+		::basisu::partial_sort(first, middle, last, ::basisu::sort_detail::default_less{});
+	}
+#endif // BASISU_USE_STD_SORT
 
 	template <typename T>
 	inline T* construct(T* p)
@@ -274,6 +711,8 @@ namespace basisu
 	}
 		
 	// Returns false on overflow, true if OK.
+	// Value-range check only: is val representable as a size_t (e.g. a uint64_t on a 32-bit platform). It can't detect a product or sum that has
+	// already wrapped: on 64-bit, can_fit_into_size_t((uint64_t)a * b) is always true. For products use mul_overflow_check(), for sums add_overflow_check().
 	template<typename T>
 	inline bool can_fit_into_size_t(T val)
 	{
@@ -328,14 +767,14 @@ namespace basisu
 			m_p(other.m_p),
 			m_size(other.m_size)
 		{
-			assert(!m_size || m_p);
+			BASIST_ASSERT(!m_size || m_p);
 		}
 
 		inline readable_span(readable_span&& other) :
 			m_p(other.m_p),
 			m_size(other.m_size)
 		{
-			assert(!m_size || m_p);
+			BASIST_ASSERT(!m_size || m_p);
 
 			other.m_p = nullptr;
 			other.m_size = 0;
@@ -360,7 +799,7 @@ namespace basisu
 		{
 			if (!p && n)
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				m_p = nullptr;
 				m_size = 0;
 			}
@@ -377,7 +816,7 @@ namespace basisu
 		{
 			if ((e < s) || (!s && e))
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				m_p = nullptr;
 				m_size = 0;
 			}
@@ -405,13 +844,13 @@ namespace basisu
 		{
 			if (!is_valid())
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return false;
 			}
 
 			if (!p)
 			{
-				assert(!n);
+				BASIST_ASSERT(!n);
 				return false;
 			}
 
@@ -422,13 +861,13 @@ namespace basisu
 		{
 			if (add_overflow_check(ofs, size))
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return false;
 			}
 
 			if (!is_valid())
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return false;
 			}
 
@@ -442,19 +881,19 @@ namespace basisu
 		{
 			if (!is_valid())
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return readable_span((const_pointer)nullptr, (size_t)0);
 			}
 
 			if (add_overflow_check(ofs, n))
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return readable_span((const_pointer)nullptr, (size_t)0);
 			}
 
 			if ((ofs + n) > m_size)
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return readable_span((const_pointer)nullptr, (size_t)0);
 			}
 
@@ -475,15 +914,15 @@ namespace basisu
 		inline bool is_nullptr() const { return m_p == nullptr; }
 
 		inline size_t size() const { return m_size; }
-		inline size_t size_in_bytes() const { assert(can_fit_into_size_t((uint64_t)m_size * sizeof(T))); return m_size * sizeof(T); }
+		inline size_t size_in_bytes() const { BASIST_ASSERT(can_fit_into_size_t((uint64_t)m_size * sizeof(T))); return m_size * sizeof(T); }
 
 		inline const_pointer get_ptr() const { return m_p; }
 
 		inline const_iterator begin() const { return m_p; }
-		inline const_iterator end() const { assert(m_p || !m_size); return m_p + m_size; }
+		inline const_iterator end() const { BASIST_ASSERT(m_p || !m_size); return m_p + m_size; }
 
 		inline const_iterator cbegin() const { return m_p; }
-		inline const_iterator cend() const { assert(m_p || !m_size); return m_p + m_size; }
+		inline const_iterator cend() const { BASIST_ASSERT(m_p || !m_size); return m_p + m_size; }
 
 		inline const_reference front() const
 		{
@@ -541,7 +980,7 @@ namespace basisu
 		{
 			if ((!m_p) || (n > m_size))
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return *this;
 			}
 
@@ -554,7 +993,7 @@ namespace basisu
 		{
 			if ((!m_p) || (n > m_size))
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return *this;
 			}
 
@@ -566,13 +1005,13 @@ namespace basisu
 		{
 			if (!m_p)
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return *this;
 			}
 
 			if (add_overflow_check(m_size, n))
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return *this;
 			}
 
@@ -587,13 +1026,13 @@ namespace basisu
 
 			if (!pDst)
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return false;
 			}
 
 			if (!is_inside(src_ofs, src_size))
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return false;
 			}
 
@@ -605,7 +1044,7 @@ namespace basisu
 
 				if (!can_fit_into_size_t(num_bytes))
 				{
-					assert(0);
+					BASIST_ASSERT(0);
 					return false;
 				}
 
@@ -637,7 +1076,7 @@ namespace basisu
 
 			if (!is_inside(ofs, sizeof(uint16_t)))
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return false;
 			}
 
@@ -653,11 +1092,13 @@ namespace basisu
 
 			if (!is_inside(ofs, sizeof(R)))
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return (R)0;
 			}
 
-			return *reinterpret_cast<const R*>(&m_p[ofs]);
+			R val; // memcpy: m_p is a byte span (no type punning, no unaligned loads)
+			memcpy(&val, &m_p[ofs], sizeof(R));
+			return val;
 		}
 
 		inline uint16_t read_be16(size_t ofs) const
@@ -666,7 +1107,7 @@ namespace basisu
 
 			if (!is_inside(ofs, sizeof(uint16_t)))
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return 0;
 			}
 
@@ -681,7 +1122,7 @@ namespace basisu
 
 			if (!is_inside(ofs, sizeof(uint32_t)))
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return 0;
 			}
 
@@ -698,7 +1139,7 @@ namespace basisu
 
 			if (!is_inside(ofs, sizeof(uint32_t)))
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return 0;
 			}
 
@@ -713,7 +1154,7 @@ namespace basisu
 		{
 			if (!add_overflow_check(ofs, sizeof(uint64_t)))
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return 0;
 			}
 			const uint64_t l = read_le32(ofs);
@@ -725,7 +1166,7 @@ namespace basisu
 		{
 			if (!add_overflow_check(ofs, sizeof(uint64_t)))
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return 0;
 			}
 			const uint64_t h = read_be32(ofs);
@@ -773,14 +1214,14 @@ namespace basisu
 			m_p(other.m_p),
 			m_size(other.m_size)
 		{
-			assert(!m_size || m_p);
+			BASIST_ASSERT(!m_size || m_p);
 		}
 
 		inline writable_span(writable_span&& other) :
 			m_p(other.m_p),
 			m_size(other.m_size)
 		{
-			assert(!m_size || m_p);
+			BASIST_ASSERT(!m_size || m_p);
 
 			other.m_p = nullptr;
 			other.m_size = 0;
@@ -810,7 +1251,7 @@ namespace basisu
 		{
 			if (!p && n)
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				m_p = nullptr;
 				m_size = 0;
 			}
@@ -827,7 +1268,7 @@ namespace basisu
 		{
 			if ((e < s) || (!s && e))
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				m_p = nullptr;
 				m_size = 0;
 			}
@@ -865,13 +1306,13 @@ namespace basisu
 		{
 			if (!is_valid())
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return false;
 			}
 
 			if (!p)
 			{
-				assert(!n);
+				BASIST_ASSERT(!n);
 				return false;
 			}
 
@@ -882,13 +1323,13 @@ namespace basisu
 		{
 			if (add_overflow_check(ofs, size))
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return false;
 			}
 
 			if (!is_valid())
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return false;
 			}
 
@@ -902,19 +1343,19 @@ namespace basisu
 		{
 			if (!is_valid())
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return writable_span((T*)nullptr, (size_t)0);
 			}
 
 			if (add_overflow_check(ofs, n))
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return writable_span((T*)nullptr, (size_t)0);
 			}
 
 			if ((ofs + n) > m_size)
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return writable_span((T*)nullptr, (size_t)0);
 			}
 
@@ -935,15 +1376,15 @@ namespace basisu
 		inline bool is_nullptr() const { return m_p == nullptr; }
 
 		inline size_t size() const { return m_size; }
-		inline size_t size_in_bytes() const { assert(can_fit_into_size_t((uint64_t)m_size * sizeof(T))); return m_size * sizeof(T); }
+		inline size_t size_in_bytes() const { BASIST_ASSERT(can_fit_into_size_t((uint64_t)m_size * sizeof(T))); return m_size * sizeof(T); }
 
 		inline T* get_ptr() const { return m_p; }
 
 		inline iterator begin() const { return m_p; }
-		inline iterator end() const { assert(m_p || !m_size); return m_p + m_size; }
+		inline iterator end() const { BASIST_ASSERT(m_p || !m_size); return m_p + m_size; }
 		
 		inline const_iterator cbegin() const { return m_p; }
-		inline const_iterator cend() const { assert(m_p || !m_size); return m_p + m_size; }
+		inline const_iterator cend() const { BASIST_ASSERT(m_p || !m_size); return m_p + m_size; }
 
 		inline T& front() const
 		{
@@ -1004,7 +1445,7 @@ namespace basisu
 
 			if (!is_inside(ofs, size))
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return false;
 			}
 
@@ -1035,7 +1476,7 @@ namespace basisu
 		{
 			if ((!m_p) || (n > m_size))
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return *this;
 			}
 
@@ -1048,7 +1489,7 @@ namespace basisu
 		{
 			if ((!m_p) || (n > m_size))
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return *this;
 			}
 
@@ -1060,13 +1501,13 @@ namespace basisu
 		{
 			if (!m_p)
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return *this;
 			}
 
 			if (add_overflow_check(m_size, n))
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return *this;
 			}
 
@@ -1082,13 +1523,13 @@ namespace basisu
 
 			if (!pDst)
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return false;
 			}
 
 			if (!is_inside(src_ofs, src_size))
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return false;
 			}
 
@@ -1100,7 +1541,7 @@ namespace basisu
 
 				if (!can_fit_into_size_t(num_bytes))
 				{
-					assert(0);
+					BASIST_ASSERT(0);
 					return false;
 				}
 
@@ -1126,25 +1567,25 @@ namespace basisu
 
 			if (!pSrc)
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return false;
 			}
 
 			if (add_overflow_check(src_ofs, src_size) || add_overflow_check(dst_ofs, src_size))
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return false;
 			}
 
 			if (!is_valid())
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return false;
 			}
 
 			if (!is_inside(dst_ofs, src_size))
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return false;
 			}
 
@@ -1157,7 +1598,7 @@ namespace basisu
 
 				if (!can_fit_into_size_t(num_bytes))
 				{
-					assert(0);
+					BASIST_ASSERT(0);
 					return false;
 				}
 
@@ -1179,7 +1620,7 @@ namespace basisu
 		{
 			if (!src.is_inside(src_ofs, src_size))
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return false;
 			}
 
@@ -1191,7 +1632,7 @@ namespace basisu
 		{
 			if (!src.is_inside(src_ofs, src_size))
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return false;
 			}
 
@@ -1213,11 +1654,13 @@ namespace basisu
 
 			if (!is_inside(ofs, sizeof(R)))
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return (R)0;
 			}
 
-			return *reinterpret_cast<const R*>(&m_p[ofs]);
+			R val; // memcpy: m_p is a byte span (no type punning, no unaligned loads)
+			memcpy(&val, &m_p[ofs], sizeof(R));
+			return val;
 		}
 
 		template<typename R>
@@ -1227,11 +1670,11 @@ namespace basisu
 
 			if (!is_inside(ofs, sizeof(R)))
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return false;
 			}
 
-			*reinterpret_cast<R*>(&m_p[ofs]) = val;
+			memcpy(&m_p[ofs], &val, sizeof(R)); // m_p is a byte span (no type punning, no unaligned stores)
 			return true;
 		}
 
@@ -1241,7 +1684,7 @@ namespace basisu
 
 			if (!is_inside(ofs, sizeof(uint16_t)))
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return false;
 			}
 
@@ -1256,7 +1699,7 @@ namespace basisu
 
 			if (!is_inside(ofs, sizeof(uint16_t)))
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return false;
 			}
 
@@ -1271,7 +1714,7 @@ namespace basisu
 
 			if (!is_inside(ofs, sizeof(uint32_t)))
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return false;
 			}
 
@@ -1288,7 +1731,7 @@ namespace basisu
 
 			if (!is_inside(ofs, sizeof(uint32_t)))
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return false;
 			}
 
@@ -1303,7 +1746,7 @@ namespace basisu
 		{
 			if (!add_overflow_check(ofs, sizeof(uint64_t)))
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return false;
 			}
 
@@ -1314,7 +1757,7 @@ namespace basisu
 		{
 			if (!add_overflow_check(ofs, sizeof(uint64_t)))
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return false;
 			}
 
@@ -1327,7 +1770,7 @@ namespace basisu
 
 			if (!is_inside(ofs, sizeof(uint16_t)))
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return 0;
 			}
 
@@ -1342,7 +1785,7 @@ namespace basisu
 
 			if (!is_inside(ofs, sizeof(uint16_t)))
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return 0;
 			}
 
@@ -1357,7 +1800,7 @@ namespace basisu
 
 			if (!is_inside(ofs, sizeof(uint32_t)))
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return 0;
 			}
 
@@ -1374,7 +1817,7 @@ namespace basisu
 
 			if (!is_inside(ofs, sizeof(uint32_t)))
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return 0;
 			}
 
@@ -1389,7 +1832,7 @@ namespace basisu
 		{
 			if (!add_overflow_check(ofs, sizeof(uint64_t)))
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return 0;
 			}
 			const uint64_t l = read_le32(ofs);
@@ -1401,7 +1844,7 @@ namespace basisu
 		{
 			if (!add_overflow_check(ofs, sizeof(uint64_t)))
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return 0;
 			}
 			const uint64_t h = read_be32(ofs);
@@ -1544,7 +1987,7 @@ namespace basisu
 			for (const T& elem : init_list)
 				m_p[idx++] = elem;
 
-			assert(idx == m_size);
+			BASIST_ASSERT(idx == m_size);
 		}
 
 		inline vector(const readable_span<T>& rs) :
@@ -1566,7 +2009,7 @@ namespace basisu
 		// mostly to ease porting from std::vector, not particularly optimized
 		inline void assign(size_t new_size, const T& init)
 		{
-			assert(!m_p || (&init < m_p) || (&init >= (m_p + m_size)));
+			BASIST_ASSERT(!m_p || (&init < m_p) || (&init >= (m_p + m_size)));
 
 			// Blow away existing contents
 			resize(0);
@@ -1584,7 +2027,7 @@ namespace basisu
 		template<typename R>
 		inline void assign(const R* pBegin, const R* pEnd)
 		{
-			assert(!m_p || 
+			BASIST_ASSERT(!m_p || 
 				(reinterpret_cast<const uint8_t *>(pEnd) <= reinterpret_cast<const uint8_t*>(m_p)) || 
 				(reinterpret_cast<const uint8_t *>(pBegin) >= reinterpret_cast<const uint8_t*>(m_p + m_size)) 
 			);
@@ -1594,7 +2037,7 @@ namespace basisu
 
 			if ((!pBegin) || (!pEnd) || (pEnd <= pBegin)) 
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return;
 			}
 
@@ -1614,7 +2057,7 @@ namespace basisu
 		{
 			if (!rs.is_valid())
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return false;
 			}
 
@@ -1650,7 +2093,7 @@ namespace basisu
 
 			if (!rs.copy_from(0, rs.size(), m_p, 0))
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return false;
 			}
 
@@ -1740,16 +2183,16 @@ namespace basisu
 		BASISU_FORCE_INLINE bool empty() const { return !m_size; }
 
 		BASISU_FORCE_INLINE size_t size() const { return m_size; }
-		BASISU_FORCE_INLINE uint32_t size_u32() const { assert(m_size <= UINT32_MAX); return static_cast<uint32_t>(m_size); }
+		BASISU_FORCE_INLINE uint32_t size_u32() const { BASIST_ASSERT(m_size <= UINT32_MAX); return static_cast<uint32_t>(m_size); }
 
 		BASISU_FORCE_INLINE size_t size_in_bytes() const { return m_size * sizeof(T); }
-		BASISU_FORCE_INLINE uint32_t size_in_bytes_u32() const { assert((m_size * sizeof(T)) <= UINT32_MAX); return static_cast<uint32_t>(m_size * sizeof(T)); }
+		BASISU_FORCE_INLINE uint32_t size_in_bytes_u32() const { BASIST_ASSERT((m_size * sizeof(T)) <= UINT32_MAX); return static_cast<uint32_t>(m_size * sizeof(T)); }
 
 		BASISU_FORCE_INLINE size_t capacity() const { return m_capacity; }
 
 #if !BASISU_VECTOR_FORCE_CHECKING
-		BASISU_FORCE_INLINE const T& operator[] (size_t i) const { assert(i < m_size); return m_p[i]; }
-		BASISU_FORCE_INLINE T& operator[] (size_t i) { assert(i < m_size); return m_p[i]; }
+		BASISU_FORCE_INLINE const T& operator[] (size_t i) const { BASIST_ASSERT(i < m_size); return m_p[i]; }
+		BASISU_FORCE_INLINE T& operator[] (size_t i) { BASIST_ASSERT(i < m_size); return m_p[i]; }
 #else
 		BASISU_FORCE_INLINE const T& operator[] (size_t i) const
 		{
@@ -1784,11 +2227,11 @@ namespace basisu
 		}
 
 #if !BASISU_VECTOR_FORCE_CHECKING
-		BASISU_FORCE_INLINE const T& front() const { assert(m_size); return m_p[0]; }
-		BASISU_FORCE_INLINE T& front() { assert(m_size); return m_p[0]; }
+		BASISU_FORCE_INLINE const T& front() const { BASIST_ASSERT(m_size); return m_p[0]; }
+		BASISU_FORCE_INLINE T& front() { BASIST_ASSERT(m_size); return m_p[0]; }
 
-		BASISU_FORCE_INLINE const T& back() const { assert(m_size); return m_p[m_size - 1]; }
-		BASISU_FORCE_INLINE T& back() { assert(m_size); return m_p[m_size - 1]; }
+		BASISU_FORCE_INLINE const T& back() const { BASIST_ASSERT(m_size); return m_p[m_size - 1]; }
+		BASISU_FORCE_INLINE T& back() { BASIST_ASSERT(m_size); return m_p[m_size - 1]; }
 #else
 		BASISU_FORCE_INLINE const T& front() const
 		{
@@ -1953,7 +2396,7 @@ namespace basisu
 
 		BASISU_FORCE_INLINE void push_back(const T& obj)
 		{
-			assert(!m_p || (&obj < m_p) || (&obj >= (m_p + m_size)));
+			BASIST_ASSERT(!m_p || (&obj < m_p) || (&obj >= (m_p + m_size)));
 
 			if (m_size >= m_capacity)
 			{
@@ -1969,7 +2412,7 @@ namespace basisu
 
 		BASISU_FORCE_INLINE void push_back_value(T&& obj)
 		{
-			assert(!m_p || (&obj < m_p) || (&obj >= (m_p + m_size)));
+			BASIST_ASSERT(!m_p || (&obj < m_p) || (&obj >= (m_p + m_size)));
 
 			if (m_size >= m_capacity)
 			{
@@ -1985,7 +2428,7 @@ namespace basisu
 
 		inline bool try_push_back(const T& obj)
 		{
-			assert(!m_p || (&obj < m_p) || (&obj >= (m_p + m_size)));
+			BASIST_ASSERT(!m_p || (&obj < m_p) || (&obj >= (m_p + m_size)));
 
 			if (m_size >= m_capacity)
 			{
@@ -2004,7 +2447,7 @@ namespace basisu
 
 		inline bool try_push_back(T&& obj)
 		{
-			assert(!m_p || (&obj < m_p) || (&obj >= (m_p + m_size)));
+			BASIST_ASSERT(!m_p || (&obj < m_p) || (&obj >= (m_p + m_size)));
 
 			if (m_size >= m_capacity)
 			{
@@ -2089,7 +2532,7 @@ namespace basisu
 
 		inline void pop_back()
 		{
-			assert(m_size);
+			BASIST_ASSERT(m_size);
 
 			if (m_size)
 			{
@@ -2100,7 +2543,7 @@ namespace basisu
 
 		inline bool try_insert(size_t index, const T* p, size_t n)
 		{
-			assert(index <= m_size);
+			BASIST_ASSERT(index <= m_size);
 
 			if (index > m_size)
 				return false;
@@ -2130,7 +2573,7 @@ namespace basisu
 
 				for (size_t i = 0; i < num_to_move; i++)
 				{
-					assert((uint64_t)(pDst - m_p) < (uint64_t)m_size);
+					BASIST_ASSERT((uint64_t)(pDst - m_p) < (uint64_t)m_size);
 
 					*pDst = std::move(*pSrc);
 					pDst--;
@@ -2149,7 +2592,7 @@ namespace basisu
 			{
 				for (size_t i = 0; i < n; i++)
 				{
-					assert((uint64_t)(pDst - m_p) < (uint64_t)m_size);
+					BASIST_ASSERT((uint64_t)(pDst - m_p) < (uint64_t)m_size);
 					*pDst++ = *p++;
 				}
 			}
@@ -2167,7 +2610,7 @@ namespace basisu
 		{
 			if (p < begin())
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return false;
 			}
 
@@ -2175,13 +2618,13 @@ namespace basisu
 
 			if (ofs > m_size)
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return false;
 			}
 
 			if ((size_t)ofs != ofs)
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return false;
 			}
 
@@ -2239,15 +2682,15 @@ namespace basisu
 		{
 			if (add_overflow_check(start, n))
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return false;
 			}
 
-			assert((start + n) <= m_size);
+			BASIST_ASSERT((start + n) <= m_size);
 
 			if ((start + n) > m_size)
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return false;
 			}
 
@@ -2312,7 +2755,7 @@ namespace basisu
 
 		inline bool erase(T* p)
 		{
-			assert((p >= m_p) && (p < (m_p + m_size)));
+			BASIST_ASSERT((p >= m_p) && (p < (m_p + m_size)));
 
 			if (p < m_p)
 				return false;
@@ -2322,27 +2765,27 @@ namespace basisu
 
 		inline bool erase(T* pFirst, T* pEnd)
 		{
-			assert(pFirst <= pEnd);
-			assert(pFirst >= begin() && pFirst <= end());
-			assert(pEnd >= begin() && pEnd <= end());
+			BASIST_ASSERT(pFirst <= pEnd);
+			BASIST_ASSERT(pFirst >= begin() && pFirst <= end());
+			BASIST_ASSERT(pEnd >= begin() && pEnd <= end());
 
 			if ((pFirst < begin()) || (pEnd < pFirst))
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return false;
 			}
 
 			uint64_t ofs = pFirst - begin();
 			if ((size_t)ofs != ofs)
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return false;
 			}
 
 			uint64_t n = pEnd - pFirst;
 			if ((size_t)n != n)
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return false;
 			}
 
@@ -2353,7 +2796,7 @@ namespace basisu
 		{
 			if (index >= m_size)
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return false;
 			}
 
@@ -2416,7 +2859,7 @@ namespace basisu
 
 		inline void sort()
 		{
-			std::sort(begin(), end());
+			basisu::sort(begin(), end());
 		}
 
 		inline void unique()
@@ -2478,7 +2921,7 @@ namespace basisu
 				const T* pTrial_key = m_p + mid;
 
 				// Sanity check comparison operator
-				assert(!((*pTrial_key < key) && (key < *pTrial_key)));
+				BASIST_ASSERT(!((*pTrial_key < key) && (key < *pTrial_key)));
 
 				if (*pTrial_key < key)
 				{
@@ -2566,13 +3009,13 @@ namespace basisu
 			if (((p + capacity) > m_p) && (p < (m_p + m_capacity)))
 			{
 				// Can grant ownership of a block inside the container itself!
-				assert(0);
+				BASIST_ASSERT(0);
 				return false;
 			}
 
 			if (size > capacity)
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return false;
 			}
 
@@ -2580,13 +3023,13 @@ namespace basisu
 			{
 				if (capacity)
 				{
-					assert(0);
+					BASIST_ASSERT(0);
 					return false;
 				}
 			}
 			else if (!capacity)
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return false;
 			}
 
@@ -2907,11 +3350,11 @@ namespace basisu
 
 			if (!can_fit_into_size_t(new_hash_size))
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return false;
 			}
 
-			assert(new_hash_size >= new_capacity);
+			BASIST_ASSERT(new_hash_size >= new_capacity);
 
 			if (new_hash_size <= m_values.size())
 				return true;
@@ -2965,15 +3408,15 @@ namespace basisu
 
 			inline value_type* get_cur() const
 			{
-				assert(m_pTable && (m_index < m_pTable->m_values.size()));
-				assert(m_pTable->get_node_state(m_index) == cStateValid);
+				BASIST_ASSERT(m_pTable && (m_index < m_pTable->m_values.size()));
+				BASIST_ASSERT(m_pTable->get_node_state(m_index) == cStateValid);
 
 				return &m_pTable->get_node(m_index);
 			}
 
 			inline void probe()
 			{
-				assert(m_pTable);
+				BASIST_ASSERT(m_pTable);
 				m_index = m_pTable->find_next(m_index);
 			}
 		};
@@ -3032,15 +3475,15 @@ namespace basisu
 
 			inline const value_type* get_cur() const
 			{
-				assert(m_pTable && (m_index < m_pTable->m_values.size()));
-				assert(m_pTable->get_node_state(m_index) == cStateValid);
+				BASIST_ASSERT(m_pTable && (m_index < m_pTable->m_values.size()));
+				BASIST_ASSERT(m_pTable->get_node_state(m_index) == cStateValid);
 
 				return &m_pTable->get_node(m_index);
 			}
 
 			inline void probe()
 			{
-				assert(m_pTable);
+				BASIST_ASSERT(m_pTable);
 				m_index = m_pTable->find_next(m_index);
 			}
 		};
@@ -3050,7 +3493,7 @@ namespace basisu
 			if (!m_num_valid)
 				return end();
 
-			return const_iterator(*this, find_next(std::numeric_limits<size_t>::max()));
+			return const_iterator(*this, find_next((std::numeric_limits<size_t>::max)()));
 		}
 
 		inline const_iterator end() const
@@ -3063,7 +3506,7 @@ namespace basisu
 			if (!m_num_valid)
 				return end();
 
-			return iterator(*this, find_next(std::numeric_limits<size_t>::max()));
+			return iterator(*this, find_next((std::numeric_limits<size_t>::max)()));
 		}
 
 		inline iterator end()
@@ -3275,13 +3718,13 @@ namespace basisu
 		// pDst should NOT be constructed on entry.
 		static inline void move_node(node* pDst, node* pSrc, bool update_src_state = true)
 		{
-			assert(!pDst->state);
+			BASIST_ASSERT(!pDst->state);
 
 			if (BASISU_IS_BITWISE_COPYABLE_OR_MOVABLE(Key) && BASISU_IS_BITWISE_COPYABLE_OR_MOVABLE(Value))
 			{
 				memcpy((void *)pDst, pSrc, sizeof(node));
 
-				assert(pDst->state == cStateValid);
+				BASIST_ASSERT(pDst->state == cStateValid);
 			}
 			else
 			{
@@ -3385,29 +3828,36 @@ namespace basisu
 
 		inline size_t hash_key(const Key& k) const
 		{
-			assert((safe_shift_left(static_cast<uint64_t>(1), (SIZE_T_BITS - m_hash_shift))) == m_values.size());
+			BASIST_ASSERT((safe_shift_left(static_cast<uint64_t>(1), (SIZE_T_BITS - m_hash_shift))) == m_values.size());
+			BASIST_ASSERT(m_hash_shift < SIZE_T_BITS); // the table isn't empty
 
-			// Fibonacci hashing
+			// Fibonacci hashing, always done in 64 bits, on 32-bit and 64-bit builds alike. Given the same hasher value, a key lands in the
+			// same slot either way (the table holds 2^(SIZE_T_BITS - m_hash_shift) slots, so the slot is the top (SIZE_T_BITS - m_hash_shift)
+			// bits of the 64-bit product), and iterating the map visits the keys in the same order. The encoders iterate some hash_maps and
+			// then pick/sort candidates in that order, so with a pointer-width-dependent hash, x86/wasm32 and x64/wasm64 builds could pick
+			// different (equally good) blocks on exact ties (FT-LDR-SORT-TIEBREAK-1 [todo: tiebreak]). On 64-bit builds this is exactly the previous 64-bit
+			// code; only 32-bit builds changed.
+			// Note: a hasher that returns size_t truncates a 64-bit hash on 32-bit builds; maps that are iterated in decision code and need
+			// 32/64-bit parity should use a hasher returning uint64_t (e.g. trial_mode_estimate_superbucket_hasher in the ASTC LDR encoder).
+			const uint64_t hash = (0x9E3779B97F4A7C15ULL * static_cast<uint64_t>(m_hasher(k))) >> (m_hash_shift + (64U - SIZE_T_BITS));
+
+			BASIST_ASSERT(hash < m_values.size());
+			return (size_t)hash;
+
+#if 0
+			// The previous 32-bit path (before 2026-10-10): a 32-bit Fibonacci multiplier, so 32-bit builds used different slots (and
+			// iteration order) than 64-bit builds. Kept for reference.
 			if (SIZE_T_BITS == 32)
 			{
-				assert(m_hash_shift != 32);
+				BASIST_ASSERT(m_hash_shift != 32);
 
 				uint32_t hash = static_cast<uint32_t>(m_hasher(k));
 				hash = (2654435769U * hash) >> m_hash_shift;
 
-				assert(hash < m_values.size());
+				BASIST_ASSERT(hash < m_values.size());
 				return (size_t)hash;
 			}
-			else
-			{
-				assert(m_hash_shift != 64);
-
-				uint64_t hash = static_cast<uint64_t>(m_hasher(k));
-				hash = (0x9E3779B97F4A7C15ULL * hash) >> m_hash_shift;
-
-				assert(hash < m_values.size());
-				return (size_t)hash;
-			}
+#endif
 		}
 
 		inline const node& get_node(size_t index) const
@@ -3439,7 +3889,6 @@ namespace basisu
 
 			if (!can_fit_into_size_t(n))
 			{
-				assert(0);
 				return false;
 			}
 
@@ -3451,13 +3900,13 @@ namespace basisu
 		{
 			if (!helpers::is_power_of_2((uint64_t)new_hash_size))
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return false;
 			}
 
 			if (new_hash_size < m_num_valid)
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return false;
 			}
 
@@ -3469,9 +3918,9 @@ namespace basisu
 				return false;
 
 			new_map.m_hash_shift = SIZE_T_BITS - helpers::floor_log2i((uint64_t)new_hash_size);
-			assert(new_hash_size == safe_shift_left(static_cast<uint64_t>(1), SIZE_T_BITS - new_map.m_hash_shift));
+			BASIST_ASSERT(new_hash_size == safe_shift_left(static_cast<uint64_t>(1), SIZE_T_BITS - new_map.m_hash_shift));
 
-			new_map.m_grow_threshold = std::numeric_limits<size_t>::max();
+			new_map.m_grow_threshold = (std::numeric_limits<size_t>::max)();
 
 			node* pNode = reinterpret_cast<node*>(m_values.begin());
 			node* pNode_end = pNode + m_values.size();
@@ -3621,7 +4070,7 @@ namespace basisu
 			pNode->state = cStateValid;
 
 			m_num_valid++;
-			assert(m_num_valid <= m_values.size());
+			BASIST_ASSERT(m_num_valid <= m_values.size());
 
 			result.first = iterator(*this, index);
 			result.second = true;
@@ -3710,7 +4159,7 @@ namespace basisu
 			pNode->state = cStateValid;
 
 			m_num_valid++;
-			assert(m_num_valid <= m_values.size());
+			BASIST_ASSERT(m_num_valid <= m_values.size());
 
 			result.first = iterator(*this, index);
 			result.second = true;
@@ -3743,7 +4192,7 @@ namespace basisu
 
 					if (index == orig_index)
 					{
-						assert(false);
+						BASIST_ASSERT(false);
 						return;
 					}
 
@@ -3767,7 +4216,7 @@ namespace basisu
 #endif
 
 	// String formatting
-	inline std::string string_format(const char* pFmt, ...)
+	BASISU_PRINTF_FORMAT(1, 2) inline std::string string_format(const char* pFmt, ...)
 	{
 		char buf[2048];
 
@@ -3782,6 +4231,9 @@ namespace basisu
 
 		return std::string(buf);
 	}
+
+	// Normalizes a printf("%f"/"%g"/"%e"/"%E") float string's locale decimal separator to ASCII '.' regardless of LC_NUMERIC.
+	void normalize_float_decimal_point_c_locale(std::string& s);
 
 	enum class variant_type
 	{
@@ -3940,9 +4392,9 @@ namespace basisu
 
 		BASISU_FORCE_INLINE fixed_array(std::initializer_list<T> list)
 		{
-			assert(list.size() <= N);
+			BASIST_ASSERT(list.size() <= N);
 
-            std::size_t copy_size = std::min(list.size(), N);
+            std::size_t copy_size = (std::min)(list.size(), N);
             std::copy_n(list.begin(), copy_size, m_data);  // Copy up to min(list.size(), N)
 
             if (list.size() < N) 
@@ -4101,13 +4553,13 @@ namespace basisu
 		inline uint32_t get_cols() const { return m_width; }
 		inline uint32_t get_rows() const { return m_height; }
 
-		inline const T& operator() (uint32_t x, uint32_t y) const { assert(x < m_width && y < m_height); return m_values[x + y * m_width]; }
-		inline T& operator() (uint32_t x, uint32_t y) { assert(x < m_width && y < m_height); return m_values[x + y * m_width]; }
+		inline const T& operator() (uint32_t x, uint32_t y) const { BASIST_ASSERT(x < m_width && y < m_height); return m_values[x + (size_t)y * m_width]; }
+		inline T& operator() (uint32_t x, uint32_t y) { BASIST_ASSERT(x < m_width && y < m_height); return m_values[x + (size_t)y * m_width]; }
 
 		inline size_t size() const { return m_values.size(); }
 
-		inline const T& operator[] (uint32_t i) const { return m_values[i]; }
-		inline T& operator[] (uint32_t i) { return m_values[i]; }
+		inline const T& operator[] (size_t i) const { return m_values[i]; }
+		inline T& operator[] (size_t i) { return m_values[i]; }
 
 		inline const T& at(int x, int y) const { return (*this)((uint32_t)x, (uint32_t)y); }
 		inline T& at(int x, int y) { return (*this)((uint32_t)x, (uint32_t)y); }
@@ -4126,7 +4578,7 @@ namespace basisu
 			if ( ((uint32_t)x >= m_width) || ((uint32_t)y >= m_height) )
 				return;
 
-			m_values[x + y * m_width] = val;
+			m_values[(uint32_t)x + (size_t)(uint32_t)y * m_width] = val;
 		}
 				
 		void clear()
@@ -4153,9 +4605,8 @@ namespace basisu
 
 			if (!can_fit_into_size_t(total_vals))
 			{
-				// What can we do?
-				assert(0);
-				return *this;
+				BASIST_ASSERT(0);
+				container_abort("vector2D::resize: %ux%u is too large\n", new_width, new_height);
 			}
 
 			vec_type oldVals((size_t)total_vals);
@@ -4168,7 +4619,7 @@ namespace basisu
 			{
 				for (uint32_t y = 0; y < h; y++)
 					for (uint32_t x = 0; x < w; x++)
-						m_values[x + y * new_width] = oldVals[x + y * m_width];
+						m_values[x + (size_t)y * new_width] = oldVals[x + (size_t)y * m_width];
 			}
 
 			m_width = new_width;
@@ -4184,12 +4635,9 @@ namespace basisu
 
 			const uint64_t total_vals = (uint64_t)new_width * new_height;
 
+			// (uint32 * uint32 can't wrap in a uint64_t)
 			if (!can_fit_into_size_t(total_vals))
-			{
-				// What can we do?
-				assert(0);
 				return false;
-			}
 
 			vec_type oldVals;
 			if (!oldVals.try_resize((size_t)total_vals))
@@ -4204,7 +4652,7 @@ namespace basisu
 			{
 				for (uint32_t y = 0; y < h; y++)
 					for (uint32_t x = 0; x < w; x++)
-						m_values[x + y * new_width] = oldVals[x + y * m_width];
+						m_values[x + (size_t)y * new_width] = oldVals[x + (size_t)y * m_width];
 			}
 
 			m_width = new_width;
@@ -4234,7 +4682,7 @@ namespace basisu
 			}
 			else
 			{
-				const T* pSrc = &m_values[src_x + src_y * m_width];
+				const T* pSrc = &m_values[src_x + (size_t)src_y * m_width];
 
 				for (uint32_t y = 0; y < h; y++)
 				{
@@ -4249,7 +4697,7 @@ namespace basisu
 
 		const vector2D& extract_block_clamped(T* pDst, uint32_t src_x, uint32_t src_y, uint32_t w, uint32_t h, uint32_t override_height) const
 		{
-			assert(override_height && (override_height <= m_height));
+			BASIST_ASSERT(override_height && (override_height <= m_height));
 
 			if (((src_x + w) > m_width) || ((src_y + h) > minimum(m_height, override_height)))
 			{
@@ -4260,7 +4708,7 @@ namespace basisu
 			}
 			else
 			{
-				const T* pSrc = &m_values[src_x + src_y * m_width];
+				const T* pSrc = &m_values[src_x + (size_t)src_y * m_width];
 
 				for (uint32_t y = 0; y < h; y++)
 				{
@@ -4297,7 +4745,7 @@ namespace basisu
 		{
 			(void)(reserve_size);
 
-			assert(reserve_size <= N);
+			BASIST_ASSERT(reserve_size <= N);
 		}
 
 		inline void push_back(const T& value)
@@ -4305,7 +4753,7 @@ namespace basisu
 			// Should never happen.
 			if (m_size >= N)
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				fprintf(stderr, "basisu::static_vector overflow!\n");
 				return;
 			}
@@ -4326,7 +4774,7 @@ namespace basisu
 		{
 			if (new_size > N)
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				fprintf(stderr, "basisu::static_vector overflow!\n");
 				return;
 			}

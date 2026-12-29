@@ -1,0 +1,9 @@
+Example test images in contrib/single_file_transcoder/examples/:
+
+- testcard.png, testcard-rgba.png:
+  Contributor: Carl Woffenden (cwoffenden)
+  Source: https://github.com/BinomialLLC/basis_universal/tree/master/contrib/single_file_transcoder/examples
+  Commits: bd8feea6 (2019-09-20), c002331b (2019-09-21)
+  License: CC0-1.0 (Creative Commons Zero v1.0 Universal, Public Domain Dedication)
+  https://creativecommons.org/publicdomain/zero/1.0/
+  See also README.md in this directory and ../../../LICENSES/CC0-1.0.txt.

@@ -13,6 +13,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Zero-cost compile-time SIMD dispatch verification hook (no-op by default; overridden in basisu_api_test).
+// kernel_id: 0=perceptual_dist, 1=linear_dist, 2=find_sel_perceptual, 3=find_sel_linear,
+//            4=find_lowest_perceptual, 5=find_lowest_linear, 6=update_covar_16x16.
+#ifndef BASISU_CPPSPMD_SIMD_DISPATCH_HOOK
+	#define BASISU_CPPSPMD_SIMD_DISPATCH_HOOK(kernel_id) ((void)(kernel_id))
+#endif
+
 using namespace CPPSPMD;
 
 namespace CPPSPMD_NAME(basisu_kernels_namespace)
@@ -30,6 +37,7 @@ namespace CPPSPMD_NAME(basisu_kernels_namespace)
          const color_rgba* pSrc_pixels, uint32_t n,
          int64_t early_out_err)
       {
+         BASISU_CPPSPMD_SIMD_DISPATCH_HOOK(0u);
          assert(early_out_err >= 0);
 
          *pDistance = 0;
@@ -118,6 +126,7 @@ namespace CPPSPMD_NAME(basisu_kernels_namespace)
          const color_rgba* pSrc_pixels, uint32_t n,
          int64_t early_out_err)
       {
+         BASISU_CPPSPMD_SIMD_DISPATCH_HOOK(1u);
          assert(early_out_err >= 0);
 
          *pDistance = 0;
@@ -213,6 +222,7 @@ namespace CPPSPMD_NAME(basisu_kernels_namespace)
          const color_rgba* pSrc_pixels, uint32_t n,
          int64_t early_out_err)
       {
+         BASISU_CPPSPMD_SIMD_DISPATCH_HOOK(2u);
          assert(early_out_err >= 0);
 
          *pDistance = 0;
@@ -309,6 +319,7 @@ namespace CPPSPMD_NAME(basisu_kernels_namespace)
          const color_rgba* pSrc_pixels, uint32_t n,
          int64_t early_out_err)
       {
+         BASISU_CPPSPMD_SIMD_DISPATCH_HOOK(3u);
          assert(early_out_err >= 0);
 
          *pDistance = 0;
@@ -405,6 +416,7 @@ namespace CPPSPMD_NAME(basisu_kernels_namespace)
          const color_rgba* pSrc_pixels, uint32_t n,
          int64_t early_out_error)
       {
+         BASISU_CPPSPMD_SIMD_DISPATCH_HOOK(4u);
          assert(early_out_error >= 0);
 
          *pDistance = 0;
@@ -492,6 +504,7 @@ namespace CPPSPMD_NAME(basisu_kernels_namespace)
          const color_rgba* pSrc_pixels, uint32_t n,
          int64_t early_out_error)
       {
+         BASISU_CPPSPMD_SIMD_DISPATCH_HOOK(5u);
          assert(early_out_error >= 0);
 
          *pDistance = 0;
@@ -558,6 +571,7 @@ namespace CPPSPMD_NAME(basisu_kernels_namespace)
       void _call(
          uint32_t num_vecs, const void* pWeighted_vecs_void, const void* pOrigin_void, const uint32_t* pVec_indices, void* pMatrix16x16_void)
       {
+         BASISU_CPPSPMD_SIMD_DISPATCH_HOOK(6u);
          const std::pair<vec16F, uint64_t>* pWeighted_vecs = static_cast< const std::pair<vec16F, uint64_t> *>(pWeighted_vecs_void);
 
          const float* pOrigin = static_cast<const float*>(pOrigin_void);

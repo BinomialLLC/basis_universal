@@ -1,39 +1,65 @@
 /**
  * Basis Universal single file library. Generated using:
  * \code
- *	./combine.py -r ../../transcoder -o basisu_transcoder.cpp basisu_transcoder-in.cpp
+ *	./combine.py -r ../../transcoder -k ../../zstd/zstd.h -o basisu_transcoder.cpp basisu_transcoder-in.cpp
  * \endcode
+ *
+ * Compiler notes: requires C++17 (-std=c++17 on GCC/Clang, /std:c++17 on MSVC) and -fno-strict-aliasing on
+ * GCC/Clang. Fast-math (-ffast-math, -Ofast, -ffinite-math-only, /fp:fast) is unsupported. Recommended for
+ * bit-exact scalar-vs-SIMD and cross-ISA / cross-compiler output on FMA-capable targets (ARM64/AArch64, RISC-V,
+ * or x86-64 with -mfma/-march=native): pass -ffp-contract=off on GCC/Clang (MSVC's default /fp:precise already
+ * disables FMA contraction; #pragma STDC FP_CONTRACT OFF alone is ignored by GCC and overridden by Clang's
+ * -ffp-contract=fast). Omitting -ffp-contract=off is completely safe and preserves full quality; only rare float
+ * rounding tie-breaks may differ by a bit.
  */
 
 /*
  * Transcoder build options for known platforms (iOS has ETC, ASTC and PVRTC;
- * Emscripten adds DXT to iOS's options; Android adds PVRTC2 to Emscripten's
- * options; other platforms build all except FXT1).
+ * Emscripten adds DXT to iOS's options; Android adds PVRTC2 and ATC to
+ * Emscripten's options; other platforms build all except FXT1).
+ *
+ * All defaults are guarded with #ifndef so callers can override them via -D.
  *
  * See https://github.com/BinomialLLC/basis_universal#shrinking-the-transcoders-compiled-size
  */
 #ifdef __APPLE__
 	#include <TargetConditionals.h>
 #endif
-#if TARGET_OS_IPHONE
-	#define BASISD_SUPPORT_DXT1  0
-	#define BASISD_SUPPORT_DXT5A 0
-#endif
-#if TARGET_OS_IPHONE || defined(__EMSCRIPTEN__) || defined(__ANDROID__)
-	#define BASISD_SUPPORT_BC7 0
-	#define BASISD_SUPPORT_ATC 0
-	#ifndef __ANDROID__
-		#define BASISD_SUPPORT_PVRTC2 0
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+	#ifndef BASISD_SUPPORT_DXT1
+		#define BASISD_SUPPORT_DXT1  0
+	#endif
+	#ifndef BASISD_SUPPORT_DXT5A
+		#define BASISD_SUPPORT_DXT5A 0
 	#endif
 #endif
-#define BASISD_SUPPORT_FXT1 0
+#if (defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE) || defined(__EMSCRIPTEN__) || defined(__ANDROID__)
+	#ifndef BASISD_SUPPORT_BC7
+		#define BASISD_SUPPORT_BC7 0
+	#endif
+	#ifndef __ANDROID__
+		#ifndef BASISD_SUPPORT_ATC
+			#define BASISD_SUPPORT_ATC 0
+		#endif
+		#ifndef BASISD_SUPPORT_PVRTC2
+			#define BASISD_SUPPORT_PVRTC2 0
+		#endif
+	#endif
+#endif
+#ifndef BASISD_SUPPORT_FXT1
+	#define BASISD_SUPPORT_FXT1 0
+#endif
 
 /*
- * KTX2 support enabled.
+ * KTX2 support enabled by default.
  */
-#define BASISD_SUPPORT_KTX2 1
+#ifndef BASISD_SUPPORT_KTX2
+	#define BASISD_SUPPORT_KTX2 1
+#endif
 
-#define BASISU_ASTC_HELPERS_IMPLEMENTATION
+#ifndef BASISU_ASTC_HELPERS_IMPLEMENTATION
+	#define BASISU_ASTC_HELPERS_IMPLEMENTATION
+#endif
 
 #include "basisu_transcoder.cpp"
 

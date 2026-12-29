@@ -15,7 +15,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#ifdef _DEBUG
+#ifndef BASISU_DEBUG_CHECKS
+#error "BASISU_DEBUG_CHECKS must be defined before including cppspmd_flow.h"
+#endif
+
+#if BASISU_DEBUG_CHECKS
 CPPSPMD_FORCE_INLINE void spmd_kernel::check_masks()
 {
 	assert(!any(andnot(m_kernel_exec, m_exec)));
@@ -24,7 +28,7 @@ CPPSPMD_FORCE_INLINE void spmd_kernel::check_masks()
 
 CPPSPMD_FORCE_INLINE void spmd_kernel::spmd_break()
 {
-#ifdef _DEBUG
+#if BASISU_DEBUG_CHECKS
 	assert(m_in_loop);
 #endif
 
@@ -33,7 +37,7 @@ CPPSPMD_FORCE_INLINE void spmd_kernel::spmd_break()
 
 CPPSPMD_FORCE_INLINE void spmd_kernel::spmd_continue()
 {
-#ifdef _DEBUG
+#if BASISU_DEBUG_CHECKS
 	assert(m_in_loop);
 #endif
 
@@ -110,7 +114,7 @@ CPPSPMD_FORCE_INLINE void spmd_kernel::spmd_call(Args&&... args)
 
 CPPSPMD_FORCE_INLINE void spmd_kernel::spmd_if_break(const vbool& cond)
 {
-#ifdef _DEBUG
+#if BASISU_DEBUG_CHECKS
 	assert(m_in_loop);
 #endif
 	
@@ -320,7 +324,7 @@ class scoped_exec_saver
 {
 	exec_mask m_exec, m_kernel_exec, m_continue_mask;
 	spmd_kernel *m_pKernel;
-#ifdef _DEBUG
+#if BASISU_DEBUG_CHECKS
 	bool m_in_loop;
 #endif
 
@@ -329,7 +333,7 @@ public:
 		m_exec(pKernel->m_exec), m_kernel_exec(pKernel->m_kernel_exec), m_continue_mask(pKernel->m_continue_mask),
 		m_pKernel(pKernel)
 	{ 
-#ifdef _DEBUG
+#if BASISU_DEBUG_CHECKS
 		m_in_loop = pKernel->m_in_loop;
 #endif
 	}
@@ -339,7 +343,7 @@ public:
 		m_pKernel->m_exec = m_exec; 
 		m_pKernel->m_continue_mask = m_continue_mask; 
 		m_pKernel->m_kernel_exec = m_kernel_exec; 
-#ifdef _DEBUG
+#if BASISU_DEBUG_CHECKS
 		m_pKernel->m_in_loop = m_in_loop;
 		m_pKernel->check_masks();
 #endif
@@ -408,7 +412,7 @@ CPPSPMD_FORCE_INLINE void spmd_kernel::spmd_while(const WhileCondBody& whileCond
 	exec_mask orig_continue_mask = m_continue_mask;
 	m_continue_mask = exec_mask::all_off();
 
-#ifdef _DEBUG
+#if BASISU_DEBUG_CHECKS
 	const bool prev_in_loop = m_in_loop;
 	m_in_loop = true;
 #endif
@@ -428,7 +432,7 @@ CPPSPMD_FORCE_INLINE void spmd_kernel::spmd_while(const WhileCondBody& whileCond
 		check_masks();
 	}
 
-#ifdef _DEBUG
+#if BASISU_DEBUG_CHECKS
 	m_in_loop = prev_in_loop;
 #endif
 
@@ -441,7 +445,7 @@ struct scoped_while_restorer
 {
 	spmd_kernel *m_pKernel;
 	exec_mask m_orig_exec, m_orig_continue_mask;
-#ifdef _DEBUG
+#if BASISU_DEBUG_CHECKS
 	bool m_prev_in_loop;
 #endif
 				
@@ -452,7 +456,7 @@ struct scoped_while_restorer
 	{
 		pKernel->m_continue_mask.all_off();
 
-#ifdef _DEBUG
+#if BASISU_DEBUG_CHECKS
 		m_prev_in_loop = pKernel->m_in_loop;
 		pKernel->m_in_loop = true;
 #endif
@@ -462,7 +466,7 @@ struct scoped_while_restorer
 	{ 
 		m_pKernel->m_exec = m_orig_exec & m_pKernel->m_kernel_exec;
 		m_pKernel->m_continue_mask = m_orig_continue_mask;
-#ifdef _DEBUG
+#if BASISU_DEBUG_CHECKS
 		m_pKernel->m_in_loop = m_prev_in_loop;
 		m_pKernel->check_masks();
 #endif
@@ -507,7 +511,7 @@ struct scoped_simple_while_restorer
 {
 	spmd_kernel* m_pKernel;
 	exec_mask m_orig_exec;
-#ifdef _DEBUG
+#if BASISU_DEBUG_CHECKS
 	bool m_prev_in_loop;
 #endif
 
@@ -516,7 +520,7 @@ struct scoped_simple_while_restorer
 		m_orig_exec(pKernel->m_exec)
 	{
 			
-#ifdef _DEBUG
+#if BASISU_DEBUG_CHECKS
 		m_prev_in_loop = pKernel->m_in_loop;
 		pKernel->m_in_loop = true;
 #endif
@@ -525,7 +529,7 @@ struct scoped_simple_while_restorer
 	CPPSPMD_FORCE_INLINE ~scoped_simple_while_restorer()
 	{
 		m_pKernel->m_exec = m_orig_exec;
-#ifdef _DEBUG
+#if BASISU_DEBUG_CHECKS
 		m_pKernel->m_in_loop = m_prev_in_loop;
 		m_pKernel->check_masks();
 #endif
@@ -559,7 +563,7 @@ CPPSPMD_FORCE_INLINE void spmd_kernel::spmd_for(const ForInitBody& forInitBody, 
 	exec_mask orig_continue_mask = m_continue_mask;
 	m_continue_mask = exec_mask::all_off();
 
-#ifdef _DEBUG
+#if BASISU_DEBUG_CHECKS
 	const bool prev_in_loop = m_in_loop;
 	m_in_loop = true;
 #endif
@@ -584,7 +588,7 @@ CPPSPMD_FORCE_INLINE void spmd_kernel::spmd_for(const ForInitBody& forInitBody, 
 	m_exec = orig_exec & m_kernel_exec;
 	m_continue_mask = orig_continue_mask;
 
-#ifdef _DEBUG
+#if BASISU_DEBUG_CHECKS
 	m_in_loop = prev_in_loop;
 	check_masks();
 #endif

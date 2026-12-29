@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>netstandard2.1</TargetFramework>
+    <RootNamespace>BasisUniversal.RtEncode</RootNamespace>
+    <AssemblyName>BasisUniversal.RtEncode</AssemblyName>
+    <Description>Pure managed, zero-unsafe, Unity/Godot-compatible C# port of Basis Universal real-time BC7 and ASTC LDR 4x4 image encoder (zero Zstd dependency).</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\BasisUniversal.AstcHelpers\BasisUniversal.AstcHelpers.csproj" />
+    <ProjectReference Include="..\BasisUniversal.Bc7f\BasisUniversal.Bc7f.csproj" />
+    <ProjectReference Include="..\BasisUniversal.Bc7fAstc\BasisUniversal.Bc7fAstc.csproj" />
+  </ItemGroup>
+</Project>

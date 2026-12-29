@@ -1,20 +1,97 @@
-// bc7e_scalar.cpp - Pure scalar C++17 port of bc7e.ispc (auto-derived, then
-// hand-fixed). De-SIMD'd: the single SPMD foreach over blocks becomes a plain
-// for loop; uniform/varying are stripped (one lane/block, no gang), and the
-// ISPC stdlib surface is provided by ispc_compat.h. Encodes one 4x4 BC7 block
-// per iteration. Logic/math and the public API are preserved verbatim.
+// File: basisu_bc7e_scalar.cpp
+// Copyright (C) 2019-2026 Binomial LLC. All Rights Reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// bc7e_scalar.cpp - Portable C++17 port of bc7e.ispc (auto-derived, then
+// hand-fixed), with optional bit-exact SSE 4.1 / WASM SIMD128, AVX2, and
+// ARM64 NEON acceleration (see bc7e_simd_backend in basisu_bc7e_scalar.h;
+// honors basisu_encoder_init()'s SIMD toggle and CPUID). Encodes one 4x4 BC7
+// block per iteration without requiring the ISPC compiler; logic/math and the
+// public API are preserved verbatim.
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#elif defined(_MSC_VER)
+#pragma fp_contract(off)
+#elif defined(__GNUC__)
+#pragma GCC optimize("fp-contract=off")
+#endif
+
 #include "basisu_bc7e_scalar.h"
+#include "basisu_bc7e_scalar_simd.h"
+#include "basisu_astc_ldr_gencode_cpuid.h"
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>   // memset, memcpy
 #include <cassert>
 #include <cmath>
 #include <cstdio>
 
-// --- ISPC compatibility shim (formerly ispc_compat.h, inlined here so this .cpp
-// --- plus basisu_bc7e_scalar.h are fully self-contained). Supplies the small ISPC
-// --- stdlib surface the de-SIMD'd code uses, the base integer type aliases, and
-// --- the coherent control-flow keyword macros. Kept in the .cpp (not the public
-// --- header) so these global templates/macros don't leak into the rest of the project.
+#if BASISU_BC7E_HAS_SSE41
+#include <smmintrin.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+#endif
+
+#if BASISU_BC7E_HAS_NEON
+#if defined(_MSC_VER) && defined(_M_ARM64) && !defined(__clang__)
+#include <arm64_neon.h>
+#else
+#include <arm_neon.h>
+#endif
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+#endif
+
+// Forward-declare lightweight encoder SIMD globals (matching encoder/basisu_resampler_fast.cpp)
+// instead of #including basisu_enc.h, avoiding collisions with the ISPC shim's global min/max/clamp/int8.
+namespace basisu
+{
+	extern bool g_library_initialized;
+	extern bool g_use_simd_if_available;
+	extern bool g_cpu_supports_sse41;
+	extern bool g_cpu_supports_avx2;
+} // namespace basisu
+
+#if BASISU_BC7E_HAS_SSE41 || BASISU_BC7E_HAS_NEON
+namespace bc7e_scalar
+{
+namespace simd_detail
+{
+#include "basisu_bc7e_scalar_simd_tables.inl"
+} // namespace simd_detail
+} // namespace bc7e_scalar
+#endif
+
+#if BASISU_BC7E_HAS_SSE41
+#define BASISU_BC7E_SIMD_INSTANTIATE_SSE41 1
+#include "basisu_bc7e_scalar_simd_kernels.inl"
+#undef BASISU_BC7E_SIMD_INSTANTIATE_SSE41
+#endif
+
+#if BASISU_BC7E_HAS_NEON
+#define BASISU_BC7E_SIMD_INSTANTIATE_NEON 1
+#include "basisu_bc7e_scalar_simd_kernels.inl"
+#undef BASISU_BC7E_SIMD_INSTANTIATE_NEON
+#endif
+
+// --- ISPC compatibility shim (formerly ispc_compat.h, inlined here to keep global
+// --- ISPC templates/macros private to this TU rather than leaking into the public header).
+// --- Supplies the small ISPC stdlib surface the de-SIMD'd code uses, the base integer
+// --- type aliases, and the coherent control-flow keyword macros.
 
 // ISPC base integer type aliases (the fixed-width *_t names come from <cstdint>).
 typedef int8_t  int8;
@@ -49,13 +126,173 @@ template <class T> static inline bool all(T v) { return (bool)v; }
 template <class T> static inline bool any(T v) { return (bool)v; }
 template <class T> static inline bool none(T v) { return !(bool)v; }
 template <class T> static inline T abs(T v) { return v < 0 ? -v : v; }
-// floor()/sqrt() on floats resolve to the global float overloads <cmath> provides under MSVC.
+// Use explicit sqrtf()/floorf() for float math so Linux libstdc++ matches MSVC/libc++ bit-for-bit.
 
 namespace bc7e_scalar {
 
-// TEMP debug checkpoint (single-threaded runs only). Prints the source line so
-// the last value before a crash pinpoints the failing statement. Remove once verified.
-#define HERE() do { fprintf(stderr, "L%d\n", __LINE__); fflush(stderr); } while(0)
+// Lock-free cached hardware ISA capability bitmask (bit 0 = probed, bit 1 = SSE4.1, bit 2 = AVX2, bit 3 = NEON).
+// Avoids std::call_once (incompatible with -fno-exceptions / _HAS_EXCEPTIONS=0) and magic-static locks.
+static std::atomic<uint32_t> g_bc7e_hw_caps_mask(0);
+static std::atomic<uint32_t> g_bc7e_simd_override((uint32_t)bc7e_simd_backend::cAuto);
+static std::atomic<bool> g_bc7e_dispatch_counters_enabled(false);
+
+static std::atomic<uint64_t> g_disp_k1_scalar(0);
+static std::atomic<uint64_t> g_disp_k1_sse41(0);
+static std::atomic<uint64_t> g_disp_k1_avx2(0);
+static std::atomic<uint64_t> g_disp_k1_neon(0);
+static std::atomic<uint64_t> g_disp_k2_scalar(0);
+static std::atomic<uint64_t> g_disp_k2_sse41(0);
+static std::atomic<uint64_t> g_disp_k2_avx2(0);
+static std::atomic<uint64_t> g_disp_k2_neon(0);
+static std::atomic<uint64_t> g_disp_k3_scalar(0);
+static std::atomic<uint64_t> g_disp_k3_sse41(0);
+static std::atomic<uint64_t> g_disp_k3_neon(0);
+
+static inline void bc7e_inc_disp(std::atomic<uint64_t>& counter)
+{
+	if (g_bc7e_dispatch_counters_enabled.load(std::memory_order_relaxed))
+		counter.fetch_add(1, std::memory_order_relaxed);
+}
+
+static inline uint32_t bc7e_get_hw_caps_mask()
+{
+	uint32_t mask = g_bc7e_hw_caps_mask.load(std::memory_order_relaxed);
+	if (mask != 0)
+		return mask;
+
+	basisu::astcg::cpu_caps caps;
+	basisu::astcg::detect_cpu_caps(caps);
+	uint32_t probed = 1u;
+#if BASISU_BC7E_HAS_SSE41
+	if (caps.m_has_sse41)
+		probed |= 2u;
+#endif
+#if BASISU_BC7E_HAS_AVX2
+	if (caps.m_has_avx2)
+		probed |= 4u;
+#endif
+#if BASISU_BC7E_HAS_NEON
+	if (caps.m_has_neon)
+		probed |= 8u;
+#endif
+	g_bc7e_hw_caps_mask.store(probed, std::memory_order_relaxed);
+	return probed;
+}
+
+const char* bc7e_simd_backend_name(bc7e_simd_backend backend)
+{
+	switch (backend)
+	{
+		case bc7e_simd_backend::cAuto:   return "Auto";
+		case bc7e_simd_backend::cScalar: return "Scalar";
+		case bc7e_simd_backend::cSSE41:
+#if defined(__EMSCRIPTEN__) && defined(__wasm_simd128__)
+			return "WASM SIMD";
+#else
+			return "SSE4.1";
+#endif
+		case bc7e_simd_backend::cAVX2:   return "AVX2";
+		case bc7e_simd_backend::cNEON:   return "NEON";
+		default:                         return "Unknown";
+	}
+}
+
+bool bc7e_is_simd_backend_available(bc7e_simd_backend backend)
+{
+	const uint32_t mask = bc7e_get_hw_caps_mask();
+	switch (backend)
+	{
+		case bc7e_simd_backend::cAuto:
+		case bc7e_simd_backend::cScalar:
+			return true;
+		case bc7e_simd_backend::cSSE41:
+			return (mask & 2u) != 0;
+		case bc7e_simd_backend::cAVX2:
+			return (mask & 4u) != 0;
+		case bc7e_simd_backend::cNEON:
+			return (mask & 8u) != 0;
+		default:
+			return false;
+	}
+}
+
+bc7e_simd_backend bc7e_get_active_simd_backend()
+{
+	const bc7e_simd_backend ovr = (bc7e_simd_backend)g_bc7e_simd_override.load(std::memory_order_relaxed);
+	if (ovr != bc7e_simd_backend::cAuto)
+		return bc7e_is_simd_backend_available(ovr) ? ovr : bc7e_simd_backend::cScalar;
+
+	if (!basisu::g_use_simd_if_available)
+		return bc7e_simd_backend::cScalar;
+
+	const uint32_t mask = bc7e_get_hw_caps_mask();
+#if BASISU_BC7E_HAS_AVX2
+	if ((mask & 4u) && (!basisu::g_library_initialized || (basisu::g_cpu_supports_sse41 && basisu::g_cpu_supports_avx2)))
+		return bc7e_simd_backend::cAVX2;
+#endif
+#if BASISU_BC7E_HAS_SSE41
+	if ((mask & 2u) && (!basisu::g_library_initialized || basisu::g_cpu_supports_sse41))
+		return bc7e_simd_backend::cSSE41;
+#endif
+#if BASISU_BC7E_HAS_NEON
+	if (mask & 8u)
+		return bc7e_simd_backend::cNEON;
+#endif
+	(void)mask;
+	return bc7e_simd_backend::cScalar;
+}
+
+void bc7e_set_simd_backend_override(bc7e_simd_backend backend)
+{
+	g_bc7e_simd_override.store((uint32_t)backend, std::memory_order_relaxed);
+}
+
+bc7e_simd_backend bc7e_get_simd_backend_override()
+{
+	return (bc7e_simd_backend)g_bc7e_simd_override.load(std::memory_order_relaxed);
+}
+
+void bc7e_set_simd_dispatch_counters_enabled(bool enabled)
+{
+	g_bc7e_dispatch_counters_enabled.store(enabled, std::memory_order_relaxed);
+}
+
+bool bc7e_get_simd_dispatch_counters_enabled()
+{
+	return g_bc7e_dispatch_counters_enabled.load(std::memory_order_relaxed);
+}
+
+bc7e_simd_dispatch_counters bc7e_get_simd_dispatch_counters()
+{
+	bc7e_simd_dispatch_counters c;
+	c.m_k1_scalar = g_disp_k1_scalar.load(std::memory_order_relaxed);
+	c.m_k1_sse41  = g_disp_k1_sse41.load(std::memory_order_relaxed);
+	c.m_k1_avx2   = g_disp_k1_avx2.load(std::memory_order_relaxed);
+	c.m_k1_neon   = g_disp_k1_neon.load(std::memory_order_relaxed);
+	c.m_k2_scalar = g_disp_k2_scalar.load(std::memory_order_relaxed);
+	c.m_k2_sse41  = g_disp_k2_sse41.load(std::memory_order_relaxed);
+	c.m_k2_avx2   = g_disp_k2_avx2.load(std::memory_order_relaxed);
+	c.m_k2_neon   = g_disp_k2_neon.load(std::memory_order_relaxed);
+	c.m_k3_scalar = g_disp_k3_scalar.load(std::memory_order_relaxed);
+	c.m_k3_sse41  = g_disp_k3_sse41.load(std::memory_order_relaxed);
+	c.m_k3_neon   = g_disp_k3_neon.load(std::memory_order_relaxed);
+	return c;
+}
+
+void bc7e_reset_simd_dispatch_counters()
+{
+	g_disp_k1_scalar.store(0, std::memory_order_relaxed);
+	g_disp_k1_sse41.store(0, std::memory_order_relaxed);
+	g_disp_k1_avx2.store(0, std::memory_order_relaxed);
+	g_disp_k1_neon.store(0, std::memory_order_relaxed);
+	g_disp_k2_scalar.store(0, std::memory_order_relaxed);
+	g_disp_k2_sse41.store(0, std::memory_order_relaxed);
+	g_disp_k2_avx2.store(0, std::memory_order_relaxed);
+	g_disp_k2_neon.store(0, std::memory_order_relaxed);
+	g_disp_k3_scalar.store(0, std::memory_order_relaxed);
+	g_disp_k3_sse41.store(0, std::memory_order_relaxed);
+	g_disp_k3_neon.store(0, std::memory_order_relaxed);
+}
 
 // Tiny bias added to data-dependent denominators that can legitimately be zero
 // (flat blocks / flat channels -> zero endpoint deltas). The original SIMD code
@@ -140,6 +377,8 @@ struct color_quad_i
 {
 	int32_t m_c[4];
 };
+static_assert(sizeof(color_quad_i) == 4 * sizeof(int32_t), "color_quad_i must be tightly packed 4x int32_t");
+static_assert(offsetof(color_quad_i, m_c) == 0, "color_quad_i::m_c must be at offset 0");
 
 struct color_quad_f
 {
@@ -275,7 +514,7 @@ static inline  vec4F *vec4F_normalize_in_place( vec4F *  pV)
 				
 	if (s != 0.0f)
 	{
-		s = 1.0f / sqrt(s);
+		s = 1.0f / sqrtf(s);
 
 		pV->m_c[0] *= s;
 		pV->m_c[1] *= s;
@@ -392,265 +631,229 @@ const  uint32_t BC7E_MODE_5_OPTIMAL_INDEX = 1;
 static  endpoint_err g_bc7_mode_0_optimal_endpoints[256][2][2]; // [c][hp][lp]
 const  uint32_t BC7E_MODE_0_OPTIMAL_INDEX = 2;
 
-static  bool g_codec_initialized;
+static std::atomic<bool> g_codec_initialized(false);
+
+// Pure-scalar O(L*H + 256) optimal single-color endpoint table builder.
+// Bitwise-exact match to ascending `for (l) for (h) if (err < best.m_error)` where
+//   k = (pLow_vals[l] * (64 - weight) + pHigh_vals[h] * weight + 32) >> 6,
+//   err = (k - c)^2, ties broken by lexicographically smallest (l, h).
+static void build_optimal_endpoint_table(
+	endpoint_err out[256],
+	uint32_t num_l, const uint32_t* pLow_vals,
+	uint32_t num_h, const uint32_t* pHigh_vals,
+	uint32_t weight)
+{
+	assert((num_l > 0) && (num_l <= 128) && (num_h > 0) && (num_h <= 128));
+	assert(weight <= 64);
+
+	uint32_t high_w[128];
+	for (uint32_t h = 0; h < num_h; h++)
+		high_w[h] = pHigh_vals[h] * weight;
+
+	// Descending (l, h) scan makes the final unconditional write to first_lh[k]
+	// the exact lexicographically smallest (l << 8) | h that produces interpolated value k.
+	const uint16_t UNREACHABLE = 0xFFFF;
+	uint16_t first_lh[256];
+	for (uint32_t k = 0; k < 256; k++)
+		first_lh[k] = UNREACHABLE;
+
+	const uint32_t inv_weight = 64 - weight;
+	for (int l = (int)num_l - 1; l >= 0; l--)
+	{
+		const uint32_t base = pLow_vals[l] * inv_weight + 32;
+		const uint16_t l_hi = (uint16_t)(l << 8);
+		for (int h = (int)num_h - 1; h >= 0; h--)
+		{
+			const uint32_t k = (base + high_w[h]) >> 6;
+			assert(k < 256);
+			first_lh[k] = (uint16_t)(l_hi | (uint16_t)h);
+		}
+	}
+
+	// Pass 1 (forward): nearest reachable k <= c
+	int nearest_le[256];
+	int last = -1;
+	for (int c = 0; c < 256; c++)
+	{
+		if (first_lh[c] != UNREACHABLE)
+			last = c;
+		nearest_le[c] = last;
+	}
+
+	// Pass 2 (backward): nearest reachable k >= c, then choose closer of (kl, kr),
+	// breaking exact distance ties by lexicographically smallest (l, h).
+	int next = -1;
+	for (int c = 255; c >= 0; c--)
+	{
+		if (first_lh[c] != UNREACHABLE)
+			next = c;
+
+		const int kl = nearest_le[c];
+		const int kr = next;
+		int kb, d;
+		if (kl == kr)
+		{
+			assert(kl == c);
+			kb = c;
+			d = 0;
+		}
+		else if (kl < 0)
+		{
+			assert(kr >= 0);
+			kb = kr;
+			d = kr - c;
+		}
+		else if (kr < 0)
+		{
+			kb = kl;
+			d = c - kl;
+		}
+		else
+		{
+			const int dl = c - kl;
+			const int dr = kr - c;
+			if ((dl < dr) || ((dl == dr) && (first_lh[kl] < first_lh[kr])))
+			{
+				kb = kl;
+				d = dl;
+			}
+			else
+			{
+				kb = kr;
+				d = dr;
+			}
+		}
+
+		const uint16_t lh = first_lh[kb];
+		out[c].m_error = safe_cast_uint16(d * d);
+		out[c].m_lo = (uint8_t)(lh >> 8);
+		out[c].m_hi = (uint8_t)(lh & 0xFF);
+	}
+}
 
  void bc7e_compress_block_init()
 {
-	if (g_codec_initialized)
+	if (g_codec_initialized.load(std::memory_order_acquire))
 		return;
 
-	// Mode 0: 444.1
-	for ( int c = 0; c < 256; c++)
+	endpoint_err tmp[256];
+
+	// Mode 0: 444.1 (4-bit endpoint + 1-bit p-bit -> 5-bit expanded to 8-bit)
 	{
-		for ( uint32_t hp = 0; hp < 2; hp++)
+		uint32_t vals[2][16];
+		for (uint32_t p = 0; p < 2; p++)
 		{
-			for ( uint32_t lp = 0; lp < 2; lp++)
+			for (uint32_t x = 0; x < 16; x++)
 			{
-				 endpoint_err best;
-				best.m_error = safe_cast_uint16(UINT16_MAX);
+				uint32_t v = ((x << 1) | p) << 3;
+				vals[p][x] = v | (v >> 5);
+			}
+		}
+		const uint32_t w = g_bc7_weights3[BC7E_MODE_0_OPTIMAL_INDEX];
+		for (uint32_t hp = 0; hp < 2; hp++)
+		{
+			for (uint32_t lp = 0; lp < 2; lp++)
+			{
+				build_optimal_endpoint_table(tmp, 16, vals[lp], 16, vals[hp], w);
+				for (uint32_t c = 0; c < 256; c++)
+					g_bc7_mode_0_optimal_endpoints[c][hp][lp] = tmp[c];
+			}
+		}
+	}
 
-				for ( uint32_t l = 0; l < 16; l++)
-				{
-					 uint32_t low = ((l << 1) | lp) << 3;
-					low |= (low >> 5);
-
-					for ( uint32_t h = 0; h < 16; h++)
-					{
-						 uint32_t high = ((h << 1) | hp) << 3;
-						high |= (high >> 5);
-
-						const  int k = (low * (64 - g_bc7_weights3[BC7E_MODE_0_OPTIMAL_INDEX]) + high * g_bc7_weights3[BC7E_MODE_0_OPTIMAL_INDEX] + 32) >> 6;
-
-						const  int err = (k - c) * (k - c);
-						if (err < best.m_error)
-						{
-							best.m_error = safe_cast_uint16(err);
-							best.m_lo = (uint8_t)l;
-							best.m_hi = (uint8_t)h;
-						}
-					} // h
-				} // l
-
-				g_bc7_mode_0_optimal_endpoints[c][hp][lp] = best;
-			} // lp
-		} // hp
-	} // c
-
-	// Mode 1: 666.1
-	for ( int c = 0; c < 256; c++)
+	// Mode 1: 666.1 (6-bit endpoint + shared 1-bit p-bit -> 7-bit expanded to 8-bit)
 	{
-		for ( uint32_t lp = 0; lp < 2; lp++)
+		uint32_t vals[2][64];
+		for (uint32_t lp = 0; lp < 2; lp++)
 		{
-			 endpoint_err best;
-			best.m_error = safe_cast_uint16(UINT16_MAX);
-
-			for ( uint32_t l = 0; l < 64; l++)
+			for (uint32_t x = 0; x < 64; x++)
 			{
-				 uint32_t low = ((l << 1) | lp) << 1;
-				low |= (low >> 7);
+				uint32_t v = ((x << 1) | lp) << 1;
+				vals[lp][x] = v | (v >> 7);
+			}
+		}
+		const uint32_t w = g_bc7_weights3[BC7E_MODE_1_OPTIMAL_INDEX];
+		for (uint32_t lp = 0; lp < 2; lp++)
+		{
+			build_optimal_endpoint_table(tmp, 64, vals[lp], 64, vals[lp], w);
+			for (uint32_t c = 0; c < 256; c++)
+				g_bc7_mode_1_optimal_endpoints[c][lp] = tmp[c];
+		}
+	}
 
-				for ( uint32_t h = 0; h < 64; h++)
-				{
-					 uint32_t high = ((h << 1) | lp) << 1;
-					high |= (high >> 7);
-
-					const  int k = (low * (64 - g_bc7_weights3[BC7E_MODE_1_OPTIMAL_INDEX]) + high * g_bc7_weights3[BC7E_MODE_1_OPTIMAL_INDEX] + 32) >> 6;
-
-					const  int err = (k - c) * (k - c);
-					if (err < best.m_error)
-					{
-						best.m_error = safe_cast_uint16(err);
-						best.m_lo = (uint8_t)l;
-						best.m_hi = (uint8_t)h;
-					}
-				} // h
-			} // l
-
-			g_bc7_mode_1_optimal_endpoints[c][lp] = best;
-		} // lp
-	} // c
-
-	// Mode 6: 777.1 4-bit indices
-	for ( int c = 0; c < 256; c++)
+	// Mode 6: 777.1 4-bit indices (7-bit endpoint + 1-bit p-bit -> 8-bit)
 	{
-		for ( uint32_t hp = 0; hp < 2; hp++)
+		uint32_t vals[2][128];
+		for (uint32_t p = 0; p < 2; p++)
+			for (uint32_t x = 0; x < 128; x++)
+				vals[p][x] = (x << 1) | p;
+
+		const uint32_t w = g_bc7_weights4[BC7E_MODE_6_OPTIMAL_INDEX];
+		for (uint32_t hp = 0; hp < 2; hp++)
 		{
-			for ( uint32_t lp = 0; lp < 2; lp++)
+			for (uint32_t lp = 0; lp < 2; lp++)
 			{
-				 endpoint_err best;
-				best.m_error = safe_cast_uint16(UINT16_MAX);
+				build_optimal_endpoint_table(tmp, 128, vals[lp], 128, vals[hp], w);
+				for (uint32_t c = 0; c < 256; c++)
+					g_bc7_mode_6_optimal_endpoints[c][hp][lp] = tmp[c];
+			}
+		}
+	}
 
-				for ( uint32_t l = 0; l < 128; l++)
-				{
-					 uint32_t low = (l << 1) | lp;
-				
-					for ( uint32_t h = 0; h < 128; h++)
-					{
-						 uint32_t high = (h << 1) | hp;
-					
-						const  int k = (low * (64 - g_bc7_weights4[BC7E_MODE_6_OPTIMAL_INDEX]) + high * g_bc7_weights4[BC7E_MODE_6_OPTIMAL_INDEX] + 32) >> 6;
-
-						const  int err = (k - c) * (k - c);
-						if (err < best.m_error)
-						{
-							best.m_error = safe_cast_uint16(err);
-							best.m_lo = (uint8_t)l;
-							best.m_hi = (uint8_t)h;
-						}
-					} // h
-				} // l
-
-				g_bc7_mode_6_optimal_endpoints[c][hp][lp] = best;
-			} // lp
-		} // hp
-	} // c
-
-	// Mode 5: 777 2-bit indices
-	for ( int c = 0; c < 256; c++)
+	// Mode 5: 777 2-bit indices (7-bit endpoint expanded to 8-bit)
 	{
-		 endpoint_err best;
-		best.m_error = safe_cast_uint16(UINT16_MAX);
-		best.m_lo = 0;
-		best.m_hi = 0;
-
-		for ( uint32_t l = 0; l < 128; l++)
+		uint32_t vals[128];
+		for (uint32_t x = 0; x < 128; x++)
 		{
-			 uint32_t low = l << 1;
-			low |= (low >> 7);
+			uint32_t v = x << 1;
+			vals[x] = v | (v >> 7);
+		}
+		build_optimal_endpoint_table(tmp, 128, vals, 128, vals, g_bc7_weights2[BC7E_MODE_5_OPTIMAL_INDEX]);
+		for (uint32_t c = 0; c < 256; c++)
+			g_bc7_mode_5_optimal_endpoints[c] = (uint32_t)tmp[c].m_lo | (((uint32_t)tmp[c].m_hi) << 8);
+	}
 
-			for ( uint32_t h = 0; h < 128; h++)
-			{
-				 uint32_t high = h << 1;
-				high |= (high >> 7);
-
-				const  int k = (low * (64 - g_bc7_weights2[BC7E_MODE_5_OPTIMAL_INDEX]) + high * g_bc7_weights2[BC7E_MODE_5_OPTIMAL_INDEX] + 32) >> 6;
-
-				const  int err = (k - c) * (k - c);
-				if (err < best.m_error)
-				{
-					best.m_error = safe_cast_uint16(err);
-					best.m_lo = (uint8_t)l;
-					best.m_hi = (uint8_t)h;
-				}
-			} // h
-		} // l
-
-		g_bc7_mode_5_optimal_endpoints[c] = (uint32_t)best.m_lo | (((uint32_t)best.m_hi) << 8);
-
-	} // c
-
-
-	//Mode 4: 555 3-bit indices
-	for ( int c = 0; c < 256; c++)
+	// Mode 4: 555 3-bit and 2-bit indices (5-bit endpoint expanded to 8-bit)
 	{
-		 endpoint_err best;
-		best.m_error = safe_cast_uint16(UINT16_MAX);
-		best.m_lo = 0;
-		best.m_hi = 0;
-
-		for ( uint32_t l = 0; l < 32; l++)
+		uint32_t vals[32];
+		for (uint32_t x = 0; x < 32; x++)
 		{
-			 uint32_t low = l << 3;
-			low |= (low >> 5);
+			uint32_t v = x << 3;
+			vals[x] = v | (v >> 5);
+		}
+		build_optimal_endpoint_table(tmp, 32, vals, 32, vals, g_bc7_weights3[BC7E_MODE_4_OPTIMAL_INDEX3]);
+		for (uint32_t c = 0; c < 256; c++)
+			g_bc7_mode_4_optimal_endpoints3[c] = (uint32_t)tmp[c].m_lo | (((uint32_t)tmp[c].m_hi) << 8);
 
-			for ( uint32_t h = 0; h < 32; h++)
-			{
-				 uint32_t high = h << 3;
-				high |= (high >> 5);
+		build_optimal_endpoint_table(tmp, 32, vals, 32, vals, g_bc7_weights2[BC7E_MODE_4_OPTIMAL_INDEX2]);
+		for (uint32_t c = 0; c < 256; c++)
+			g_bc7_mode_4_optimal_endpoints2[c] = (uint32_t)tmp[c].m_lo | (((uint32_t)tmp[c].m_hi) << 8);
+	}
 
-				const  int k = (low * (64 - g_bc7_weights3[BC7E_MODE_4_OPTIMAL_INDEX3]) + high * g_bc7_weights3[BC7E_MODE_4_OPTIMAL_INDEX3] + 32) >> 6;
-
-				const  int err = (k - c) * (k - c);
-				if (err < best.m_error)
-				{
-					best.m_error = safe_cast_uint16(err);
-					best.m_lo = (uint8_t)l;
-					best.m_hi = (uint8_t)h;
-				}
-			} // h
-		} // l
-
-		g_bc7_mode_4_optimal_endpoints3[c] = (uint32_t)best.m_lo | (((uint32_t)best.m_hi) << 8);
-
-	} // c
-	
-	// Mode 4: 555 2-bit indices
-	for ( int c = 0; c < 256; c++)
+	// Mode 7: 555.1 2-bit indices (5-bit endpoint + 1-bit p-bit -> 6-bit expanded to 8-bit)
 	{
-		 endpoint_err best;
-		best.m_error = safe_cast_uint16(UINT16_MAX);
-		best.m_lo = 0;
-		best.m_hi = 0;
-
-		for ( uint32_t l = 0; l < 32; l++)
+		uint32_t vals[2][32];
+		for (uint32_t p = 0; p < 2; p++)
 		{
-			 uint32_t low = l << 3;
-			low |= (low >> 5);
-
-			for ( uint32_t h = 0; h < 32; h++)
+			for (uint32_t x = 0; x < 32; x++)
 			{
-				 uint32_t high = h << 3;
-				high |= (high >> 5);
-
-				const  int k = (low * (64 - g_bc7_weights2[BC7E_MODE_4_OPTIMAL_INDEX2]) + high * g_bc7_weights2[BC7E_MODE_4_OPTIMAL_INDEX2] + 32) >> 6;
-
-				const  int err = (k - c) * (k - c);
-				if (err < best.m_error)
-				{
-					best.m_error = safe_cast_uint16(err);
-					best.m_lo = (uint8_t)l;
-					best.m_hi = (uint8_t)h;
-				}
-			} // h
-		} // l
-
-		g_bc7_mode_4_optimal_endpoints2[c] = (uint32_t)best.m_lo | (((uint32_t)best.m_hi) << 8);
-
-	} // c
-
-	// Mode 7: 555.1 2-bit indices 
-	for ( int c = 0; c < 256; c++)
-	{
-		 endpoint_err best;
-		best.m_error = safe_cast_uint16(UINT16_MAX);
-		best.m_lo = 0;
-		best.m_hi = 0;
-
-		for ( uint32_t hp = 0; hp < 2; hp++)
+				uint32_t v = ((x << 1) | p) << 2;
+				vals[p][x] = v | (v >> 6);
+			}
+		}
+		const uint32_t w = g_bc7_weights2[BC7E_MODE_7_OPTIMAL_INDEX];
+		for (uint32_t hp = 0; hp < 2; hp++)
 		{
-			for ( uint32_t lp = 0; lp < 2; lp++)	
+			for (uint32_t lp = 0; lp < 2; lp++)
 			{
-				for ( uint32_t l = 0; l < 32; l++)
-				{
-					 uint32_t low = ((l << 1) | lp) << 2;
-					low |= (low >> 6);
+				build_optimal_endpoint_table(tmp, 32, vals[lp], 32, vals[hp], w);
+				for (uint32_t c = 0; c < 256; c++)
+					g_bc7_mode_7_optimal_endpoints[c][hp][lp] = tmp[c];
+			}
+		}
+	}
 
-					for ( uint32_t h = 0; h < 32; h++)
-					{
-						 uint32_t high = ((h << 1) | hp) << 2;
-						high |= (high >> 6);
-
-						const  int k = (low * (64 - g_bc7_weights2[BC7E_MODE_7_OPTIMAL_INDEX]) + high * g_bc7_weights2[BC7E_MODE_7_OPTIMAL_INDEX] + 32) >> 6;
-
-						const  int err = (k - c) * (k - c);
-						if (err < best.m_error)
-						{
-							best.m_error = safe_cast_uint16(err);
-							best.m_lo = (uint8_t)l;
-							best.m_hi = (uint8_t)h;
-						}
-					} // h
-				} // l
-
-				g_bc7_mode_7_optimal_endpoints[c][hp][lp] = best;
-			
-			} // hp
-
-		} // lp
-
-	} // c
-
-	g_codec_initialized = true;
+	g_codec_initialized.store(true, std::memory_order_release);
 }
 
 static void compute_least_squares_endpoints_rgba(uint32_t N, const  int * pSelectors, const  vec4F * pSelector_weights,  vec4F * pXl,  vec4F * pXh, const  color_quad_i *  pColors)
@@ -695,6 +898,8 @@ static void compute_least_squares_endpoints_rgba(uint32_t N, const  int * pSelec
 	iz10 = -z10 * det;
 	iz11 = z00 * det;
 
+	// TODO: pXl and pXh are reversed here (z00=sum(w^2), q00=sum(w*c), so iz00*q00+iz01*q10 solves for Xh/w=1 and iz10*q00+iz11*q10 solves for Xl/w=0).
+	// Masked in bc7e_scalar because evaluate_solution() re-selects selectors against symmetric weights; left unchanged for now to avoid perturbing output.
 	pXl->m_c[0] = (float)(iz00 * q00_r + iz01 * q10_r); pXh->m_c[0] = (float)(iz10 * q00_r + iz11 * q10_r);
 	pXl->m_c[1] = (float)(iz00 * q00_g + iz01 * q10_g); pXh->m_c[1] = (float)(iz10 * q00_g + iz11 * q10_g);
 	pXl->m_c[2] = (float)(iz00 * q00_b + iz01 * q10_b); pXh->m_c[2] = (float)(iz10 * q00_b + iz11 * q10_b);
@@ -739,6 +944,8 @@ static void compute_least_squares_endpoints_rgb(uint32_t N, const  int * pSelect
 	iz10 = -z10 * det;
 	iz11 = z00 * det;
 
+	// TODO: pXl and pXh are reversed here (z00=sum(w^2), q00=sum(w*c), so iz00*q00+iz01*q10 solves for Xh/w=1 and iz10*q00+iz11*q10 solves for Xl/w=0).
+	// Masked in bc7e_scalar because evaluate_solution() re-selects selectors against symmetric weights; left unchanged for now to avoid perturbing output.
 	pXl->m_c[0] = (float)(iz00 * q00_r + iz01 * q10_r); pXh->m_c[0] = (float)(iz10 * q00_r + iz11 * q10_r);
 	pXl->m_c[1] = (float)(iz00 * q00_g + iz01 * q10_g); pXh->m_c[1] = (float)(iz10 * q00_g + iz11 * q10_g);
 	pXl->m_c[2] = (float)(iz00 * q00_b + iz01 * q10_b); pXh->m_c[2] = (float)(iz10 * q00_b + iz11 * q10_b);
@@ -776,6 +983,7 @@ static void compute_least_squares_endpoints_a(uint32_t N, const  int * pSelector
 	iz10 = -z10 * det;
 	iz11 = z00 * det;
 
+	// TODO: pXl and pXh are reversed here (see compute_least_squares_endpoints_rgba() above).
 	*pXl = (float)(iz00 * q00_a + iz01 * q10_a); *pXh = (float)(iz10 * q00_a + iz11 * q10_a);
 }
 
@@ -790,6 +998,10 @@ struct color_cell_compressor_params
 	 bool m_has_pbits;
 	 bool m_endpoints_share_pbit;
 	 bool m_perceptual;
+	 // Exact opaque alpha (bc7e_compress_block_params::m_opaque_settings.m_exact_opaque_alpha): only set
+	 // around the opaque mode 6 search. Restricts both endpoints' p-bits to 1, so the opaque block's alpha
+	 // endpoints (127) decode to (127 << 1) | 1 = 255 instead of possibly 254.
+	 bool m_force_pbits_1;
 };
 
 static inline void color_cell_compressor_params_clear( color_cell_compressor_params * p)
@@ -806,6 +1018,7 @@ static inline void color_cell_compressor_params_clear( color_cell_compressor_par
 	p->m_has_alpha = false;
 	p->m_has_pbits = false;
 	p->m_endpoints_share_pbit = false;
+	p->m_force_pbits_1 = false;
 }
 
 struct color_cell_compressor_results
@@ -1067,7 +1280,8 @@ static uint64_t pack_mode6_to_one_color(const  color_cell_compressor_params * pP
 	uint32_t best_err = UINT_MAX;
 	uint32_t best_p = 0;
 
-	for ( uint32_t p = 0; p < 4; p++)
+	// Exact opaque alpha: only p-bits (1, 1), so A = 255 decodes as 255.
+	for ( uint32_t p = pParams->m_force_pbits_1 ? 3 : 0; p < 4; p++)
 	{
 		 uint32_t hi_p = p >> 1;
 		 uint32_t lo_p = p & 1;
@@ -1156,8 +1370,11 @@ static uint64_t pack_mode7_to_one_color(const  color_cell_compressor_params * pP
 	
 	for ( uint32_t i = 0; i < 4; i++)
 	{
-		uint32_t low = (pResults->m_low_endpoint.m_c[i] << 1) | pResults->m_pbits[0];
-		uint32_t high = (pResults->m_high_endpoint.m_c[i] << 1) | pResults->m_pbits[1];
+		uint32_t low = ((pResults->m_low_endpoint.m_c[i] << 1) | pResults->m_pbits[0]) << 2;
+		low |= (low >> 6);
+
+		uint32_t high = ((pResults->m_high_endpoint.m_c[i] << 1) | pResults->m_pbits[1]) << 2;
+		high |= (high >> 6);
 		
 		p.m_c[i] = (low * (64 - g_bc7_weights2[BC7E_MODE_7_OPTIMAL_INDEX]) + high * g_bc7_weights2[BC7E_MODE_7_OPTIMAL_INDEX] + 32) >> 6;
 	}
@@ -1171,9 +1388,240 @@ static uint64_t pack_mode7_to_one_color(const  color_cell_compressor_params * pP
 	return total_err;
 }
 
+#if BASISU_BC7E_HAS_SSE41 || BASISU_BC7E_HAS_NEON
+static uint64_t evaluate_solution_simd(bc7e_simd_backend backend, const color_quad_i* pLow, const color_quad_i* pHigh, const uint32_t* pbits,
+	const color_cell_compressor_params* pParams, color_cell_compressor_results* pResults, uint32_t num_pixels, const color_quad_i* pPixels)
+{
+	color_quad_i quantMinColor = *pLow;
+	color_quad_i quantMaxColor = *pHigh;
+
+	if (pParams->m_has_pbits)
+	{
+		uint32_t minPBit, maxPBit;
+		if (pParams->m_endpoints_share_pbit)
+			maxPBit = minPBit = pbits[0];
+		else
+		{
+			minPBit = pbits[0];
+			maxPBit = pbits[1];
+		}
+
+		quantMinColor.m_c[0] = (pLow->m_c[0] << 1) | minPBit;
+		quantMinColor.m_c[1] = (pLow->m_c[1] << 1) | minPBit;
+		quantMinColor.m_c[2] = (pLow->m_c[2] << 1) | minPBit;
+		quantMinColor.m_c[3] = (pLow->m_c[3] << 1) | minPBit;
+
+		quantMaxColor.m_c[0] = (pHigh->m_c[0] << 1) | maxPBit;
+		quantMaxColor.m_c[1] = (pHigh->m_c[1] << 1) | maxPBit;
+		quantMaxColor.m_c[2] = (pHigh->m_c[2] << 1) | maxPBit;
+		quantMaxColor.m_c[3] = (pHigh->m_c[3] << 1) | maxPBit;
+	}
+
+	const color_quad_i actualMinColor = scale_color(&quantMinColor, pParams);
+	const color_quad_i actualMaxColor = scale_color(&quantMaxColor, pParams);
+
+	const uint32_t N = pParams->m_num_selector_weights;
+	assert((N == 4) || (N == 8) || (N == 16));
+	const bool has_alpha = pParams->m_has_alpha;
+
+	alignas(32) float wcR[16] = {}, wcG[16] = {}, wcB[16] = {}, wcA[16] = {};
+	alignas(16) uint8_t wcR_u8[16] = {}, wcG_u8[16] = {}, wcB_u8[16] = {}, wcA_u8[16] = {};
+
+	const int r0 = actualMinColor.m_c[0], g0 = actualMinColor.m_c[1], b0 = actualMinColor.m_c[2], a0 = actualMinColor.m_c[3];
+	const int r1 = actualMaxColor.m_c[0], g1 = actualMaxColor.m_c[1], b1 = actualMaxColor.m_c[2], a1 = actualMaxColor.m_c[3];
+	const uint32_t* pW = pParams->m_pSelector_weights;
+
+	wcR_u8[0] = (uint8_t)r0; wcG_u8[0] = (uint8_t)g0; wcB_u8[0] = (uint8_t)b0; wcA_u8[0] = (uint8_t)a0;
+	wcR[0] = (float)r0; wcG[0] = (float)g0; wcB[0] = (float)b0; wcA[0] = (float)a0;
+	wcR_u8[N - 1] = (uint8_t)r1; wcG_u8[N - 1] = (uint8_t)g1; wcB_u8[N - 1] = (uint8_t)b1; wcA_u8[N - 1] = (uint8_t)a1;
+	wcR[N - 1] = (float)r1; wcG[N - 1] = (float)g1; wcB[N - 1] = (float)b1; wcA[N - 1] = (float)a1;
+
+	for (uint32_t i = 1; i < N - 1; i++)
+	{
+		const int w1 = (int)pW[i], w0 = 64 - w1;
+		const int vr = (r0 * w0 + r1 * w1 + 32) >> 6;
+		const int vg = (g0 * w0 + g1 * w1 + 32) >> 6;
+		const int vb = (b0 * w0 + b1 * w1 + 32) >> 6;
+		wcR_u8[i] = (uint8_t)vr; wcG_u8[i] = (uint8_t)vg; wcB_u8[i] = (uint8_t)vb;
+		wcR[i] = (float)vr; wcG[i] = (float)vg; wcB[i] = (float)vb;
+		if (has_alpha)
+		{
+			const int va = (a0 * w0 + a1 * w1 + 32) >> 6;
+			wcA_u8[i] = (uint8_t)va;
+			wcA[i] = (float)va;
+		}
+	}
+
+	const float wr = (float)(pParams->m_weights[0]);
+	float wg = (float)(pParams->m_weights[1]);
+	float wb = (float)(pParams->m_weights[2]);
+	const float wa = (float)(pParams->m_weights[3]);
+	const int32_t* pPx = &pPixels[0].m_c[0];
+	float total_errf = 0.0f;
+
+	if (!pParams->m_perceptual)
+	{
+		if (N == 16)
+		{
+#if BASISU_BC7E_HAS_AVX2
+			if (backend == bc7e_simd_backend::cAVX2)
+			{
+				bc7e_inc_disp(g_disp_k2_avx2);
+				total_errf = simd_detail::k2_eval_linear_n16_avx2(num_pixels, pPx, has_alpha, wcR_u8, wcG_u8, wcB_u8, wcA_u8, wr, wg, wb, wa, pResults->m_pSelectors_temp);
+			}
+			else
+#endif
+#if BASISU_BC7E_HAS_SSE41
+			{
+				bc7e_inc_disp(g_disp_k2_sse41);
+				total_errf = simd_detail::k2_eval_linear_n16_sse41_impl(num_pixels, pPx, has_alpha, wcR_u8, wcG_u8, wcB_u8, wcA_u8, wr, wg, wb, wa, pResults->m_pSelectors_temp);
+			}
+#elif BASISU_BC7E_HAS_NEON
+			{
+				(void)backend;
+				bc7e_inc_disp(g_disp_k2_neon);
+				total_errf = simd_detail::k2_eval_linear_n16_neon_impl(num_pixels, pPx, has_alpha, wcR_u8, wcG_u8, wcB_u8, wcA_u8, wr, wg, wb, wa, pResults->m_pSelectors_temp);
+			}
+#endif
+		}
+		else if (N == 8)
+		{
+#if BASISU_BC7E_HAS_AVX2
+			if (backend == bc7e_simd_backend::cAVX2)
+			{
+				bc7e_inc_disp(g_disp_k2_avx2);
+				total_errf = simd_detail::k2_eval_linear_n8_avx2(num_pixels, pPx, has_alpha, wcR, wcG, wcB, wcA, wr, wg, wb, wa, pResults->m_pSelectors_temp);
+			}
+			else
+#endif
+#if BASISU_BC7E_HAS_SSE41
+			{
+				bc7e_inc_disp(g_disp_k2_sse41);
+				total_errf = simd_detail::k2_eval_linear_n8_impl<simd_detail::sse41_traits>(num_pixels, pPx, has_alpha, wcR, wcG, wcB, wcA, wr, wg, wb, wa, pResults->m_pSelectors_temp);
+			}
+#elif BASISU_BC7E_HAS_NEON
+			{
+				(void)backend;
+				bc7e_inc_disp(g_disp_k2_neon);
+				total_errf = simd_detail::k2_eval_linear_n8_impl<simd_detail::neon_traits>(num_pixels, pPx, has_alpha, wcR, wcG, wcB, wcA, wr, wg, wb, wa, pResults->m_pSelectors_temp);
+			}
+#endif
+		}
+		else // N == 4 (128-bit inline even under cAVX2; no 8-wide gain)
+		{
+#if BASISU_BC7E_HAS_SSE41
+			(void)backend;
+			bc7e_inc_disp(g_disp_k2_sse41);
+			total_errf = simd_detail::k2_eval_linear_n4_impl<simd_detail::sse41_traits>(num_pixels, pPx, has_alpha, wcR, wcG, wcB, wcA, wr, wg, wb, wa, pResults->m_pSelectors_temp);
+#elif BASISU_BC7E_HAS_NEON
+			(void)backend;
+			bc7e_inc_disp(g_disp_k2_neon);
+			total_errf = simd_detail::k2_eval_linear_n4_impl<simd_detail::neon_traits>(num_pixels, pPx, has_alpha, wcR, wcG, wcB, wcA, wr, wg, wb, wa, pResults->m_pSelectors_temp);
+#endif
+		}
+	}
+	else
+	{
+		wg *= pr_weight;
+		wb *= pb_weight;
+
+		alignas(32) float wcY[16] = {}, wcCr[16] = {}, wcCb[16] = {};
+		for (uint32_t i = 0; i < N; i++)
+		{
+			const float r = wcR[i], g = wcG[i], b = wcB[i];
+			const float y = r * .2126f + g * .7152f + b * .0722f;
+			wcY[i] = y;
+			wcCr[i] = r - y;
+			wcCb[i] = b - y;
+		}
+
+		if (N == 16)
+		{
+#if BASISU_BC7E_HAS_AVX2
+			if (backend == bc7e_simd_backend::cAVX2)
+			{
+				bc7e_inc_disp(g_disp_k2_avx2);
+				total_errf = simd_detail::k2_eval_perceptual_n16_avx2(num_pixels, pPx, has_alpha, wcY, wcCr, wcCb, wcA, wr, wg, wb, wa, pResults->m_pSelectors_temp);
+			}
+			else
+#endif
+#if BASISU_BC7E_HAS_SSE41
+			{
+				bc7e_inc_disp(g_disp_k2_sse41);
+				total_errf = simd_detail::k2_eval_perceptual_n16_impl<simd_detail::sse41_traits>(num_pixels, pPx, has_alpha, wcY, wcCr, wcCb, wcA, wr, wg, wb, wa, pResults->m_pSelectors_temp);
+			}
+#elif BASISU_BC7E_HAS_NEON
+			{
+				(void)backend;
+				bc7e_inc_disp(g_disp_k2_neon);
+				total_errf = simd_detail::k2_eval_perceptual_n16_impl<simd_detail::neon_traits>(num_pixels, pPx, has_alpha, wcY, wcCr, wcCb, wcA, wr, wg, wb, wa, pResults->m_pSelectors_temp);
+			}
+#endif
+		}
+		else if (N == 8)
+		{
+#if BASISU_BC7E_HAS_AVX2
+			if (backend == bc7e_simd_backend::cAVX2)
+			{
+				bc7e_inc_disp(g_disp_k2_avx2);
+				total_errf = simd_detail::k2_eval_perceptual_n8_avx2(num_pixels, pPx, has_alpha, wcY, wcCr, wcCb, wcA, wr, wg, wb, wa, pResults->m_pSelectors_temp);
+			}
+			else
+#endif
+#if BASISU_BC7E_HAS_SSE41
+			{
+				bc7e_inc_disp(g_disp_k2_sse41);
+				total_errf = simd_detail::k2_eval_perceptual_n8_impl<simd_detail::sse41_traits>(num_pixels, pPx, has_alpha, wcY, wcCr, wcCb, wcA, wr, wg, wb, wa, pResults->m_pSelectors_temp);
+			}
+#elif BASISU_BC7E_HAS_NEON
+			{
+				(void)backend;
+				bc7e_inc_disp(g_disp_k2_neon);
+				total_errf = simd_detail::k2_eval_perceptual_n8_impl<simd_detail::neon_traits>(num_pixels, pPx, has_alpha, wcY, wcCr, wcCb, wcA, wr, wg, wb, wa, pResults->m_pSelectors_temp);
+			}
+#endif
+		}
+		else // N == 4 (128-bit inline even under cAVX2; no 8-wide gain)
+		{
+#if BASISU_BC7E_HAS_SSE41
+			(void)backend;
+			bc7e_inc_disp(g_disp_k2_sse41);
+			total_errf = simd_detail::k2_eval_perceptual_n4_impl<simd_detail::sse41_traits>(num_pixels, pPx, has_alpha, wcY, wcCr, wcCb, wcA, wr, wg, wb, wa, pResults->m_pSelectors_temp);
+#elif BASISU_BC7E_HAS_NEON
+			(void)backend;
+			bc7e_inc_disp(g_disp_k2_neon);
+			total_errf = simd_detail::k2_eval_perceptual_n4_impl<simd_detail::neon_traits>(num_pixels, pPx, has_alpha, wcY, wcCr, wcCb, wcA, wr, wg, wb, wa, pResults->m_pSelectors_temp);
+#endif
+		}
+	}
+
+	const uint64_t total_err = (int64)total_errf;
+
+	if (total_err < pResults->m_best_overall_err)
+	{
+		pResults->m_best_overall_err = total_err;
+		pResults->m_low_endpoint = *pLow;
+		pResults->m_high_endpoint = *pHigh;
+		pResults->m_pbits[0] = pbits[0];
+		pResults->m_pbits[1] = pbits[1];
+		for (uint32_t i = 0; i < num_pixels; i++)
+			pResults->m_pSelectors[i] = pResults->m_pSelectors_temp[i];
+	}
+
+	return total_err;
+}
+#endif // BASISU_BC7E_HAS_SSE41 || BASISU_BC7E_HAS_NEON
+
 static uint64_t evaluate_solution(const  color_quad_i * pLow, const  color_quad_i * pHigh, const  uint32_t * pbits, 
 	const  color_cell_compressor_params * pParams,  color_cell_compressor_results * pResults, uint32_t num_pixels, const  color_quad_i * pPixels)
 {
+#if BASISU_BC7E_HAS_SSE41 || BASISU_BC7E_HAS_NEON
+	const bc7e_simd_backend active_backend = bc7e_get_active_simd_backend();
+	if (active_backend != bc7e_simd_backend::cScalar)
+		return evaluate_solution_simd(active_backend, pLow, pHigh, pbits, pParams, pResults, num_pixels, pPixels);
+#endif
+	bc7e_inc_disp(g_disp_k2_scalar);
+
 	color_quad_i quantMinColor = *pLow;
 	color_quad_i quantMaxColor = *pHigh;
 
@@ -1226,7 +1674,7 @@ static uint64_t evaluate_solution(const  color_quad_i * pLow, const  color_quad_
 		
 	for ( uint32_t i = 1; i < (N - 1); i++)
 		for ( uint32_t j = 0; j < nc; j++)
-			weightedColors[i].m_c[j] = floor((weightedColors[0].m_c[j] * (64.0f - pParams->m_pSelector_weights[i]) + weightedColors[N - 1].m_c[j] * pParams->m_pSelector_weights[i] + 32) * (1.0f / 64.0f));
+			weightedColors[i].m_c[j] = floorf((weightedColors[0].m_c[j] * (64.0f - pParams->m_pSelector_weights[i]) + weightedColors[N - 1].m_c[j] * pParams->m_pSelector_weights[i] + 32) * (1.0f / 64.0f));
 
 	if (!pParams->m_perceptual)
 	{
@@ -1255,7 +1703,7 @@ static uint64_t evaluate_solution(const  color_quad_i * pLow, const  color_quad_
 					float g = (float)(pC->m_c[1]);
 					float b = (float)(pC->m_c[2]);
 
-					float best_sel = floor(((r * dr + lr) + (g * dg + lg) + (b * db + lb)) * f + .5f);
+					float best_sel = floorf(((r * dr + lr) + (g * dg + lg) + (b * db + lb)) * f + .5f);
 					best_sel = clamp(best_sel, (float)1, (float)(N - 1));
 
 					float best_sel0 = best_sel - 1;
@@ -1424,7 +1872,7 @@ static uint64_t evaluate_solution(const  color_quad_i * pLow, const  color_quad_
 					float b = (float)(pC->m_c[2]);
 					float a = (float)(pC->m_c[3]);
 
-					float best_sel = floor(((r * dr + lr) + (g * dg + lg) + (b * db + lb) + (a * da + la)) * f + .5f);
+					float best_sel = floorf(((r * dr + lr) + (g * dg + lg) + (b * db + lb) + (a * da + la)) * f + .5f);
 					best_sel = clamp(best_sel, (float)1, (float)(N - 1));
 
 					float best_sel0 = best_sel - 1;
@@ -1736,7 +2184,57 @@ static void fixDegenerateEndpoints( uint32_t mode,  color_quad_i * pTrialMinColo
 	}
 }
 
-static uint64_t find_optimal_solution( uint32_t mode,  vec4F * pXl,  vec4F * pXh, const  color_cell_compressor_params * pParams,  color_cell_compressor_results * pResults, 
+// Exact opaque alpha (m_force_pbits_1, opaque mode 6 only): with both p-bits forced to 1 every 8-bit endpoint value is odd, so
+// rounding to the nearest odd value can collapse a near-flat channel (e.g. source 254/255: both endpoints round to 255) and
+// lose the block's small variation. This evaluates one extra candidate with each RGB channel's endpoints rounded OUTWARD to
+// odd values (the low end down, the high end up, so the endpoints bracket [xl, xh]); evaluate_solution() keeps it only if its
+// error is lower. A stays 127 (decodes (127 << 1) | 1 = 255). Never called with the flag off.
+static inline int mode6_odd7_round_down(float v) { return clampi((int)floorf((v - 1.0f) * .5f + 1e-3f), 0, 127); } // largest odd 8-bit value <= v (7-bit code)
+static inline int mode6_odd7_round_up(float v) { return clampi((int)ceilf((v - 1.0f) * .5f - 1e-3f), 0, 127); } // smallest odd 8-bit value >= v (7-bit code)
+
+static void evaluate_mode6_pbits1_outward(const vec4F* pXl, const vec4F* pXh, const color_cell_compressor_params* pParams, color_cell_compressor_results* pResults,
+	uint32_t num_pixels, const color_quad_i* pPixels)
+{
+	assert(pParams->m_has_pbits && !pParams->m_endpoints_share_pbit && (pParams->m_comp_bits == 7) && !pParams->m_has_alpha);
+
+	color_quad_i lo, hi;
+	bool differs = false;
+	for (uint32_t c = 0; c < 3; c++)
+	{
+		const float vl = pXl->m_c[c] * 255.0f, vh = pXh->m_c[c] * 255.0f;
+
+		// nearest odd value, as find_optimal_solution() rounds for p-bit 1
+		const int nl = clampi((int)((vl - 1.0f) / 2.0f + .5f), 0, 127);
+		const int nh = clampi((int)((vh - 1.0f) / 2.0f + .5f), 0, 127);
+
+		int ol = nl, oh = nh;
+		if (vl < vh)
+		{
+			ol = mode6_odd7_round_down(vl);
+			oh = mode6_odd7_round_up(vh);
+		}
+		else if (vl > vh)
+		{
+			ol = mode6_odd7_round_up(vl);
+			oh = mode6_odd7_round_down(vh);
+		}
+
+		lo.m_c[c] = ol;
+		hi.m_c[c] = oh;
+		if ((ol != nl) || (oh != nh))
+			differs = true;
+	}
+	lo.m_c[3] = 127;
+	hi.m_c[3] = 127;
+
+	if (differs)
+	{
+		const uint32_t pbits[2] = { 1, 1 };
+		evaluate_solution(&lo, &hi, pbits, pParams, pResults, num_pixels, pPixels);
+	}
+}
+
+static uint64_t find_optimal_solution( uint32_t mode,  vec4F * pXl,  vec4F * pXh, const  color_cell_compressor_params * pParams,  color_cell_compressor_results * pResults,
 	 bool pbit_search, uint32_t num_pixels, const  color_quad_i * pPixels)
 {
 	vec4F xl = *pXl;
@@ -1793,14 +2291,18 @@ static uint64_t find_optimal_solution( uint32_t mode,  vec4F * pXl,  vec4F * pXh
 
 				uint32_t pbits[2];
 				
-				pbits[0] = 0; pbits[1] = 0;
-				evaluate_solution(&lo[0], &hi[0], pbits, pParams, pResults, num_pixels, pPixels);
+				// Exact opaque alpha: only p-bits (1, 1) are tried.
+				if (!pParams->m_force_pbits_1)
+				{
+					pbits[0] = 0; pbits[1] = 0;
+					evaluate_solution(&lo[0], &hi[0], pbits, pParams, pResults, num_pixels, pPixels);
 
-				pbits[0] = 0; pbits[1] = 1;
-				evaluate_solution(&lo[0], &hi[1], pbits, pParams, pResults, num_pixels, pPixels);
+					pbits[0] = 0; pbits[1] = 1;
+					evaluate_solution(&lo[0], &hi[1], pbits, pParams, pResults, num_pixels, pPixels);
 
-				pbits[0] = 1; pbits[1] = 0;
-				evaluate_solution(&lo[1], &hi[0], pbits, pParams, pResults, num_pixels, pPixels);
+					pbits[0] = 1; pbits[1] = 0;
+					evaluate_solution(&lo[1], &hi[0], pbits, pParams, pResults, num_pixels, pPixels);
+				}
 
 				pbits[0] = 1; pbits[1] = 1;
 				evaluate_solution(&lo[1], &hi[1], pbits, pParams, pResults, num_pixels, pPixels);
@@ -1861,7 +2363,8 @@ static uint64_t find_optimal_solution( uint32_t mode,  vec4F * pXl,  vec4F * pXh
 				float best_err0 = 1e+9;
 				float best_err1 = 1e+9;
 								
-				for ( int p = 0; p < 2; p++)
+				// Exact opaque alpha: only p-bit 1 for both endpoints.
+				for ( int p = pParams->m_force_pbits_1 ? 1 : 0; p < 2; p++)
 				{
 					color_quad_i xMinColor, xMaxColor;
 
@@ -1985,6 +2488,10 @@ static uint64_t find_optimal_solution( uint32_t mode,  vec4F * pXl,  vec4F * pXh
 			evaluate_solution(&trialMinColor, &trialMaxColor, pbits, pParams, pResults, num_pixels, pPixels);
 		}
 	}
+
+	// Exact opaque alpha: one extra candidate (kept only if its error is lower), see evaluate_mode6_pbits1_outward().
+	if (pParams->m_force_pbits_1)
+		evaluate_mode6_pbits1_outward(&xl, &xh, pParams, pResults, num_pixels, pPixels);
 
 	return pResults->m_best_overall_err;
 }
@@ -2135,7 +2642,7 @@ static uint64_t color_cell_compression( uint32_t mode, const  color_cell_compres
 			vec4F_set_scalar(&axis, 0.0f);
 		else
 		{
-			len = 1.0f / sqrt(len);
+			len = 1.0f / sqrtf(len);
 			vfr *= len;
 			vfg *= len;
 			vfb *= len;
@@ -2325,7 +2832,7 @@ static uint64_t color_cell_compression( uint32_t mode, const  color_cell_compres
 						continue;
 
 					for ( uint32_t i = 0; i < num_pixels; i++)
-						selectors_temp1[i] = (int)clampf(floor((float)max_selector * ((float)(int)selectors_temp[i] - (float)ly) / ((float)hy - (float)ly) + .5f), 0, (float)max_selector);
+						selectors_temp1[i] = (int)clampf(floorf((float)max_selector * ((float)(int)selectors_temp[i] - (float)ly) / ((float)hy - (float)ly) + .5f), 0, (float)max_selector);
 
 					vec4F_set_scalar(&xl, 0.0f);
 					vec4F_set_scalar(&xh, 0.0f);
@@ -2441,6 +2948,7 @@ static uint64_t color_cell_compression_est( uint32_t mode, const  color_cell_com
 	float total_errf = 0;
 
 	// We don't handle perceptual very well here, but the difference is very slight (<.05 dB avg Luma PSNR across a large corpus) and the perf lost was high (2x slower).
+	// Note: missing !pParams->m_perceptual guard (unlike color_cell_compression_est_mode7()), so perceptual Y/Cr/Cb m_weights are applied to linear R/G/B here; known low-priority issue.
 	if ((pParams->m_weights[0] != 1) || (pParams->m_weights[1] != 1) || (pParams->m_weights[2] != 1))
 	{
 		float wr = (float)(pParams->m_weights[0]);
@@ -2614,6 +3122,45 @@ static uint32_t estimate_partition( uint32_t mode, const  color_quad_i * pPixels
 	if (total_partitions <= 1)
 		return 0;
 
+#if BASISU_BC7E_HAS_SSE41 || BASISU_BC7E_HAS_NEON
+	{
+		static_assert(!BC7E_NON_DETERMINISTIC, "SIMD K1 estimate_partition_list requires BC7E_NON_DETERMINISTIC == 0");
+		const bc7e_simd_backend active_backend = bc7e_get_active_simd_backend();
+		if (active_backend != bc7e_simd_backend::cScalar)
+		{
+			uint32_t w[4];
+			memcpy(w, pComp_params->m_weights, sizeof(w));
+			if (mode >= 6)
+			{
+				w[0] *= pComp_params->m_alpha_settings.m_mode67_error_weight_mul[0];
+				w[1] *= pComp_params->m_alpha_settings.m_mode67_error_weight_mul[1];
+				w[2] *= pComp_params->m_alpha_settings.m_mode67_error_weight_mul[2];
+				w[3] *= pComp_params->m_alpha_settings.m_mode67_error_weight_mul[3];
+			}
+			const bool weighted = (mode == 7)
+				? ((!pComp_params->m_perceptual) && ((w[0] != 1) || (w[1] != 1) || (w[2] != 1) || (w[3] != 1)))
+				: ((w[0] != 1) || (w[1] != 1) || (w[2] != 1));
+			const uint32_t N = 1U << g_bc7_color_index_bitcount[mode];
+			const int32_t* pPx = &pPixels[0].m_c[0];
+#if BASISU_BC7E_HAS_AVX2
+			if (active_backend == bc7e_simd_backend::cAVX2)
+			{
+				bc7e_inc_disp(g_disp_k1_avx2);
+				return simd_detail::k1_estimate_partition_avx2(mode, total_subsets, total_partitions, N, pPx, weighted, (float)w[0], (float)w[1], (float)w[2], (float)w[3]);
+			}
+#endif
+#if BASISU_BC7E_HAS_SSE41
+			bc7e_inc_disp(g_disp_k1_sse41);
+			return simd_detail::k1_estimate_partition_impl<simd_detail::sse41_traits>(mode, total_subsets, total_partitions, N, pPx, weighted, (float)w[0], (float)w[1], (float)w[2], (float)w[3]);
+#elif BASISU_BC7E_HAS_NEON
+			bc7e_inc_disp(g_disp_k1_neon);
+			return simd_detail::k1_estimate_partition_impl<simd_detail::neon_traits>(mode, total_subsets, total_partitions, N, pPx, weighted, (float)w[0], (float)w[1], (float)w[2], (float)w[3]);
+#endif
+		}
+	}
+#endif
+	bc7e_inc_disp(g_disp_k1_scalar);
+
 	uint64_t best_err = UINT64_MAX;
 	uint32_t best_partition = 0;
 
@@ -2722,6 +3269,81 @@ static  uint32_t estimate_partition_list( uint32_t mode, const  color_quad_i * p
 		if (max_solutions < HIGH_FREQUENCY_SORTED_PARTITION_THRESHOLD)
 			max_solutions = HIGH_FREQUENCY_SORTED_PARTITION_THRESHOLD;
 	}
+
+#if BASISU_BC7E_HAS_SSE41 || BASISU_BC7E_HAS_NEON
+	{
+		static_assert(!BC7E_NON_DETERMINISTIC, "SIMD K1 estimate_partition_list requires BC7E_NON_DETERMINISTIC == 0");
+		const bc7e_simd_backend active_backend = bc7e_get_active_simd_backend();
+		if (active_backend != bc7e_simd_backend::cScalar)
+		{
+			uint32_t w[4];
+			memcpy(w, pComp_params->m_weights, sizeof(w));
+			if (mode >= 6)
+			{
+				w[0] *= pComp_params->m_alpha_settings.m_mode67_error_weight_mul[0];
+				w[1] *= pComp_params->m_alpha_settings.m_mode67_error_weight_mul[1];
+				w[2] *= pComp_params->m_alpha_settings.m_mode67_error_weight_mul[2];
+				w[3] *= pComp_params->m_alpha_settings.m_mode67_error_weight_mul[3];
+			}
+			const bool weighted = (mode == 7)
+				? ((!pComp_params->m_perceptual) && ((w[0] != 1) || (w[1] != 1) || (w[2] != 1) || (w[3] != 1)))
+				: ((w[0] != 1) || (w[1] != 1) || (w[2] != 1));
+			const uint32_t N = 1U << g_bc7_color_index_bitcount[mode];
+			const int32_t* pPx = &pPixels[0].m_c[0];
+			uint64_t all_errs[64];
+#if BASISU_BC7E_HAS_AVX2
+			if (active_backend == bc7e_simd_backend::cAVX2)
+			{
+				bc7e_inc_disp(g_disp_k1_avx2);
+				simd_detail::k1_estimate_partition_scores_avx2(mode, total_subsets, total_partitions, N, pPx, weighted, (float)w[0], (float)w[1], (float)w[2], (float)w[3], all_errs);
+			}
+			else
+#endif
+#if BASISU_BC7E_HAS_SSE41
+			{
+				bc7e_inc_disp(g_disp_k1_sse41);
+				simd_detail::k1_estimate_partition_scores_impl<simd_detail::sse41_traits>(mode, total_subsets, total_partitions, N, pPx, weighted, (float)w[0], (float)w[1], (float)w[2], (float)w[3], all_errs);
+			}
+#elif BASISU_BC7E_HAS_NEON
+			{
+				bc7e_inc_disp(g_disp_k1_neon);
+				simd_detail::k1_estimate_partition_scores_impl<simd_detail::neon_traits>(mode, total_subsets, total_partitions, N, pPx, weighted, (float)w[0], (float)w[1], (float)w[2], (float)w[3], all_errs);
+			}
+#endif
+			int32_t num_solutions = 0;
+			for (uint32_t partition = 0; partition < total_partitions; partition++)
+			{
+				const uint64_t total_subset_err = all_errs[partition];
+				int32_t i;
+				for (i = 0; i < num_solutions; i++)
+				{
+					if (total_subset_err < pSolutions[i].m_err)
+						break;
+				}
+				if (i < num_solutions)
+				{
+					int32_t solutions_to_move = (max_solutions - 1) - i;
+					int32_t num_elements_at_i = num_solutions - i;
+					if (solutions_to_move > num_elements_at_i)
+						solutions_to_move = num_elements_at_i;
+					assert(((i + 1) + solutions_to_move) <= max_solutions);
+					assert((i + solutions_to_move) <= num_solutions);
+					for (int32_t j = solutions_to_move - 1; j >= 0; --j)
+						pSolutions[i + j + 1] = pSolutions[i + j];
+				}
+				if (num_solutions < max_solutions)
+					num_solutions++;
+				if (i < num_solutions)
+				{
+					pSolutions[i].m_err = total_subset_err;
+					pSolutions[i].m_index = partition;
+				}
+			}
+			return min(num_solutions, orig_max_solutions);
+		}
+	}
+#endif
+	bc7e_inc_disp(g_disp_k1_scalar);
 						
 	 color_cell_compressor_params params;
 	color_cell_compressor_params_clear(&params);
@@ -3130,9 +3752,8 @@ static inline void encode_bc7_block_mode6(void *pBlock,  bc7_optimization_result
 	h |= ((uint64_t)(invert_selectors ^ pResults->m_selectors[14]) << 56);
 	h |= ((uint64_t)(invert_selectors ^ pResults->m_selectors[15]) << 60);
 
-	((uint64_t *)(pBlock))[0] = l;
-
-	((uint64_t *)(pBlock))[1] = h;
+	memcpy(pBlock, &l, 8);
+	memcpy((uint8_t*)(pBlock) + 8, &h, 8);
 }
 
 static void handle_alpha_block_mode4(const  color_quad_i * pPixels, const  bc7e_compress_block_params * pComp_params,  color_cell_compressor_params * pParams, uint32_t lo_a, uint32_t hi_a, 
@@ -3190,6 +3811,16 @@ static void handle_alpha_block_mode4(const  color_quad_i * pPixels, const  bc7e_
 		uint64_t best_alpha_err = UINT64_MAX;
 		uint32_t best_la = 0, best_ha = 0;
 		int best_alpha_selectors[16] = {};
+		const uint32_t num_alpha_vals = (index_selector == 0) ? 8u : 4u;
+#if BASISU_BC7E_HAS_SSE41 || BASISU_BC7E_HAS_NEON
+		// Guard weight_a <= 66051u so scalar's 32-bit (be * be) * weight_a cannot wrap mod 2^32.
+		const bool use_k3_simd = (bc7e_get_active_simd_backend() != bc7e_simd_backend::cScalar) && (pParams->m_weights[3] <= 66051u);
+#if BASISU_BC7E_HAS_SSE41
+		const __m128i k3_a16 = use_k3_simd ? simd_detail::k3_pack_alpha16_sse41(&pPixels[0].m_c[0]) : _mm_setzero_si128();
+#elif BASISU_BC7E_HAS_NEON
+		const uint8x16_t k3_a16 = use_k3_simd ? simd_detail::k3_pack_alpha16_neon(&pPixels[0].m_c[0]) : vdupq_n_u8(0);
+#endif
+#endif
 						
 		for ( int32_t pass = 0; pass < 2; pass++)
 		{
@@ -3216,28 +3847,51 @@ static void handle_alpha_block_mode4(const  color_quad_i * pPixels, const  bc7e_
 			uint64_t trial_alpha_err = 0;
 
 			int trial_alpha_selectors[16];
-			for ( uint32_t i = 0; i < 16; i++)
+#if BASISU_BC7E_HAS_SSE41 || BASISU_BC7E_HAS_NEON
+			if (use_k3_simd)
 			{
-				const int32_t a = pPixels[i].m_c[3];
-
-				int s = 0;
-				int32_t be = iabs32(a - vals[0]);
-
-				int e = iabs32(a - vals[1]); if (e < be) { be = e; s = 1; }
-				e = iabs32(a - vals[2]); if (e < be) { be = e; s = 2; }
-				e = iabs32(a - vals[3]); if (e < be) { be = e; s = 3; }
-
-				if (index_selector == 0)
+#if BASISU_BC7E_HAS_SSE41
+				bc7e_inc_disp(g_disp_k3_sse41);
+				__m128i sels_u8;
+				trial_alpha_err = simd_detail::k3_eval_alpha16_sse41(k3_a16, vals, num_alpha_vals, pParams->m_weights[3], sels_u8);
+				if ((pass == 0) || (trial_alpha_err < best_alpha_err))
+					simd_detail::k3_unpack_sels16_sse41(sels_u8, trial_alpha_selectors);
+#elif BASISU_BC7E_HAS_NEON
+				bc7e_inc_disp(g_disp_k3_neon);
+				uint8x16_t sels_u8;
+				trial_alpha_err = simd_detail::k3_eval_alpha16_neon(k3_a16, vals, num_alpha_vals, pParams->m_weights[3], sels_u8);
+				if ((pass == 0) || (trial_alpha_err < best_alpha_err))
+					simd_detail::k3_unpack_sels16_neon(sels_u8, trial_alpha_selectors);
+#endif
+			}
+			else
+#endif
+			{
+				(void)num_alpha_vals;
+				bc7e_inc_disp(g_disp_k3_scalar);
+				for ( uint32_t i = 0; i < 16; i++)
 				{
-					e = iabs32(a - vals[4]); if (e < be) { be = e; s = 4; }
-					e = iabs32(a - vals[5]); if (e < be) { be = e; s = 5; }
-					e = iabs32(a - vals[6]); if (e < be) { be = e; s = 6; }
-					e = iabs32(a - vals[7]); if (e < be) { be = e; s = 7; }
+					const int32_t a = pPixels[i].m_c[3];
+
+					int s = 0;
+					int32_t be = iabs32(a - vals[0]);
+
+					int e = iabs32(a - vals[1]); if (e < be) { be = e; s = 1; }
+					e = iabs32(a - vals[2]); if (e < be) { be = e; s = 2; }
+					e = iabs32(a - vals[3]); if (e < be) { be = e; s = 3; }
+
+					if (index_selector == 0)
+					{
+						e = iabs32(a - vals[4]); if (e < be) { be = e; s = 4; }
+						e = iabs32(a - vals[5]); if (e < be) { be = e; s = 5; }
+						e = iabs32(a - vals[6]); if (e < be) { be = e; s = 6; }
+						e = iabs32(a - vals[7]); if (e < be) { be = e; s = 7; }
+					}
+
+					trial_alpha_err += (be * be) * pParams->m_weights[3];
+
+					trial_alpha_selectors[i] = s;
 				}
-
-				trial_alpha_err += (be * be) * pParams->m_weights[3];
-
-				trial_alpha_selectors[i] = s;
 			}
 
 			if (trial_alpha_err < best_alpha_err)
@@ -3255,8 +3909,8 @@ static void handle_alpha_block_mode4(const  color_quad_i * pPixels, const  bc7e_
 				compute_least_squares_endpoints_a(16, trial_alpha_selectors, index_selector ? (const vec4F * )&g_bc7_weights2x[0] : (const vec4F * )&g_bc7_weights3x[0], &xl, &xh, pPixels);
 				if (xl > xh)
 					swapf(&xl, &xh);
-				la = clampi((int)floor(xl * (63.0f / 255.0f) + .5f), 0, 63);
-				ha = clampi((int)floor(xh * (63.0f / 255.0f) + .5f), 0, 63);
+				la = clampi((int)floorf(xl * (63.0f / 255.0f) + .5f), 0, 63);
+				ha = clampi((int)floorf(xh * (63.0f / 255.0f) + .5f), 0, 63);
 			}
 						
 		} // pass
@@ -3294,28 +3948,50 @@ static void handle_alpha_block_mode4(const  color_quad_i * pPixels, const  bc7e_
 					uint64_t trial_alpha_err = 0;
 
 					int trial_alpha_selectors[16];
-					for ( uint32_t i = 0; i < 16; i++)
+#if BASISU_BC7E_HAS_SSE41 || BASISU_BC7E_HAS_NEON
+					if (use_k3_simd)
 					{
-						const int32_t a = pPixels[i].m_c[3];
-
-						int s = 0;
-						int32_t be = iabs32(a - vals[0]);
-
-						int e = iabs32(a - vals[1]); if (e < be) { be = e; s = 1; }
-						e = iabs32(a - vals[2]); if (e < be) { be = e; s = 2; }
-						e = iabs32(a - vals[3]); if (e < be) { be = e; s = 3; }
-
-						if (index_selector == 0)
+#if BASISU_BC7E_HAS_SSE41
+						bc7e_inc_disp(g_disp_k3_sse41);
+						__m128i sels_u8;
+						trial_alpha_err = simd_detail::k3_eval_alpha16_sse41(k3_a16, vals, num_alpha_vals, pParams->m_weights[3], sels_u8);
+						if (trial_alpha_err < best_alpha_err)
+							simd_detail::k3_unpack_sels16_sse41(sels_u8, trial_alpha_selectors);
+#elif BASISU_BC7E_HAS_NEON
+						bc7e_inc_disp(g_disp_k3_neon);
+						uint8x16_t sels_u8;
+						trial_alpha_err = simd_detail::k3_eval_alpha16_neon(k3_a16, vals, num_alpha_vals, pParams->m_weights[3], sels_u8);
+						if (trial_alpha_err < best_alpha_err)
+							simd_detail::k3_unpack_sels16_neon(sels_u8, trial_alpha_selectors);
+#endif
+					}
+					else
+#endif
+					{
+						bc7e_inc_disp(g_disp_k3_scalar);
+						for ( uint32_t i = 0; i < 16; i++)
 						{
-							e = iabs32(a - vals[4]); if (e < be) { be = e; s = 4; }
-							e = iabs32(a - vals[5]); if (e < be) { be = e; s = 5; }
-							e = iabs32(a - vals[6]); if (e < be) { be = e; s = 6; }
-							e = iabs32(a - vals[7]); if (e < be) { be = e; s = 7; }
+							const int32_t a = pPixels[i].m_c[3];
+
+							int s = 0;
+							int32_t be = iabs32(a - vals[0]);
+
+							int e = iabs32(a - vals[1]); if (e < be) { be = e; s = 1; }
+							e = iabs32(a - vals[2]); if (e < be) { be = e; s = 2; }
+							e = iabs32(a - vals[3]); if (e < be) { be = e; s = 3; }
+
+							if (index_selector == 0)
+							{
+								e = iabs32(a - vals[4]); if (e < be) { be = e; s = 4; }
+								e = iabs32(a - vals[5]); if (e < be) { be = e; s = 5; }
+								e = iabs32(a - vals[6]); if (e < be) { be = e; s = 6; }
+								e = iabs32(a - vals[7]); if (e < be) { be = e; s = 7; }
+							}
+
+							trial_alpha_err += (be * be) * pParams->m_weights[3];
+
+							trial_alpha_selectors[i] = s;
 						}
-
-						trial_alpha_err += (be * be) * pParams->m_weights[3];
-
-						trial_alpha_selectors[i] = s;
 					}
 
 					if (trial_alpha_err < best_alpha_err)
@@ -3395,6 +4071,15 @@ static void handle_alpha_block_mode5(const  color_quad_i * pPixels, const  bc7e_
 	else
 	{
 		uint64_t mode5_alpha_err = UINT64_MAX;
+#if BASISU_BC7E_HAS_SSE41 || BASISU_BC7E_HAS_NEON
+		// Guard weight_a <= 66051u so scalar's 32-bit (be * be) * weight_a cannot wrap mod 2^32.
+		const bool use_k3_simd = (bc7e_get_active_simd_backend() != bc7e_simd_backend::cScalar) && (pParams->m_weights[3] <= 66051u);
+#if BASISU_BC7E_HAS_SSE41
+		const __m128i k3_a16 = use_k3_simd ? simd_detail::k3_pack_alpha16_sse41(&pPixels[0].m_c[0]) : _mm_setzero_si128();
+#elif BASISU_BC7E_HAS_NEON
+		const uint8x16_t k3_a16 = use_k3_simd ? simd_detail::k3_pack_alpha16_neon(&pPixels[0].m_c[0]) : vdupq_n_u8(0);
+#endif
+#endif
 
 		for ( uint32_t pass = 0; pass < 2; pass++)
 		{
@@ -3409,19 +4094,41 @@ static void handle_alpha_block_mode5(const  color_quad_i * pPixels, const  bc7e_
 			int trial_alpha_selectors[16];
 
 			uint64_t trial_alpha_err = 0;
-			for ( uint32_t i = 0; i < 16; i++)
+#if BASISU_BC7E_HAS_SSE41 || BASISU_BC7E_HAS_NEON
+			if (use_k3_simd)
 			{
-				const int32_t a = pPixels[i].m_c[3];
+#if BASISU_BC7E_HAS_SSE41
+				bc7e_inc_disp(g_disp_k3_sse41);
+				__m128i sels_u8;
+				trial_alpha_err = simd_detail::k3_eval_alpha16_sse41(k3_a16, vals, 4u, pParams->m_weights[3], sels_u8);
+				if ((!pass) || (trial_alpha_err < mode5_alpha_err))
+					simd_detail::k3_unpack_sels16_sse41(sels_u8, trial_alpha_selectors);
+#elif BASISU_BC7E_HAS_NEON
+				bc7e_inc_disp(g_disp_k3_neon);
+				uint8x16_t sels_u8;
+				trial_alpha_err = simd_detail::k3_eval_alpha16_neon(k3_a16, vals, 4u, pParams->m_weights[3], sels_u8);
+				if ((!pass) || (trial_alpha_err < mode5_alpha_err))
+					simd_detail::k3_unpack_sels16_neon(sels_u8, trial_alpha_selectors);
+#endif
+			}
+			else
+#endif
+			{
+				bc7e_inc_disp(g_disp_k3_scalar);
+				for ( uint32_t i = 0; i < 16; i++)
+				{
+					const int32_t a = pPixels[i].m_c[3];
 
-				int s = 0;
-				int32_t be = iabs32(a - vals[0]);
-				int e = iabs32(a - vals[1]); if (e < be) { be = e; s = 1; }
-				e = iabs32(a - vals[2]); if (e < be) { be = e; s = 2; }
-				e = iabs32(a - vals[3]); if (e < be) { be = e; s = 3; }
+					int s = 0;
+					int32_t be = iabs32(a - vals[0]);
+					int e = iabs32(a - vals[1]); if (e < be) { be = e; s = 1; }
+					e = iabs32(a - vals[2]); if (e < be) { be = e; s = 2; }
+					e = iabs32(a - vals[3]); if (e < be) { be = e; s = 3; }
 
-				trial_alpha_selectors[i] = s;
-								
-				trial_alpha_err += (be * be) * pParams->m_weights[3];
+					trial_alpha_selectors[i] = s;
+
+					trial_alpha_err += (be * be) * pParams->m_weights[3];
+				}
 			}
 
 			if (trial_alpha_err < mode5_alpha_err)
@@ -3438,8 +4145,8 @@ static void handle_alpha_block_mode5(const  color_quad_i * pPixels, const  bc7e_
 				float xl, xh;
 				compute_least_squares_endpoints_a(16, trial_alpha_selectors, (const vec4F * )&g_bc7_weights2x[0], &xl, &xh, pPixels);
 
-				uint32_t new_lo_a = clampi((int)floor(xl + .5f), 0, 255);
-				uint32_t new_hi_a = clampi((int)floor(xh + .5f), 0, 255);
+				uint32_t new_lo_a = clampi((int)floorf(xl + .5f), 0, 255);
+				uint32_t new_hi_a = clampi((int)floorf(xh + .5f), 0, 255);
 				if (new_lo_a > new_hi_a)
 					swapu(&new_lo_a, &new_hi_a);
 
@@ -3472,19 +4179,41 @@ static void handle_alpha_block_mode5(const  color_quad_i * pPixels, const  bc7e_
 					int trial_alpha_selectors[16];
 
 					uint64_t trial_alpha_err = 0;
-					for ( uint32_t i = 0; i < 16; i++)
+#if BASISU_BC7E_HAS_SSE41 || BASISU_BC7E_HAS_NEON
+					if (use_k3_simd)
 					{
-						const int32_t a = pPixels[i].m_c[3];
+#if BASISU_BC7E_HAS_SSE41
+						bc7e_inc_disp(g_disp_k3_sse41);
+						__m128i sels_u8;
+						trial_alpha_err = simd_detail::k3_eval_alpha16_sse41(k3_a16, vals, 4u, pParams->m_weights[3], sels_u8);
+						if (trial_alpha_err < mode5_alpha_err)
+							simd_detail::k3_unpack_sels16_sse41(sels_u8, trial_alpha_selectors);
+#elif BASISU_BC7E_HAS_NEON
+						bc7e_inc_disp(g_disp_k3_neon);
+						uint8x16_t sels_u8;
+						trial_alpha_err = simd_detail::k3_eval_alpha16_neon(k3_a16, vals, 4u, pParams->m_weights[3], sels_u8);
+						if (trial_alpha_err < mode5_alpha_err)
+							simd_detail::k3_unpack_sels16_neon(sels_u8, trial_alpha_selectors);
+#endif
+					}
+					else
+#endif
+					{
+						bc7e_inc_disp(g_disp_k3_scalar);
+						for ( uint32_t i = 0; i < 16; i++)
+						{
+							const int32_t a = pPixels[i].m_c[3];
 
-						int s = 0;
-						int32_t be = iabs32(a - vals[0]);
-						int e = iabs32(a - vals[1]); if (e < be) { be = e; s = 1; }
-						e = iabs32(a - vals[2]); if (e < be) { be = e; s = 2; }
-						e = iabs32(a - vals[3]); if (e < be) { be = e; s = 3; }
+							int s = 0;
+							int32_t be = iabs32(a - vals[0]);
+							int e = iabs32(a - vals[1]); if (e < be) { be = e; s = 1; }
+							e = iabs32(a - vals[2]); if (e < be) { be = e; s = 2; }
+							e = iabs32(a - vals[3]); if (e < be) { be = e; s = 3; }
 
-						trial_alpha_selectors[i] = s;
-								
-						trial_alpha_err += (be * be) * pParams->m_weights[3];
+							trial_alpha_selectors[i] = s;
+
+							trial_alpha_err += (be * be) * pParams->m_weights[3];
+						}
 					}
 
 					if (trial_alpha_err < mode5_alpha_err)
@@ -3555,7 +4284,7 @@ static void handle_alpha_block(void * pBlock, const  color_quad_i * pPixels, con
 				pTrial_pixels = rot_pixels;
 			}
 
-			bc7_optimization_results trial_opt_results4;
+			bc7_optimization_results trial_opt_results4 = {};
 
 			uint64_t trial_mode4_err = best_err;
 
@@ -3670,7 +4399,7 @@ static void handle_alpha_block(void * pBlock, const  color_quad_i * pPixels, con
 				pTrial_pixels = rot_pixels;
 			}
 
-			bc7_optimization_results trial_opt_results5;
+			bc7_optimization_results trial_opt_results5 = {};
 
 			uint64_t trial_mode5_err = 0;
 
@@ -3864,6 +4593,15 @@ static void handle_alpha_block(void * pBlock, const  color_quad_i * pPixels, con
 	encode_bc7_block(pBlock, &opt_results);
 }
 
+// Exact opaque alpha (m_opaque_settings.m_exact_opaque_alpha): for a mode 4/5 trial with a non-zero rotation on an
+// opaque block, A is coded in color channel (rotation - 1). Returns true if both endpoints of that channel are the
+// channel's maximum (max_val: 31 for mode 4's 5-bit, 127 for mode 5's 7-bit color), i.e. every texel decodes A = 255.
+static inline bool rotated_alpha_is_opaque(const bc7_optimization_results* pResults, uint32_t rotation, int max_val)
+{
+	assert((rotation >= 1) && (rotation <= 3));
+	return (pResults->m_low[0].m_c[rotation - 1] == max_val) && (pResults->m_high[0].m_c[rotation - 1] == max_val);
+}
+
 static void handle_opaque_block(void * pBlock, const  color_quad_i * pPixels, const  bc7e_compress_block_params * pComp_params,  color_cell_compressor_params * pParams, int forced_partition = -1, uint64_t* pBest_err = nullptr, bool* pUsed_lut = nullptr)
 {
 	int selectors_temp[16];
@@ -3889,7 +4627,10 @@ static void handle_opaque_block(void * pBlock, const  color_quad_i * pPixels, co
 		results6.m_pSelectors = opt_results.m_selectors;
 		results6.m_pSelectors_temp = selectors_temp;
 
+		// Exact opaque alpha: mode 6's p-bits are shared with A, so force them to 1 (A = 255) for this search only.
+		pParams->m_force_pbits_1 = pComp_params->m_opaque_settings.m_exact_opaque_alpha;
 		best_err = color_cell_compression(6, pParams, &results6, pComp_params, 16, pPixels, true);
+		pParams->m_force_pbits_1 = false;
 						
 		opt_results.m_mode = 6;
 		opt_results.m_index_selector = 0;
@@ -3913,6 +4654,8 @@ static void handle_opaque_block(void * pBlock, const  color_quad_i * pPixels, co
 			solutions2[0].m_index = forced_partition;
 			num_solutions2 = 1;
 		}
+		// Note: hardcodes mode 1 (m_max_partitions_mode[1], 3-bit estimator) for Mode 1+3 shared partition selection;
+		// if Mode 1 is ever disabled while Mode 3 is enabled, pass 3 instead (not used in current presets).
 		else if (pComp_params->m_opaque_settings.m_max_mode13_partitions_to_try == 1)
 		{
 			solutions2[0].m_index = estimate_partition(1, pPixels, pComp_params);
@@ -4369,13 +5112,16 @@ static void handle_opaque_block(void * pBlock, const  color_quad_i * pPixels, co
 				pTrial_pixels = rot_pixels;
 			}
 
-			bc7_optimization_results trial_opt_results5;
+			bc7_optimization_results trial_opt_results5 = {};
 
 			uint64_t trial_mode5_err = 0;
 
 			handle_alpha_block_mode5(pTrial_pixels, pComp_params, &params5, trial_lo_a, trial_hi_a, &trial_opt_results5, &trial_mode5_err);
 
-			if (trial_mode5_err < best_err)
+			// Exact opaque alpha: with a rotation, A (255) is coded in the swapped 7-bit color channel, so keep
+			// the trial only if both of that channel's endpoints are 127 (A = 255 for every texel).
+			if ((trial_mode5_err < best_err) && ((!rotation) || (!pComp_params->m_opaque_settings.m_exact_opaque_alpha) ||
+				rotated_alpha_is_opaque(&trial_opt_results5, rotation, 127)))
 			{
 				best_err = trial_mode5_err;
 
@@ -4521,13 +5267,16 @@ static void handle_opaque_block(void * pBlock, const  color_quad_i * pPixels, co
 				pTrial_pixels = rot_pixels;
 			}
 
-			bc7_optimization_results trial_opt_results4;
+			bc7_optimization_results trial_opt_results4 = {};
 
 			uint64_t trial_mode4_err = best_err;
 
 			handle_alpha_block_mode4(pTrial_pixels, pComp_params, &params4, trial_lo_a, trial_hi_a, &trial_opt_results4, &trial_mode4_err);
 
-			if (trial_mode4_err < best_err)
+			// Exact opaque alpha: as for mode 5, with a rotation A is coded in the swapped 5-bit color channel,
+			// whose endpoints can drift below 31 (e.g. fixDegenerateEndpoints()), so both must be 31.
+			if ((trial_mode4_err < best_err) && ((!rotation) || (!pComp_params->m_opaque_settings.m_exact_opaque_alpha) ||
+				rotated_alpha_is_opaque(&trial_opt_results4, rotation, 31)))
 			{
 				best_err = trial_mode4_err;
 
@@ -4565,7 +5314,7 @@ static void handle_block_solid(void * pBlock, uint32_t cr, uint32_t cg, uint32_t
 	color_quad_i_set(&lp, er & 0xFF, eg & 0xFF, eb & 0xFF, ca);
 	color_quad_i_set(&hp, er >> 8, eg >> 8, eb >> 8, ca);
 
-	bc7_optimization_results opt;
+	bc7_optimization_results opt = {};
 	opt.m_mode = 5;
 	opt.m_low[0] = lp;
 	opt.m_high[0] = hp;
@@ -4604,7 +5353,10 @@ static void handle_opaque_block_mode6(void * pBlock, const  color_quad_i * pPixe
 	results6.m_pSelectors = opt_results.m_selectors;
 	results6.m_pSelectors_temp = selectors_temp;
 
+	// Exact opaque alpha: as in handle_opaque_block(), mode 6's p-bits are forced to 1 (A = 255).
+	pParams->m_force_pbits_1 = pComp_params->m_opaque_settings.m_exact_opaque_alpha;
 	best_err = color_cell_compression(6, pParams, &results6, pComp_params, 16, pPixels, true);
+	pParams->m_force_pbits_1 = false;
 	NOTE_UNUSED(best_err); // mode 6 here is unconditional; the returned error isn't compared - silence clang -Wunused-but-set-variable
 						
 	opt_results.m_mode = 6;
@@ -4633,8 +5385,12 @@ static void handle_opaque_block_mode6(void * pBlock, const  color_quad_i * pPixe
 uint64_t bc7e_compress_block_single_mode(uint64_t* pBlock, const uint32_t* pPixelsRGBA, const bc7e_compress_block_params* pComp_params,
 	uint32_t mode, int partition, uint32_t rotation, uint32_t index_selector)
 {
-	assert(g_codec_initialized);
-	assert(mode <= 7);
+	if (!g_codec_initialized.load(std::memory_order_acquire) || (mode > 7))
+	{
+		assert(0);
+		memset(pBlock, 0, 16);
+		return UINT64_MAX;
+	}
 
 	// Extract the 16 pixels + alpha range (mirrors bc7e_compress_blocks).
 	const color_quad_u8* pSrcPixels = (const color_quad_u8*)pPixelsRGBA;
@@ -4692,8 +5448,13 @@ uint64_t bc7e_compress_block_single_mode(uint64_t* pBlock, const uint32_t* pPixe
 	{
 		// A non-zero rotation is only reachable under the handler's linear-metric gate, so
 		// force linear when one is explicitly requested (keeps the result valid + deterministic).
-		if (rotation != 0)
+		if ((rotation != 0) && p.m_perceptual)
+		{
 			p.m_perceptual = false;
+			// Perceptual m_weights are Y/Cr/Cb/A ({128, 64, 16, 256}), not linear R/G/B/A weights.
+			for (uint32_t i = 0; i < 4; i++)
+				ccparams.m_weights[i] = p.m_weights[i] = 1;
+		}
 
 		if (mode == 4)
 		{
@@ -4712,8 +5473,18 @@ uint64_t bc7e_compress_block_single_mode(uint64_t* pBlock, const uint32_t* pPixe
 	}
 	else if (mode == 6)
 	{
-		p.m_alpha_settings.m_use_mode6 = true;
-		handle_alpha_block(pBlock, temp_pixels, &p, &ccparams, (uint32_t)lo_a, (uint32_t)hi_a, -1, &best_err);
+		if (p.m_opaque_settings.m_exact_opaque_alpha && (lo_a == 255))
+		{
+			// Exact opaque alpha: an opaque block takes the opaque mode 6 path (p-bits 1, A = 255) instead
+			// of the alpha path, whose mode 6 picks p-bits from all 4 components.
+			p.m_opaque_settings.m_use_mode[6] = true;
+			handle_opaque_block(pBlock, temp_pixels, &p, &ccparams, -1, &best_err);
+		}
+		else
+		{
+			p.m_alpha_settings.m_use_mode6 = true;
+			handle_alpha_block(pBlock, temp_pixels, &p, &ccparams, (uint32_t)lo_a, (uint32_t)hi_a, -1, &best_err);
+		}
 	}
 	else // mode == 7
 	{
@@ -4726,13 +5497,15 @@ uint64_t bc7e_compress_block_single_mode(uint64_t* pBlock, const uint32_t* pPixe
 
  void bc7e_compress_blocks( uint32_t num_blocks,  uint64_t *  pBlocks, const  uint32_t *  pPixelsRGBA, const  bc7e_compress_block_params *  pComp_params, uint8_t * pUsed_lut)
 {
-	if (!g_codec_initialized)
+	if (!g_codec_initialized.load(std::memory_order_acquire))
 	{
 		// Caller has forgotten to initialize the codec, or another thread is still working on that. We can't continue.
 		// What do we do here?
 		assert(0);
 
 		memset(pBlocks, 0, num_blocks * 16);
+		if (pUsed_lut)
+			memset(pUsed_lut, 0, num_blocks);
 		return;
 	}
 
@@ -4847,6 +5620,7 @@ uint64_t bc7e_compress_block_single_mode(uint64_t* pBlock, const uint32_t* pPixe
 	p->m_uber1_mask = 7;
 	for ( uint32_t i = 0; i < 7; i++)
 		p->m_opaque_settings.m_use_mode[i] = true;
+	p->m_opaque_settings.m_exact_opaque_alpha = false; // opt-in, see bc7e_compress_block_params
 	p->m_opaque_settings.m_max_mode13_partitions_to_try = 1;
 	p->m_opaque_settings.m_max_mode0_partitions_to_try = 1;
 	p->m_opaque_settings.m_max_mode2_partitions_to_try = 1;
@@ -5011,5 +5785,604 @@ uint64_t bc7e_compress_block_single_mode(uint64_t* pBlock, const uint32_t* pPixe
 	p->m_pbit_search = false;
 	p->m_uber_level = 0;
 }
+
+#if defined(BASISU_BC7E_ENABLE_SELF_TESTS) && BASISU_BC7E_ENABLE_SELF_TESTS
+static uint64_t bc7e_st_splitmix64(uint64_t& s)
+{
+	uint64_t z = (s += 0x9E3779B97F4A7C15ULL);
+	z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+	z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+	return z ^ (z >> 31);
+}
+
+bool bc7e_run_direct_kernel_parity_tests(bc7e_simd_backend backend, bc7e_direct_kernel_test_stats* pStats)
+{
+	bc7e_direct_kernel_test_stats st;
+	memset(&st, 0, sizeof(st));
+	if (pStats) *pStats = st;
+
+	if (!g_codec_initialized)
+	{
+		fprintf(stderr, "bc7e_run_direct_kernel_parity_tests: codec not initialized\n");
+		return false;
+	}
+	if (backend == bc7e_simd_backend::cAuto)
+		backend = bc7e_get_active_simd_backend();
+	if (!bc7e_is_simd_backend_available(backend))
+	{
+		fprintf(stderr, "bc7e_run_direct_kernel_parity_tests: backend %s unavailable\n", bc7e_simd_backend_name(backend));
+		return false;
+	}
+
+	struct direct_test_scope_guard
+	{
+		bc7e_simd_backend m_prev_override;
+		bc7e_direct_kernel_test_stats* m_pOut;
+		const bc7e_direct_kernel_test_stats* m_pLocal;
+		~direct_test_scope_guard()
+		{
+			bc7e_set_simd_backend_override(m_prev_override);
+			if (m_pOut)
+				*m_pOut = *m_pLocal;
+		}
+	} scope_guard{ bc7e_get_simd_backend_override(), pStats, &st };
+
+	uint64_t rng = 0xBC7E5E1F7E570001ULL;
+
+	// -------------------------------------------------------------------------
+	// 1. Direct K1 tests: estimate_partition() & estimate_partition_list() & raw all_errs[64]
+	//    across modes {0,1,2,3,7}, non-mult-8 partition counts incl. 34/35/36,
+	//    independent perceptual={0,1} x 4 weight sets (so Mode 7 weighted=true fires with non-zero weights!),
+	//    exact zero-error blocks, and BOTH zero-error & noisy checkerboard part==34 continuation blocks!
+	// -------------------------------------------------------------------------
+	const uint32_t k1_modes[5] = { 0, 1, 2, 3, 7 };
+	const uint32_t k1_part_counts[] = { 2, 3, 4, 5, 7, 8, 9, 13, 15, 16, 17, 31, 32, 33, 34, 35, 36, 37, 48, 63, 64 };
+	const uint32_t k1_weight_sets[4][4] = {
+		{ 1, 1, 1, 1 },
+		{ 5, 7, 3, 9 },
+		{ 0, 0, 0, 0 },
+		{ 128, 64, 32, 16 }
+	};
+
+	for (uint32_t mi = 0; mi < 5; mi++)
+	{
+		const uint32_t mode = k1_modes[mi];
+		const uint32_t max_p_mode = 1U << g_bc7_partition_bits[mode];
+		const uint32_t total_subsets = g_bc7_num_subsets[mode];
+
+		for (uint32_t pi = 0; pi < sizeof(k1_part_counts) / sizeof(k1_part_counts[0]); pi++)
+		{
+			const uint32_t tp = k1_part_counts[pi];
+			if (tp > max_p_mode) continue;
+
+			for (uint32_t wi = 0; wi < 4; wi++)
+			{
+				// Test both perceptual=false (required for Mode 7 weighted=true!) and perceptual=true
+				for (int perc = 0; perc < 2; perc++)
+				{
+					// Keep runtime snappy while guaranteeing Mode 7 weighted=true & all weight/metric combos hit
+					if (perc == 1 && (wi == 2 || wi == 3)) continue;
+
+					for (uint32_t blk_kind = 0; blk_kind < 7; blk_kind++)
+					{
+						color_quad_i px[16];
+						if (blk_kind == 0)
+						{
+							// Exact checkerboard pattern (partition 34) with 2 solid colors -> zero-error early-out
+							const int* pPart = (total_subsets == 3) ? &g_bc7_partition3[(tp - 1) * 16] : &g_bc7_partition2[34 * 16];
+							for (uint32_t i = 0; i < 16; i++)
+							{
+								int s = pPart[i];
+								px[i].m_c[0] = s * 90 + 10; px[i].m_c[1] = 200 - s * 70;
+								px[i].m_c[2] = s * 50 + 30; px[i].m_c[3] = (mode == 7) ? (s * 80 + 40) : 255;
+							}
+						}
+						else if (blk_kind == 1)
+						{
+							// Noisy checkerboard pattern (part==34 wins with err > 0 -> tests continuation into partitions 35..63!)
+							const int* pPart = (total_subsets == 3) ? &g_bc7_partition3[(tp - 1) * 16] : &g_bc7_partition2[34 * 16];
+							for (uint32_t i = 0; i < 16; i++)
+							{
+								int s = pPart[i];
+								int jit = (int)(i & 3) * 3;
+								px[i].m_c[0] = s * 100 + 20 + jit; px[i].m_c[1] = 230 - s * 100 + (jit ^ 3);
+								px[i].m_c[2] = s * 90 + 30 + ((i & 1) ? 5 : 0); px[i].m_c[3] = (mode == 7) ? (s * 80 + 40 + jit) : 255;
+							}
+						}
+						else if (blk_kind == 2)
+						{
+							// Exact ground-truth pattern for partition (tp - 1) -> zero-error early-out on last partition!
+							const int* pPart = (total_subsets == 3) ? &g_bc7_partition3[(tp - 1) * 16] : &g_bc7_partition2[(tp - 1) * 16];
+							for (uint32_t i = 0; i < 16; i++)
+							{
+								int s = pPart[i];
+								px[i].m_c[0] = s * 110 + 5; px[i].m_c[1] = s * 60 + 40;
+								px[i].m_c[2] = 240 - s * 90; px[i].m_c[3] = (mode == 7) ? (255 - s * 100) : 255;
+							}
+						}
+						else if (blk_kind == 3)
+						{
+							// Solid block (every partition has 0 error -> immediate break on part 0)
+							for (uint32_t i = 0; i < 16; i++)
+							{
+								px[i].m_c[0] = 77; px[i].m_c[1] = 144; px[i].m_c[2] = 211; px[i].m_c[3] = (mode == 7) ? 128 : 255;
+							}
+						}
+						else
+						{
+							for (uint32_t i = 0; i < 16; i++)
+							{
+								uint64_t r = bc7e_st_splitmix64(rng);
+								if (blk_kind == 4)
+								{
+									px[i].m_c[0] = (int)(r & 255); px[i].m_c[1] = (int)((r >> 8) & 255);
+									px[i].m_c[2] = (int)((r >> 16) & 255); px[i].m_c[3] = (mode == 7) ? (int)((r >> 24) & 255) : 255;
+								}
+								else if (blk_kind == 5)
+								{
+									px[i].m_c[0] = 120 + (int)(r & 3); px[i].m_c[1] = 120 + (int)((r >> 2) & 3);
+									px[i].m_c[2] = 120 + (int)((r >> 4) & 3); px[i].m_c[3] = (mode == 7) ? (200 + (int)((r >> 6) & 3)) : 255;
+								}
+								else
+								{
+									px[i].m_c[0] = ((r & 1) ? 0 : 255); px[i].m_c[1] = ((r & 2) ? 0 : 255);
+									px[i].m_c[2] = ((r & 4) ? 0 : 255); px[i].m_c[3] = (mode == 7) ? ((r & 8) ? 0 : 255) : 255;
+								}
+							}
+						}
+
+						bc7e_compress_block_params p;
+						bc7e_compress_block_params_init_slow(&p, perc != 0);
+						p.m_max_partitions_mode[mode] = tp;
+						for (int c = 0; c < 4; c++) p.m_weights[c] = k1_weight_sets[wi][c];
+						if (wi == 1 && mode == 7)
+						{
+							p.m_alpha_settings.m_mode67_error_weight_mul[0] = 3;
+							p.m_alpha_settings.m_mode67_error_weight_mul[1] = 5;
+							p.m_alpha_settings.m_mode67_error_weight_mul[2] = 2;
+							p.m_alpha_settings.m_mode67_error_weight_mul[3] = 7;
+						}
+
+						bc7e_set_simd_backend_override(bc7e_simd_backend::cScalar);
+						const uint32_t part_sc = estimate_partition(mode, px, &p);
+						solution sol_sc[64];
+						const uint32_t nsol_sc = estimate_partition_list(mode, px, &p, sol_sc, 8);
+
+						bc7e_set_simd_backend_override(backend);
+						const uint32_t part_si = estimate_partition(mode, px, &p);
+						solution sol_si[64];
+						const uint32_t nsol_si = estimate_partition_list(mode, px, &p, sol_si, 8);
+
+						st.m_k1_checks += 2;
+						if (part_sc != part_si)
+						{
+							fprintf(stderr, "DIRECT K1 estimate_partition MISMATCH backend=%s mode=%u tp=%u wi=%u perc=%d kind=%u: sc=%u si=%u\n",
+								bc7e_simd_backend_name(backend), mode, tp, wi, perc, blk_kind, part_sc, part_si);
+							return false;
+						}
+						if (nsol_sc != nsol_si)
+						{
+							fprintf(stderr, "DIRECT K1 estimate_partition_list count MISMATCH backend=%s mode=%u tp=%u wi=%u perc=%d kind=%u: sc=%u si=%u\n",
+								bc7e_simd_backend_name(backend), mode, tp, wi, perc, blk_kind, nsol_sc, nsol_si);
+							return false;
+						}
+						for (uint32_t si_i = 0; si_i < nsol_sc; si_i++)
+						{
+							if (sol_sc[si_i].m_index != sol_si[si_i].m_index || sol_sc[si_i].m_err != sol_si[si_i].m_err)
+							{
+								fprintf(stderr, "DIRECT K1 estimate_partition_list[%u] MISMATCH backend=%s mode=%u tp=%u wi=%u perc=%d kind=%u: sc=(%u,%llu) si=(%u,%llu)\n",
+									si_i, bc7e_simd_backend_name(backend), mode, tp, wi, perc, blk_kind,
+									sol_sc[si_i].m_index, (unsigned long long)sol_sc[si_i].m_err,
+									sol_si[si_i].m_index, (unsigned long long)sol_si[si_i].m_err);
+								return false;
+							}
+						}
+
+#if BASISU_BC7E_HAS_SSE41 || BASISU_BC7E_HAS_NEON
+						if (backend != bc7e_simd_backend::cScalar)
+						{
+							uint32_t w[4];
+							memcpy(w, p.m_weights, sizeof(w));
+							if (mode >= 6)
+							{
+								for (int c = 0; c < 4; c++) w[c] *= p.m_alpha_settings.m_mode67_error_weight_mul[c];
+							}
+							const bool weighted = (mode == 7)
+								? ((!p.m_perceptual) && ((w[0] != 1) || (w[1] != 1) || (w[2] != 1) || (w[3] != 1)))
+								: ((w[0] != 1) || (w[1] != 1) || (w[2] != 1));
+							const uint32_t N = 1U << g_bc7_color_index_bitcount[mode];
+
+							color_cell_compressor_params ccp;
+							color_cell_compressor_params_clear(&ccp);
+							ccp.m_pSelector_weights = (g_bc7_color_index_bitcount[mode] == 2) ? g_bc7_weights2 : g_bc7_weights3;
+							ccp.m_num_selector_weights = N;
+							memcpy(ccp.m_weights, w, sizeof(w));
+							ccp.m_perceptual = p.m_perceptual;
+
+							uint64_t errs_sc[64] = {}, errs_si[64] = {};
+							for (uint32_t part = 0; part < tp; part++)
+							{
+								const int* pPart = (total_subsets == 3) ? &g_bc7_partition3[part * 16] : &g_bc7_partition2[part * 16];
+								color_quad_i sc_sub[3][16];
+								uint32_t sc_cnt[3] = { 0, 0, 0 };
+								for (uint32_t i = 0; i < 16; i++)
+								{
+									uint32_t s = (uint32_t)pPart[i];
+									sc_sub[s][sc_cnt[s]++] = px[i];
+								}
+								uint64_t sum = 0;
+								for (uint32_t s = 0; s < total_subsets; s++)
+								{
+									sum += (mode == 7)
+										? color_cell_compression_est_mode7(mode, &ccp, UINT64_MAX, sc_cnt[s], &sc_sub[s][0])
+										: color_cell_compression_est(mode, &ccp, UINT64_MAX, sc_cnt[s], &sc_sub[s][0]);
+								}
+								errs_sc[part] = sum;
+							}
+#if BASISU_BC7E_HAS_AVX2
+							if (backend == bc7e_simd_backend::cAVX2)
+								simd_detail::k1_estimate_partition_scores_avx2(mode, total_subsets, tp, N, &px[0].m_c[0], weighted, (float)w[0], (float)w[1], (float)w[2], (float)w[3], errs_si);
+							else
+#endif
+#if BASISU_BC7E_HAS_SSE41
+								simd_detail::k1_estimate_partition_scores_impl<simd_detail::sse41_traits>(mode, total_subsets, tp, N, &px[0].m_c[0], weighted, (float)w[0], (float)w[1], (float)w[2], (float)w[3], errs_si);
+#elif BASISU_BC7E_HAS_NEON
+								simd_detail::k1_estimate_partition_scores_impl<simd_detail::neon_traits>(mode, total_subsets, tp, N, &px[0].m_c[0], weighted, (float)w[0], (float)w[1], (float)w[2], (float)w[3], errs_si);
+#endif
+							st.m_k1_checks++;
+							for (uint32_t part = 0; part < tp; part++)
+							{
+								if (errs_sc[part] != errs_si[part])
+								{
+									fprintf(stderr, "DIRECT K1 all_errs[%u] MISMATCH backend=%s mode=%u tp=%u wi=%u perc=%d kind=%u: sc=%llu si=%llu\n",
+										part, bc7e_simd_backend_name(backend), mode, tp, wi, perc, blk_kind,
+										(unsigned long long)errs_sc[part], (unsigned long long)errs_si[part]);
+									return false;
+								}
+							}
+						}
+#endif
+					}
+				}
+			}
+		}
+	}
+
+	// -------------------------------------------------------------------------
+	// 2. Direct K2 tests: evaluate_solution() for N={4,8,16} x linear/perceptual
+	//    x opaque/alpha, non-multiple-of-4/8 num_pixels (exercises k2_eval_linear_n16_scalar_tail
+	//    directly against independent scalar evaluate_solution!), explicit cross-lane midpoints
+	//    for bsr32 vs ctz32 ties, full 16-entry guard-byte check, and 1e+10f sentinel non-vacuity!
+	// -------------------------------------------------------------------------
+	const uint32_t k2_Ns[3] = { 4, 8, 16 };
+	const uint32_t* k2_weights_tbl[3] = { g_bc7_weights2, g_bc7_weights3, g_bc7_weights4 };
+	uint64_t k2_lane_tie_hits_lin[3] = { 0, 0, 0 };  // linear exact lane-boundary ties: [0]=3<->4, [1]=7<->8, [2]=11<->12
+	uint64_t k2_lane_tie_hits_perc[3] = { 0, 0, 0 }; // perceptual exact lane-boundary ties: [0]=3<->4, [1]=7<->8, [2]=11<->12
+
+	for (uint32_t ni = 0; ni < 3; ni++)
+	{
+		const uint32_t N = k2_Ns[ni];
+		for (int perc = 0; perc < 2; perc++)
+		{
+			for (int has_alpha = 0; has_alpha < 2; has_alpha++)
+			{
+				for (uint32_t tc = 0; tc < 48; tc++)
+				{
+					color_quad_i px[16];
+					color_quad_i lo, hi;
+					uint32_t pbits[2] = { tc & 1U, (tc >> 1) & 1U };
+					// Vary num_pixels in 1..16 for ALL N including N==16 so k2_eval_linear_n16_scalar_tail is verified against independent scalar!
+					uint32_t num_pixels = (tc < 4) ? 16U : (1U + (tc % 16U));
+					uint32_t w[4] = { 1, 1, 1, 1 };
+
+					color_cell_compressor_params ccp;
+					color_cell_compressor_params_clear(&ccp);
+					ccp.m_num_selector_weights = N;
+					ccp.m_pSelector_weights = k2_weights_tbl[ni];
+					ccp.m_comp_bits = 6;
+					ccp.m_has_alpha = (has_alpha != 0);
+					ccp.m_has_pbits = true;
+					ccp.m_endpoints_share_pbit = false;
+					ccp.m_perceptual = (perc != 0);
+
+					uint32_t tc1_pal[16] = {};
+					if (tc == 0)
+					{
+						// Exact all-way tie (lo == hi -> ALL N palette entries identical -> forces bsr32=N-1 linear vs ctz32=0 perceptual!)
+						lo.m_c[0] = 40; lo.m_c[1] = 40; lo.m_c[2] = 40; lo.m_c[3] = 40;
+						hi = lo;
+						for (uint32_t i = 0; i < 16; i++) { px[i].m_c[0] = 100; px[i].m_c[1] = 100; px[i].m_c[2] = 100; px[i].m_c[3] = 100; }
+					}
+					else if (tc == 1)
+					{
+						// Guaranteed exact integer midpoints across SIMD 4/8-lane boundaries (3<->4, 7<->8, 11<->12)!
+						// With pbits={0,0}, comp_bits=6, lo=0, hi=16: scale_color() expands quantMin=0 -> 0 and quantMax=32 -> 64,
+						// so pal[s] == k2_weights_tbl[ni][s] exactly, and every target lane boundary pair sums to an even integer!
+						// For perceptual+alpha, vary alpha only (RGB=0 -> dl=dcr=dcb=0, da=exact integer) so perceptual error
+						// has 0-ULP exact ties at every boundary (testing ctz32), while linear tests exact integer RGB/RGBA ties!
+						pbits[0] = 0; pbits[1] = 0;
+						lo.m_c[0] = 0; lo.m_c[1] = 0; lo.m_c[2] = 0; lo.m_c[3] = 0;
+						const bool alpha_only_tie = (perc != 0) && (has_alpha != 0);
+						hi.m_c[0] = alpha_only_tie ? 0 : 16;
+						hi.m_c[1] = alpha_only_tie ? 0 : 16;
+						hi.m_c[2] = alpha_only_tie ? 0 : 16;
+						hi.m_c[3] = 16;
+						color_quad_i qLo, qHi;
+						for (int c = 0; c < 4; c++)
+						{
+							qLo.m_c[c] = (lo.m_c[c] << 1) | pbits[0];
+							qHi.m_c[c] = (hi.m_c[c] << 1) | pbits[1];
+						}
+						const color_quad_i actualLo = scale_color(&qLo, &ccp);
+						const color_quad_i actualHi = scale_color(&qHi, &ccp);
+						const int ref_ch = alpha_only_tie ? 3 : 0;
+						tc1_pal[0] = (uint32_t)actualLo.m_c[ref_ch];
+						tc1_pal[N - 1] = (uint32_t)actualHi.m_c[ref_ch];
+						for (uint32_t s = 1; s < N - 1; s++)
+							tc1_pal[s] = (uint32_t)floorf(((float)actualLo.m_c[ref_ch] * (64.0f - (float)k2_weights_tbl[ni][s]) + (float)actualHi.m_c[ref_ch] * (float)k2_weights_tbl[ni][s] + 32.0f) * (1.0f / 64.0f));
+						for (uint32_t i = 0; i < 16; i++)
+						{
+							uint32_t s = i % (N - 1);
+							int mid = (int)((tc1_pal[s] + tc1_pal[s + 1]) / 2u);
+							px[i].m_c[0] = alpha_only_tie ? 0 : mid;
+							px[i].m_c[1] = alpha_only_tie ? 0 : mid;
+							px[i].m_c[2] = alpha_only_tie ? 0 : mid;
+							px[i].m_c[3] = mid;
+						}
+					}
+					else if (tc == 2)
+					{
+						// Guaranteed 1e+10f perceptual sentinel trigger
+						lo.m_c[0] = 0; lo.m_c[1] = 0; lo.m_c[2] = 0; lo.m_c[3] = 0;
+						hi.m_c[0] = 0; hi.m_c[1] = 0; hi.m_c[2] = 0; hi.m_c[3] = 0;
+						for (uint32_t i = 0; i < 16; i++) { px[i].m_c[0] = 255; px[i].m_c[1] = 255; px[i].m_c[2] = 255; px[i].m_c[3] = 255; }
+						w[0] = 1000000u; w[1] = 1000000u; w[2] = 1000000u; w[3] = 1000000u;
+					}
+					else if (tc == 3)
+					{
+						// Zero weights {0,0,0,0} -> all errors 0.0f -> full N-way tie!
+						lo.m_c[0] = 5; lo.m_c[1] = 10; lo.m_c[2] = 15; lo.m_c[3] = 20;
+						hi.m_c[0] = 50; hi.m_c[1] = 55; hi.m_c[2] = 60; hi.m_c[3] = 63;
+						for (uint32_t i = 0; i < 16; i++) { px[i].m_c[0] = (int)(i * 16); px[i].m_c[1] = 255 - (int)(i * 15); px[i].m_c[2] = 128; px[i].m_c[3] = 200; }
+						w[0] = 0; w[1] = 0; w[2] = 0; w[3] = 0;
+					}
+					else
+					{
+						uint64_t r0 = bc7e_st_splitmix64(rng), r1 = bc7e_st_splitmix64(rng);
+						lo.m_c[0] = (int)(r0 & 63); lo.m_c[1] = (int)((r0 >> 6) & 63); lo.m_c[2] = (int)((r0 >> 12) & 63); lo.m_c[3] = (int)((r0 >> 18) & 63);
+						hi.m_c[0] = (int)(r1 & 63); hi.m_c[1] = (int)((r1 >> 6) & 63); hi.m_c[2] = (int)((r1 >> 12) & 63); hi.m_c[3] = (int)((r1 >> 18) & 63);
+						for (uint32_t i = 0; i < 16; i++)
+						{
+							uint64_t rp = bc7e_st_splitmix64(rng);
+							px[i].m_c[0] = (int)(rp & 255); px[i].m_c[1] = (int)((rp >> 8) & 255);
+							px[i].m_c[2] = (int)((rp >> 16) & 255); px[i].m_c[3] = (int)((rp >> 24) & 255);
+						}
+						if (tc & 1) { w[0] = 5; w[1] = 7; w[2] = 3; w[3] = 9; }
+					}
+
+					for (int c = 0; c < 4; c++) ccp.m_weights[c] = w[c];
+
+					int32_t sel_sc[16], tmp_sc[16], sel_si[16], tmp_si[16];
+					memset(sel_sc, 0xCC, sizeof(sel_sc)); memset(tmp_sc, 0xCC, sizeof(tmp_sc));
+					memset(sel_si, 0xCC, sizeof(sel_si)); memset(tmp_si, 0xCC, sizeof(tmp_si));
+
+					color_cell_compressor_results res_sc, res_si;
+					memset(&res_sc, 0, sizeof(res_sc)); memset(&res_si, 0, sizeof(res_si));
+					res_sc.m_best_overall_err = UINT64_MAX; res_sc.m_pSelectors = sel_sc; res_sc.m_pSelectors_temp = tmp_sc;
+					res_si.m_best_overall_err = UINT64_MAX; res_si.m_pSelectors = sel_si; res_si.m_pSelectors_temp = tmp_si;
+
+					bc7e_set_simd_backend_override(bc7e_simd_backend::cScalar);
+					const uint64_t err_sc = evaluate_solution(&lo, &hi, pbits, &ccp, &res_sc, num_pixels, px);
+
+					bc7e_set_simd_backend_override(backend);
+					const uint64_t err_si = evaluate_solution(&lo, &hi, pbits, &ccp, &res_si, num_pixels, px);
+
+					st.m_k2_checks++;
+					if (perc && tc == 2 && err_sc >= (uint64_t)num_pixels * 10000000000ULL)
+						st.m_k2_sentinel_hits[ni]++;
+
+					// Compare full 16-entry buffers (including 0xCC tail guards beyond num_pixels!) and m_pSelectors!
+					if (err_sc != err_si || memcmp(tmp_sc, tmp_si, sizeof(tmp_sc)) != 0 || memcmp(sel_sc, sel_si, sizeof(sel_sc)) != 0)
+					{
+						fprintf(stderr, "DIRECT K2 MISMATCH backend=%s N=%u perc=%d alpha=%d tc=%u np=%u: err sc=%llu si=%llu\n",
+							bc7e_simd_backend_name(backend), N, perc, has_alpha, tc, num_pixels,
+							(unsigned long long)err_sc, (unsigned long long)err_si);
+						return false;
+					}
+
+					// Verify tc==1 truly hit exact lane-boundary midpoint ties (3<->4, 7<->8, 11<->12) with expected tie-break:
+					// - linear N=16 (RGB/RGBA) uses analytical projection (selects lower index s on err0==err1)
+					// - linear N=8 (RGB/RGBA) uses full palette <= / bsr32 (selects higher index s+1)
+					// - perceptual+alpha (alpha-only exact tie) uses full palette < / ctz32 (selects lower index s)
+					// (perceptual RGB-only has 1-ULP Y=.2126*r+.7152*g+.0722*b rounding so exact tie isn't expected, though scalar==SIMD is still asserted above)
+					if ((tc == 1) && (!perc || has_alpha))
+					{
+						static const uint32_t k_boundaries[3] = { 3u, 7u, 11u };
+						for (uint32_t bi = 0; bi < 3u; bi++)
+						{
+							const uint32_t s = k_boundaries[bi];
+							if (s + 1u < N)
+							{
+								const int32_t want_sel = (perc || (N == 16u)) ? (int32_t)s : (int32_t)(s + 1u);
+								if ((((tc1_pal[s] + tc1_pal[s + 1u]) & 1u) != 0u) || (sel_sc[s] != want_sel))
+								{
+									fprintf(stderr, "DIRECT K2 LANE-BOUNDARY TIE FAIL backend=%s N=%u perc=%d alpha=%d boundary=%u<->%u pal=(%u,%u) sel=%d want=%d\n",
+										bc7e_simd_backend_name(backend), N, perc, has_alpha, s, s + 1u, tc1_pal[s], tc1_pal[s + 1u], sel_sc[s], want_sel);
+									return false;
+								}
+								if (perc)
+									k2_lane_tie_hits_perc[bi]++;
+								else
+									k2_lane_tie_hits_lin[bi]++;
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if (k2_lane_tie_hits_lin[0] == 0 || k2_lane_tie_hits_lin[1] == 0 || k2_lane_tie_hits_lin[2] == 0 ||
+		k2_lane_tie_hits_perc[0] == 0 || k2_lane_tie_hits_perc[1] == 0 || k2_lane_tie_hits_perc[2] == 0)
+	{
+		fprintf(stderr, "DIRECT K2 NON-VACUITY FAIL: lane-boundary tie hits lin=(%llu,%llu,%llu) perc=(%llu,%llu,%llu)\n",
+			(unsigned long long)k2_lane_tie_hits_lin[0], (unsigned long long)k2_lane_tie_hits_lin[1], (unsigned long long)k2_lane_tie_hits_lin[2],
+			(unsigned long long)k2_lane_tie_hits_perc[0], (unsigned long long)k2_lane_tie_hits_perc[1], (unsigned long long)k2_lane_tie_hits_perc[2]);
+		return false;
+	}
+
+	if (st.m_k2_sentinel_hits[0] == 0 || st.m_k2_sentinel_hits[1] == 0 || st.m_k2_sentinel_hits[2] == 0)
+	{
+		fprintf(stderr, "DIRECT K2 NON-VACUITY FAIL: 1e+10f sentinel hits = (%llu, %llu, %llu)\n",
+			(unsigned long long)st.m_k2_sentinel_hits[0], (unsigned long long)st.m_k2_sentinel_hits[1], (unsigned long long)st.m_k2_sentinel_hits[2]);
+		return false;
+	}
+
+	// -------------------------------------------------------------------------
+	// 3. Direct K3 tests: k3_pack_alpha16_* + k3_eval_alpha16_* + k3_unpack_sels16_*
+	//    for num_vals={4,8}, equidistant ties (lowest index wins), weight_a <= 66051
+	//    with forced be==255 boundary, PLUS real production Mode 4/5 overflow-guard
+	//    parity check for weight_a in {66052, 100000, UINT32_MAX}!
+	// -------------------------------------------------------------------------
+#if BASISU_BC7E_HAS_SSE41 || BASISU_BC7E_HAS_NEON
+	if (backend != bc7e_simd_backend::cScalar)
+	{
+		const uint32_t k3_num_vals[2] = { 4, 8 };
+		const uint32_t k3_simd_weights[] = { 0u, 1u, 9u, 66051u };
+		for (uint32_t nvi = 0; nvi < 2; nvi++)
+		{
+			const uint32_t nv = k3_num_vals[nvi];
+			for (uint32_t wi = 0; wi < sizeof(k3_simd_weights) / sizeof(k3_simd_weights[0]); wi++)
+			{
+				const uint32_t wa = k3_simd_weights[wi];
+				for (uint32_t tc = 0; tc < 32; tc++)
+				{
+					int32_t px_i32[16 * 4];
+					memset(px_i32, 0, sizeof(px_i32));
+					int32_t vals[8] = {};
+					if (tc == 0)
+					{
+						// Forced be == 255 for all 16 pixels! (exact 255^2 * 66051 <= UINT32_MAX boundary)
+						for (uint32_t i = 0; i < 16; i++) px_i32[i * 4 + 3] = 255;
+						for (uint32_t s = 0; s < nv; s++) vals[s] = 0;
+					}
+					else if (tc == 1)
+					{
+						// Exact equidistant tie: pixel = 100, vals = {80, 120, 80, 120, ...} -> lowest selector 0 must win!
+						for (uint32_t i = 0; i < 16; i++) px_i32[i * 4 + 3] = 100;
+						for (uint32_t s = 0; s < nv; s++) vals[s] = (s & 1) ? 120 : 80;
+					}
+					else if (tc == 2)
+					{
+						// Exact equidistant tie at higher selector indices -> selector 2 must win!
+						for (uint32_t i = 0; i < 16; i++) px_i32[i * 4 + 3] = 60;
+						vals[0] = 0; vals[1] = 10; vals[2] = 50; vals[3] = 70;
+						if (nv == 8) { vals[4] = 50; vals[5] = 70; vals[6] = 200; vals[7] = 255; }
+					}
+					else
+					{
+						for (uint32_t i = 0; i < 16; i++) px_i32[i * 4 + 3] = (int32_t)(bc7e_st_splitmix64(rng) & 255);
+						uint32_t a0 = (uint32_t)(bc7e_st_splitmix64(rng) & 255);
+						uint32_t a1 = (uint32_t)(bc7e_st_splitmix64(rng) & 255);
+						const uint32_t* pw = (nv == 4) ? g_bc7_weights2 : g_bc7_weights3;
+						for (uint32_t s = 0; s < nv; s++)
+							vals[s] = (int32_t)((a0 * (64 - pw[s]) + a1 * pw[s] + 32) >> 6);
+					}
+
+					uint64_t err_sc = 0;
+					int32_t sel_sc[16];
+					for (uint32_t p = 0; p < 16; p++)
+					{
+						uint32_t be = UINT32_MAX;
+						uint32_t bs = 0;
+						for (uint32_t s = 0; s < nv; s++)
+						{
+							const int d = px_i32[p * 4 + 3] - vals[s];
+							const uint32_t e = (uint32_t)(d < 0 ? -d : d);
+							if (e < be) { be = e; bs = s; }
+						}
+						if (be == 255u && wa == 66051u)
+							st.m_k3_be255_hits++;
+						err_sc += (uint64_t)be * (uint64_t)be * (uint64_t)wa;
+						sel_sc[p] = (int32_t)bs;
+					}
+
+					uint64_t err_si = 0;
+					int32_t sel_si[16];
+					memset(sel_si, 0xCC, sizeof(sel_si));
+#if BASISU_BC7E_HAS_SSE41
+					const __m128i a16 = simd_detail::k3_pack_alpha16_sse41(px_i32);
+					__m128i sels_u8 = _mm_setzero_si128();
+					err_si = simd_detail::k3_eval_alpha16_sse41(a16, vals, nv, wa, sels_u8);
+					simd_detail::k3_unpack_sels16_sse41(sels_u8, sel_si);
+#elif BASISU_BC7E_HAS_NEON
+					const uint8x16_t a16 = simd_detail::k3_pack_alpha16_neon(px_i32);
+					uint8x16_t sels_u8 = vdupq_n_u8(0);
+					err_si = simd_detail::k3_eval_alpha16_neon(a16, vals, nv, wa, sels_u8);
+					simd_detail::k3_unpack_sels16_neon(sels_u8, sel_si);
+#endif
+					st.m_k3_checks++;
+					if (err_sc != err_si || memcmp(sel_sc, sel_si, sizeof(sel_sc)) != 0)
+					{
+						fprintf(stderr, "DIRECT K3 MISMATCH backend=%s nv=%u wa=%u tc=%u: sc=%llu si=%llu\n",
+							bc7e_simd_backend_name(backend), nv, wa, tc,
+							(unsigned long long)err_sc, (unsigned long long)err_si);
+						return false;
+					}
+				}
+			}
+		}
+
+		// Real production overflow-guard verification for weight_a > 66051u (modes 4 & 5, rot=0, alpha 0/255)
+		const uint32_t k3_ovf_weights[3] = { 66052u, 100000u, UINT32_MAX };
+		uint32_t ovf_px[16];
+		for (uint32_t i = 0; i < 16; i++)
+			ovf_px[i] = ((i * 17u) & 255u) | (((255u - i * 13u) & 255u) << 8) | (((i * 29u) & 255u) << 16) | (((i & 1u) ? 255u : 0u) << 24);
+		const bool prev_cnt_en = bc7e_get_simd_dispatch_counters_enabled();
+		bc7e_set_simd_dispatch_counters_enabled(true);
+		for (uint32_t oi = 0; oi < 3; oi++)
+		{
+			for (uint32_t mode = 4; mode <= 5; mode++)
+			{
+				bc7e_compress_block_params p;
+				bc7e_compress_block_params_init_fast(&p, false);
+				p.m_alpha_settings.m_use_mode4 = true;
+				p.m_alpha_settings.m_use_mode5 = true;
+				p.m_uber_level = 2;
+				for (int c = 0; c < 4; c++) p.m_weights[c] = k3_ovf_weights[oi];
+
+				uint64_t b_sc[2] = {}, b_si[2] = {};
+				bc7e_set_simd_backend_override(bc7e_simd_backend::cScalar);
+				const uint64_t e_sc = bc7e_compress_block_single_mode(b_sc, ovf_px, &p, mode, -1, 0, 0);
+
+				bc7e_set_simd_backend_override(backend);
+				bc7e_reset_simd_dispatch_counters();
+				const uint64_t e_si = bc7e_compress_block_single_mode(b_si, ovf_px, &p, mode, -1, 0, 0);
+				const auto cnt = bc7e_get_simd_dispatch_counters();
+				st.m_k3_checks++;
+				if (e_sc != e_si || b_sc[0] != b_si[0] || b_sc[1] != b_si[1] || cnt.m_k3_scalar == 0 || cnt.m_k3_sse41 != 0 || cnt.m_k3_neon != 0)
+				{
+					fprintf(stderr, "DIRECT K3 OVERFLOW GUARD FAIL backend=%s mode=%u wa=%u sc=%llu si=%llu k3_cnt=(%llu,%llu,%llu)\n",
+						bc7e_simd_backend_name(backend), mode, k3_ovf_weights[oi],
+						(unsigned long long)e_sc, (unsigned long long)e_si,
+						(unsigned long long)cnt.m_k3_scalar, (unsigned long long)cnt.m_k3_sse41, (unsigned long long)cnt.m_k3_neon);
+					bc7e_set_simd_dispatch_counters_enabled(prev_cnt_en);
+					return false;
+				}
+			}
+		}
+		bc7e_set_simd_dispatch_counters_enabled(prev_cnt_en);
+
+		if (st.m_k3_be255_hits == 0)
+		{
+			fprintf(stderr, "DIRECT K3 NON-VACUITY FAIL: be==255 hits == 0\n");
+			return false;
+		}
+	}
+#endif
+
+	return true;
+}
+#endif // BASISU_BC7E_ENABLE_SELF_TESTS
 
 } // namespace bc7e_scalar

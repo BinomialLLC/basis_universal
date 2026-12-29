@@ -1,830 +1,2974 @@
 <!--
-   Very simple .basis LDR texture video tester. (HDR texture video is supported by the library, but not this sample yet.)
-   Example command lines to encode a texture video file from another video file:
-     ffmpeg -i "castle.mp4" pic%04d.png
-     ETC1S: basisu -basis -comp_level 2 -tex_type video -multifile_printf "pic%04u.png" -multifile_num 600 -multifile_first 1 -max_selectors 16128 -max_endpoints 16128 -endpoint_rdo_thresh 1.05 -selector_rdo_thresh 1.05 -resample_factor .5 -debug
-	 XUASTC LDR: basisu -basis -tex_type video -multifile_printf "pic%04u.png" -multifile_num 600 -multifile_first 1 -xuastc_ldr_10x10 -quality 60 -effort 9 -debug -resample_factor .5
+   Basis Universal v3.0 LDR Texture Video Viewer (.ktx2 & .basis).
+   See webgl/video_test/README.md for local COOP/COEP serving and integration notes.
+
+   Example v3.0 CLI commands to encode a texture video from numbered PNG frames (pic0001.png .. pic0600.png):
+     ffmpeg -i "clip.mp4" pic%04d.png
+     XUASTC LDR (.ktx2, 12x12, 24 FPS):
+       basisu -ktx2 -tex_type video -multifile_printf "pic%04u.png" -multifile_num 600 -multifile_first 1 -xuastc_ldr_12x12 -quality 75 -effort 3 -ktx2_animdata_duration 1 -ktx2_animdata_timescale 24
+     XUBC7 (.ktx2, 24 FPS):
+       basisu -ktx2 -tex_type video -multifile_printf "pic%04u.png" -multifile_num 600 -multifile_first 1 -xubc7 -quality 80 -effort 3 -ktx2_animdata_duration 1 -ktx2_animdata_timescale 24
+     ETC1S (.ktx2, 24 FPS):
+       basisu -ktx2 -tex_type video -multifile_printf "pic%04u.png" -multifile_num 600 -multifile_first 1 -etc1s -quality 50 -effort 2 -ktx2_animdata_duration 1 -ktx2_animdata_timescale 24
+     Note: .ktx2 defaults KTXanimData to 15 FPS unless -ktx2_animdata_duration/timescale are set;
+           for .basis container output, use -basis and -framerate 24 (sets usPerFrame in header).
 -->
 <!doctype html>
-<html>
+<html lang="en">
 <head>
-   <script src="renderer.js"></script>
-   <script src="../transcoder/build/basis_transcoder.js"></script>
-
-   <script type="text/javascript">
-      
-      function log(s) 
-      {
-         var div = document.createElement('div');
-         div.innerHTML = s;
-         document.getElementById('logger').appendChild(div);
-      }
-
-      function logTime(desc, t) 
-      {
-         log(t + 'ms ' + desc);
-      }
-
-      function isDef(v) 
-      {
-         return typeof v != 'undefined';
-      }
-
-      function elem(id) 
-      {
-         return document.getElementById(id);
-      }
-
-      function setButtonState(buttonId, state) 
-      {
-         document.getElementById(buttonId).disabled = !state; // If state is true, enable button; otherwise, disable it
-      }
-
-      function dataLoadError(msg) 
-      {
-         log(msg);
-      }
-      
-      function setCanvasSize(width, height)
-      {
-          var canvas = elem('canvas');
-
-          canvas.width = width;
-          canvas.height = height;
-     
-          canvas.style.width  = width + 'px';
-          canvas.style.height = height + 'px';
-       }
-
-      function loadArrayBuffer(uri, callback, errorCallback) 
-      {
-         log('Loading ' + uri + '...');
-
-         var xhr = new XMLHttpRequest();
-         xhr.responseType = "arraybuffer";
-         xhr.open('GET', uri, true);
-
-         xhr.onreadystatechange = function (e) {
-            if (xhr.readyState == 4) { // Request is done
-               if (xhr.status == 200) {
-                  // Success, call the callback with the response
-                  callback(xhr.response);
-               } else {
-                  // Error, call the errorCallback with the status
-                  errorCallback('Failed to load file. Status: ' + xhr.status + ' - ' + xhr.statusText);
-               }
-            }
-         };
-
-         xhr.onerror = function (e) {
-            // Network error or request couldn't be made
-            errorCallback('Network error or request failed.');
-         };
-
-         xhr.send(null);
-      }
-
-      // ASTC format, from:
-      // https://www.khronos.org/registry/webgl/extensions/WEBGL_compressed_texture_astc/
-      COMPRESSED_RGBA_ASTC_4x4_KHR = 0x93B0;
-      COMPRESSED_RGBA_ASTC_5x4_KHR = 0x93B1;
-      COMPRESSED_RGBA_ASTC_5x5_KHR = 0x93B2;
-      COMPRESSED_RGBA_ASTC_6x5_KHR = 0x93B3;
-      COMPRESSED_RGBA_ASTC_6x6_KHR = 0x93B4;
-      COMPRESSED_RGBA_ASTC_8x5_KHR = 0x93B5;
-      COMPRESSED_RGBA_ASTC_8x6_KHR = 0x93B6;
-      COMPRESSED_RGBA_ASTC_10x5_KHR = 0x93B8;
-      COMPRESSED_RGBA_ASTC_10x6_KHR = 0x93B9;
-      COMPRESSED_RGBA_ASTC_10x8_KHR = 0x93BA;
-      COMPRESSED_RGBA_ASTC_8x8_KHR = 0x93B7;  // note the WebGL block order is not the standard ASTC block order
-      COMPRESSED_RGBA_ASTC_10x10_KHR = 0x93BB;
-      COMPRESSED_RGBA_ASTC_12x10_KHR = 0x93BC;
-      COMPRESSED_RGBA_ASTC_12x12_KHR = 0x93BD;
-   
-      // ASTC sRGB variants
-      COMPRESSED_SRGBA_ASTC_4x4_KHR = 0x93D0;
-      COMPRESSED_SRGBA_ASTC_5x4_KHR = 0x93D1;
-      COMPRESSED_SRGBA_ASTC_5x5_KHR = 0x93D2;
-      COMPRESSED_SRGBA_ASTC_6x5_KHR = 0x93D3;
-      COMPRESSED_SRGBA_ASTC_6x6_KHR = 0x93D4;
-      COMPRESSED_SRGBA_ASTC_8x5_KHR = 0x93D5;
-      COMPRESSED_SRGBA_ASTC_8x6_KHR = 0x93D6;
-      COMPRESSED_SRGBA_ASTC_10x5_KHR = 0x93D8;
-      COMPRESSED_SRGBA_ASTC_10x6_KHR = 0x93D9;
-      COMPRESSED_SRGBA_ASTC_8x8_KHR = 0x93D7;  // note the WebGL block order is not the standard ASTC block order
-      COMPRESSED_SRGBA_ASTC_10x8_KHR = 0x93DA;
-      COMPRESSED_SRGBA_ASTC_10x10_KHR = 0x93DB;
-      COMPRESSED_SRGBA_ASTC_12x10_KHR = 0x93DC;
-      COMPRESSED_SRGBA_ASTC_12x12_KHR = 0x93DD;
-
-      // DXT formats, from:
-      // http://www.khronos.org/registry/webgl/extensions/WEBGL_compressed_texture_s3tc/
-      COMPRESSED_RGB_S3TC_DXT1_EXT = 0x83F0;
-      COMPRESSED_RGBA_S3TC_DXT1_EXT = 0x83F1;
-      COMPRESSED_RGBA_S3TC_DXT3_EXT = 0x83F2;
-      COMPRESSED_RGBA_S3TC_DXT5_EXT = 0x83F3;
-
-      // BC6H/BC7 formats, from:
-      // https://www.khronos.org/registry/webgl/extensions/EXT_texture_compression_bptc/
-      COMPRESSED_RGBA_BPTC_UNORM = 0x8E8C;
-      COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT_EXT = 0x8E8F;
-
-      // ETC format, from:
-      // https://www.khronos.org/registry/webgl/extensions/WEBGL_compressed_texture_etc1/
-      COMPRESSED_RGB_ETC1_WEBGL = 0x8D64;
-
-      // PVRTC format, from:
-      // https://www.khronos.org/registry/webgl/extensions/WEBGL_compressed_texture_pvrtc/
-      COMPRESSED_RGB_PVRTC_4BPPV1_IMG = 0x8C00;
-      COMPRESSED_RGBA_PVRTC_4BPPV1_IMG = 0x8C02;
-
-      // Half float RGBA, from:
-      // https://registry.khronos.org/webgl/extensions/OES_texture_half_float/
-      HALF_FLOAT_OES = 0x8D61;
-
-      // Same as the Module.transcoder_texture_format enum
-      BASIS_FORMAT =
-      {
-         cTFETC1: 0,
-         cTFETC2: 1,
-         cTFBC1: 2,
-         cTFBC3: 3,
-         cTFBC4: 4,
-         cTFBC5: 5,
-         cTFBC7: 6,
-         cTFPVRTC1_4_RGB: 8,
-         cTFPVRTC1_4_RGBA: 9,
-         cTFASTC_4x4: 10,
-         cTFATC_RGB: 11,
-         cTFATC_RGBA_INTERPOLATED_ALPHA: 12,
-         cTFRGBA32: 13,
-         cTFRGB565: 14,
-         cTFBGR565: 15,
-         cTFRGBA4444: 16,
-         cTFFXT1_RGB: 17,
-         cTFPVRTC2_4_RGB: 18,
-         cTFPVRTC2_4_RGBA: 19,
-         cTFETC2_EAC_R11: 20,
-         cTFETC2_EAC_RG11: 21,
-         cTFBC6H: 22,
-         cTFASTC_HDR_4x4_RGBA: 23,
-         cTFRGB_HALF: 24,
-         cTFRGBA_HALF: 25,
-         cTFRGB_9E5: 26,
-         cTFASTC_HDR_6x6_RGBA: 27,
-         cTFASTC_LDR_5x4_RGBA: 28,
-         cTFASTC_LDR_5x5_RGBA: 29,
-         cTFASTC_LDR_6x5_RGBA: 30,
-         cTFASTC_LDR_6x6_RGBA: 31,
-         cTFASTC_LDR_8x5_RGBA: 32,
-         cTFASTC_LDR_8x6_RGBA: 33,
-         cTFASTC_LDR_10x5_RGBA: 34,
-         cTFASTC_LDR_10x6_RGBA: 35,
-         cTFASTC_LDR_8x8_RGBA: 36,
-         cTFASTC_LDR_10x8_RGBA: 37,
-         cTFASTC_LDR_10x10_RGBA: 38,
-         cTFASTC_LDR_12x10_RGBA: 39,
-         cTFASTC_LDR_12x12_RGBA: 40
-      };
-
-      BASIS_DEBUG_FLAGS = 
-      {
-         DEBUG_FLAG_VIS_CR: 1,
-         DEBUG_FLAG_VIS_SELS: 2,
-         DEBUG_FLAG_VIS_ENDPOINTS: 4
-      };
-
-      BASIS_FORMAT_NAMES = {};
-      
-      for (var name in BASIS_FORMAT) 
-      {
-         BASIS_FORMAT_NAMES[BASIS_FORMAT[name]] = name;
-      }
-	  
-	  const ASTC_FORMAT_MAP = {};
-	  
-	  // LDR ASTC
-      ASTC_FORMAT_MAP[BASIS_FORMAT.cTFASTC_4x4]           = COMPRESSED_RGBA_ASTC_4x4_KHR;
-      ASTC_FORMAT_MAP[BASIS_FORMAT.cTFASTC_LDR_5x4_RGBA]  = COMPRESSED_RGBA_ASTC_5x4_KHR;
-      ASTC_FORMAT_MAP[BASIS_FORMAT.cTFASTC_LDR_5x5_RGBA]  = COMPRESSED_RGBA_ASTC_5x5_KHR;
-      ASTC_FORMAT_MAP[BASIS_FORMAT.cTFASTC_LDR_6x5_RGBA]  = COMPRESSED_RGBA_ASTC_6x5_KHR;
-      ASTC_FORMAT_MAP[BASIS_FORMAT.cTFASTC_LDR_6x6_RGBA]  = COMPRESSED_RGBA_ASTC_6x6_KHR;
-      ASTC_FORMAT_MAP[BASIS_FORMAT.cTFASTC_LDR_8x5_RGBA]  = COMPRESSED_RGBA_ASTC_8x5_KHR;
-      ASTC_FORMAT_MAP[BASIS_FORMAT.cTFASTC_LDR_8x6_RGBA]  = COMPRESSED_RGBA_ASTC_8x6_KHR;
-      ASTC_FORMAT_MAP[BASIS_FORMAT.cTFASTC_LDR_10x5_RGBA] = COMPRESSED_RGBA_ASTC_10x5_KHR;
-      ASTC_FORMAT_MAP[BASIS_FORMAT.cTFASTC_LDR_10x6_RGBA] = COMPRESSED_RGBA_ASTC_10x6_KHR;
-      ASTC_FORMAT_MAP[BASIS_FORMAT.cTFASTC_LDR_8x8_RGBA]  = COMPRESSED_RGBA_ASTC_8x8_KHR;
-      ASTC_FORMAT_MAP[BASIS_FORMAT.cTFASTC_LDR_10x8_RGBA] = COMPRESSED_RGBA_ASTC_10x8_KHR;
-      ASTC_FORMAT_MAP[BASIS_FORMAT.cTFASTC_LDR_10x10_RGBA]= COMPRESSED_RGBA_ASTC_10x10_KHR;
-      ASTC_FORMAT_MAP[BASIS_FORMAT.cTFASTC_LDR_12x10_RGBA]= COMPRESSED_RGBA_ASTC_12x10_KHR;
-      ASTC_FORMAT_MAP[BASIS_FORMAT.cTFASTC_LDR_12x12_RGBA]= COMPRESSED_RGBA_ASTC_12x12_KHR;
-
-      DXT_FORMAT_MAP = {};
-      DXT_FORMAT_MAP[BASIS_FORMAT.cTFBC1] = COMPRESSED_RGB_S3TC_DXT1_EXT;
-      DXT_FORMAT_MAP[BASIS_FORMAT.cTFBC3] = COMPRESSED_RGBA_S3TC_DXT5_EXT;
-      DXT_FORMAT_MAP[BASIS_FORMAT.cTFBC7] = COMPRESSED_RGBA_BPTC_UNORM;
-
-      var g_astcSupported = false;
-      var g_etcSupported = false;
-      var g_dxtSupported = false;
-      var g_bc7Supported = false;
-      var g_bc6hSupported = false;
-      var g_astcHDRSupported = false;
-      var g_rgbaHalfSupported = false;
-      var g_halfFloatWebGLFormat = 0;
-      var g_pvrtcSupported = false;
-            
-      var g_basisFile = 0;
-      var g_tex = null, g_width = 0, g_height = 0, g_numImages = 0, g_numLevels = 0, g_hasAlpha = false, g_transcodeFormat = BASIS_FORMAT.cTFETC1;
-	  var g_blockWidth = 4, g_blockHeight = 4;      
-	  
-      var g_displayWidth = 0, g_displayHeight = 0;
-      var g_alignedWidth = 0, g_alignedHeight = 0;
-      var g_curImageIndex = 0;
-      var g_drawMode = 0;
-	  
-	  var g_thenTime = 0;
-      var g_timeSinceLastFrame = 0;
-      var g_framerateLimit = true;
-      var g_pausedFlag = false;
-      var g_frameRate = 24.0;
-	  var g_rewindFlag = 0;
-
-      var g_dataLoadedCountDown;
-      var g_receivedFileData;
-      var g_forceBC1Flag = 0;
-
-      function redraw() 
-      {
-         if ((!g_tex) || (!g_width) || (!g_displayWidth))
-            return;
-
-         renderer.drawTexture(g_tex, g_displayWidth, g_displayHeight, g_drawMode);
-      }
-
-      function closeBasisFile() 
-      {
-         if (g_basisFile) 
-         {
-            g_basisFile.close();
-            g_basisFile.delete();
-            g_basisFile = 0;
-         }
-
-         renderer.deleteTexture(g_tex);
-         g_tex = null;
-
-         g_width = 0;
-         g_height = 0;
-         g_numImages = 0;
-         g_numLevels = 0;
-         g_hasAlpha = 0;
-
-         g_displayWidth = 0;
-         g_displayHeight = 0;
-         g_alignedWidth = 0;
-         g_alignedHeight = 0;
-         g_curImageIndex = 0;
-
-         g_thenTime = 0;
-         g_timeSinceLastFrame = 0;
-         g_framerateLimit = true;
-         g_pausedFlag = false;
-         g_frameRate = 24.0;
-         g_rewindFlag = 0;
-      }
-
-      function transcodeFrame() 
-      {
-         if (!g_basisFile)
-            return;
-
-         const { BasisFile, initializeBasis } = Module;
-
-         //const isUncompressedFormat = Module.formatIsUncompressed(g_transcodeFormat);
-         //const bytesPerBlockOrPixel = Module.getBytesPerBlockOrPixel(g_transcodeFormat);
-
-         const dstSize = g_basisFile.getImageTranscodedSizeInBytes(g_curImageIndex, 0, g_transcodeFormat);
-		 
-         const dst = new Uint8Array(dstSize);
-
-         if (!g_basisFile.transcodeImage(dst, g_curImageIndex, 0, g_transcodeFormat, 0, 0)) 
-         {
-            log('g_basisFile.transcodeImage failed');
-            console.warn('transcodeImage failed');
-
-            closeBasisFile();
-
-            return;
-         }
-		 
-		 const astcInternalFormat = ASTC_FORMAT_MAP[g_transcodeFormat];
-		 
-         // Create or update the WebGL texture object.
-         if (astcInternalFormat !== undefined)
-         {
-            if (g_tex)
-               renderer.updateCompressedTexture(g_tex, dst, g_alignedWidth, g_alignedHeight, astcInternalFormat);
-            else
-               g_tex = renderer.createCompressedTexture(dst, g_alignedWidth, g_alignedHeight, astcInternalFormat);
-         }
-         else if ((g_transcodeFormat === BASIS_FORMAT.cTFBC3) || (g_transcodeFormat === BASIS_FORMAT.cTFBC1) || (g_transcodeFormat == BASIS_FORMAT.cTFBC7)) 
-         {
-            if (g_tex)
-               renderer.updateCompressedTexture(g_tex, dst, g_alignedWidth, g_alignedHeight, DXT_FORMAT_MAP[g_transcodeFormat]);
-            else
-               g_tex = renderer.createCompressedTexture(dst, g_alignedWidth, g_alignedHeight, DXT_FORMAT_MAP[g_transcodeFormat]);
-         }
-         else if (g_transcodeFormat === BASIS_FORMAT.cTFETC1) 
-         {
-            if (g_tex)
-               renderer.updateCompressedTexture(g_tex, dst, g_alignedWidth, g_alignedHeight, COMPRESSED_RGB_ETC1_WEBGL);
-            else
-               g_tex = renderer.createCompressedTexture(dst, g_alignedWidth, g_alignedHeight, COMPRESSED_RGB_ETC1_WEBGL);
-         }
-         else 
-         {
-            // Fallback for PVRTC1 or if no GPU g_tex formats are supported.
-            // Create or update 565 texture.
-            var dstTex = new Uint16Array(g_width * g_height);
-
-            // Convert the array of bytes to an array of uint16's.
-            var pix = 0;
-            for (var y = 0; y < g_height; y++)
-               for (var x = 0; x < g_width; x++, pix++)
-                  dstTex[pix] = dst[2 * pix + 0] | (dst[2 * pix + 1] << 8);
-
-            if (g_tex)
-               renderer.updateRgb565Texture(g_tex, dstTex, g_width, g_height);
-            else
-               g_tex = renderer.createRgb565Texture(dstTex, g_width, g_height);
-         }
-      }
-            
-      function frame(nowTime) 
-      {
-         if (g_dataLoadedCountDown > 0) 
-         {
-            g_dataLoadedCountDown = g_dataLoadedCountDown - 1;
-            
-            if (g_dataLoadedCountDown == 0) 
-            {
-               if (g_receivedFileData) 
-               {
-                  prepareBasisFile(g_receivedFileData);
-                  g_receivedFileData = null;
-               }
-            }
-         }
-
-         nowTime *= 0.001;  // convert to seconds
-
-         const deltaTime = nowTime - g_thenTime;
-         g_thenTime = nowTime;
-
-         if (g_basisFile != 0) 
-         {
-            if (g_curImageIndex >= g_numImages)
-               g_curImageIndex = 0;
-
-            transcodeFrame();
-
-            redraw()
-
-            if (g_rewindFlag != 0) 
-            {
-               g_curImageIndex = 0;
-               g_timeSinceLastFrame = 0;
-
-               g_rewindFlag = 0;
-            }
-            else if (g_pausedFlag) 
-            {
-               g_timeSinceLastFrame = 0;
-            }
-            else if (!g_framerateLimit) 
-            {
-               g_timeSinceLastFrame = 0;
-               g_curImageIndex++;
-            }
-            else 
-            {
-               g_timeSinceLastFrame += deltaTime;
-               if (g_timeSinceLastFrame > 1.0 / g_frameRate) 
-               {
-                  g_timeSinceLastFrame = g_timeSinceLastFrame % (1.0 / g_frameRate);
-
-                  g_curImageIndex++;
-               }
-            }
-
-            if (g_curImageIndex >= g_numImages)
-               g_curImageIndex = 0;
-         }
-
-         requestAnimationFrame(frame);
-      }
-
-      function prepareBasisFile(fileData) 
-      {
-         const { BasisFile, initializeBasis } = Module;
-
-         closeBasisFile();
-
-         var srcFileData = new Uint8Array(fileData);
-         var srcFileSize = srcFileData.length;
-
-         g_basisFile = new BasisFile(srcFileData);
-
-         if (!g_basisFile) 
-         {
-            log('Failed opening .basis file!');
-
-            return;
-         }
-
-         var is_hdr = g_basisFile.isHDR();
-         
-         if (is_hdr) 
-         {
-            log('HDR files not supported in this demo yet!');
-
-            closeBasisFile();
-
-            return;
-         }
-                 
-         g_width = g_basisFile.getImageWidth(0, 0);
-         g_height = g_basisFile.getImageHeight(0, 0);
-         
-         g_numImages = g_basisFile.getNumImages();
-         g_numLevels = g_basisFile.getNumLevels(0);
-         g_hasAlpha = g_basisFile.getHasAlpha();
-		 
-		 var basisTexFormat = g_basisFile.getBasisTexFormat();
-         
-         var is_astc_ldr = g_basisFile.isASTC_LDR();
-         var is_xuastc_ldr = g_basisFile.isXUASTC_LDR();
-
-         if (!g_width || !g_height || !g_numImages || !g_numLevels) 
-         {
-            log('Failed getting info from basis file!');
-
-            closeBasisFile();
-
-            return;
-         }
-
-         log('forceBC1: ' + g_forceBC1Flag);
-
-         var formatString = 'UNKNOWN';
-		 
-		 g_blockWidth = 4;
-		 g_blockHeight = 4;      
-         		 
-         if ((g_forceBC1Flag) && (g_dxtSupported)) 
-         {
-            g_transcodeFormat = BASIS_FORMAT.cTFBC1;
-            formatString = 'BC1';
-         }
-         else if (g_astcSupported) 
-         {
-            switch (basisTexFormat)
-            {
-                case Module.basis_tex_format.cASTC_LDR_4x4.value:    g_transcodeFormat = BASIS_FORMAT.cTFASTC_4x4; formatString = 'ASTC LDR 4x4'; g_blockWidth = 4; g_blockHeight = 4; break;
-                case Module.basis_tex_format.cASTC_LDR_5x4.value:    g_transcodeFormat = BASIS_FORMAT.cTFASTC_LDR_5x4_RGBA; formatString = 'ASTC LDR 5x4'; g_blockWidth = 5; g_blockHeight = 4; break;
-                case Module.basis_tex_format.cASTC_LDR_5x5.value:    g_transcodeFormat = BASIS_FORMAT.cTFASTC_LDR_5x5_RGBA; formatString = 'ASTC LDR 5x5'; g_blockWidth = 5; g_blockHeight = 5; break;
-                case Module.basis_tex_format.cASTC_LDR_6x5.value:    g_transcodeFormat = BASIS_FORMAT.cTFASTC_LDR_6x5_RGBA; formatString = 'ASTC LDR 6x5'; g_blockWidth = 6; g_blockHeight = 5; break;
-                case Module.basis_tex_format.cASTC_LDR_6x6.value:    g_transcodeFormat = BASIS_FORMAT.cTFASTC_LDR_6x6_RGBA; formatString = 'ASTC LDR 6x6'; g_blockWidth = 6; g_blockHeight = 6; break;
-                case Module.basis_tex_format.cASTC_LDR_8x5.value:    g_transcodeFormat = BASIS_FORMAT.cTFASTC_LDR_8x5_RGBA; formatString = 'ASTC LDR 8x5'; g_blockWidth = 8; g_blockHeight = 5; break;
-                case Module.basis_tex_format.cASTC_LDR_8x6.value:    g_transcodeFormat = BASIS_FORMAT.cTFASTC_LDR_8x6_RGBA; formatString = 'ASTC LDR 8x6'; g_blockWidth = 8; g_blockHeight = 6; break;
-                case Module.basis_tex_format.cASTC_LDR_10x5.value:   g_transcodeFormat = BASIS_FORMAT.cTFASTC_LDR_10x5_RGBA; formatString = 'ASTC LDR 10x5'; g_blockWidth = 10; g_blockHeight = 5; break;
-                case Module.basis_tex_format.cASTC_LDR_10x6.value:   g_transcodeFormat = BASIS_FORMAT.cTFASTC_LDR_10x6_RGBA; formatString = 'ASTC LDR 10x6'; g_blockWidth = 10; g_blockHeight = 6; break;
-                case Module.basis_tex_format.cASTC_LDR_10x8.value:   g_transcodeFormat = BASIS_FORMAT.cTFASTC_LDR_10x8_RGBA; formatString = 'ASTC LDR 10x8'; g_blockWidth = 10; g_blockHeight = 8; break;
-                case Module.basis_tex_format.cASTC_LDR_8x8.value:    g_transcodeFormat = BASIS_FORMAT.cTFASTC_LDR_8x8_RGBA; formatString = 'ASTC LDR 8x8'; g_blockWidth = 8; g_blockHeight = 8; break;
-                case Module.basis_tex_format.cASTC_LDR_10x10.value:  g_transcodeFormat = BASIS_FORMAT.cTFASTC_LDR_10x10_RGBA; formatString = 'ASTC LDR 10x10'; g_blockWidth = 10; g_blockHeight = 10; break;
-                case Module.basis_tex_format.cASTC_LDR_12x10.value:  g_transcodeFormat = BASIS_FORMAT.cTFASTC_LDR_12x10_RGBA; formatString = 'ASTC LDR 12x10'; g_blockWidth = 12; g_blockHeight = 10; break;
-                case Module.basis_tex_format.cASTC_LDR_12x12.value:  g_transcodeFormat = BASIS_FORMAT.cTFASTC_LDR_12x12_RGBA; formatString = 'ASTC LDR 12x12'; g_blockWidth = 12; g_blockHeight = 12; break;
-
-                case Module.basis_tex_format.cXUASTC_LDR_4x4.value:  g_transcodeFormat = BASIS_FORMAT.cTFASTC_4x4; formatString = 'ASTC LDR 4x4'; g_blockWidth = 4; g_blockHeight = 4; break;
-                case Module.basis_tex_format.cXUASTC_LDR_5x4.value:  g_transcodeFormat = BASIS_FORMAT.cTFASTC_LDR_5x4_RGBA; formatString = 'ASTC LDR 5x4'; g_blockWidth = 5; g_blockHeight = 4; break;
-                case Module.basis_tex_format.cXUASTC_LDR_5x5.value:  g_transcodeFormat = BASIS_FORMAT.cTFASTC_LDR_5x5_RGBA; formatString = 'ASTC LDR 5x5'; g_blockWidth = 5; g_blockHeight = 5; break;
-                case Module.basis_tex_format.cXUASTC_LDR_6x5.value:  g_transcodeFormat = BASIS_FORMAT.cTFASTC_LDR_6x5_RGBA; formatString = 'ASTC LDR 6x5'; g_blockWidth = 6; g_blockHeight = 5; break;
-                case Module.basis_tex_format.cXUASTC_LDR_6x6.value:  g_transcodeFormat = BASIS_FORMAT.cTFASTC_LDR_6x6_RGBA; formatString = 'ASTC LDR 6x6'; g_blockWidth = 6; g_blockHeight = 6; break;
-                case Module.basis_tex_format.cXUASTC_LDR_8x5.value:  g_transcodeFormat = BASIS_FORMAT.cTFASTC_LDR_8x5_RGBA; formatString = 'ASTC LDR 8x5'; g_blockWidth = 8; g_blockHeight = 5; break;
-                case Module.basis_tex_format.cXUASTC_LDR_8x6.value:  g_transcodeFormat = BASIS_FORMAT.cTFASTC_LDR_8x6_RGBA; formatString = 'ASTC LDR 8x6'; g_blockWidth = 8; g_blockHeight = 6; break;
-                case Module.basis_tex_format.cXUASTC_LDR_10x5.value: g_transcodeFormat = BASIS_FORMAT.cTFASTC_LDR_10x5_RGBA; formatString = 'ASTC LDR 10x5'; g_blockWidth = 10; g_blockHeight = 5; break;
-                case Module.basis_tex_format.cXUASTC_LDR_10x6.value: g_transcodeFormat = BASIS_FORMAT.cTFASTC_LDR_10x6_RGBA; formatString = 'ASTC LDR 10x6'; g_blockWidth = 10; g_blockHeight = 6; break;
-                case Module.basis_tex_format.cXUASTC_LDR_10x8.value: g_transcodeFormat = BASIS_FORMAT.cTFASTC_LDR_10x8_RGBA; formatString = 'ASTC LDR 10x8'; g_blockWidth = 10; g_blockHeight = 8; break;
-                case Module.basis_tex_format.cXUASTC_LDR_8x8.value:  g_transcodeFormat = BASIS_FORMAT.cTFASTC_LDR_8x8_RGBA; formatString = 'ASTC LDR 8x8'; g_blockWidth = 8; g_blockHeight = 8; break;
-                case Module.basis_tex_format.cXUASTC_LDR_10x10.value: g_transcodeFormat = BASIS_FORMAT.cTFASTC_LDR_10x10_RGBA; formatString = 'ASTC LDR 10x10'; g_blockWidth = 10; g_blockHeight = 10; break;
-                case Module.basis_tex_format.cXUASTC_LDR_12x10.value: g_transcodeFormat = BASIS_FORMAT.cTFASTC_LDR_12x10_RGBA; formatString = 'ASTC LDR 12x10'; g_blockWidth = 12; g_blockHeight = 10; break;
-                case Module.basis_tex_format.cXUASTC_LDR_12x12.value: g_transcodeFormat = BASIS_FORMAT.cTFASTC_LDR_12x12_RGBA; formatString = 'ASTC LDR 12x12'; g_blockWidth = 12; g_blockHeight = 12; break;
-
-                default:
-                    g_transcodeFormat = BASIS_FORMAT.cTFASTC_4x4;
-                    formatString = 'ASTC LDR 4x4';
-                break;
-            }
-         }
-         else if (g_etcSupported) 
-         {
-            g_transcodeFormat = BASIS_FORMAT.cTFETC1;
-            formatString = 'ETC1';
-         }
-         else if (g_bc7Supported) 
-         {
-            g_transcodeFormat = BASIS_FORMAT.cTFBC7;
-            formatString = 'BC7';
-         }
-         else if (g_dxtSupported) 
-         {
-            if (g_hasAlpha) 
-            {
-               g_transcodeFormat = BASIS_FORMAT.cTFBC3;
-               formatString = 'BC3';
-            }
-            else 
-            {
-               g_transcodeFormat = BASIS_FORMAT.cTFBC1;
-               formatString = 'BC1';
-            }
-         }
-         else 
-         {
-            g_transcodeFormat = BASIS_FORMAT.cTFRGB565;
-            formatString = 'RGB565';
-			
-			g_blockWidth = 1;
-			g_blockHeight = 1;
-         }
-
-         elem('format').innerText = formatString;
-
-         setButtonState('buttonVisCRs', (g_transcodeFormat == BASIS_FORMAT.cTFBC1));
-         setButtonState('buttonVisSels', (g_transcodeFormat == BASIS_FORMAT.cTFBC1));
-         setButtonState('buttonVisEnds', (g_transcodeFormat == BASIS_FORMAT.cTFBC1));
-
-         log('.basis file size: ' + srcFileSize);
-
-         if (g_numLevels == 1)
-            log('average bits/texel: ' + ((srcFileSize * 8.0) / (g_width * g_height * g_numImages)));
-
-         log('width: ' + g_width);
-         log('height: ' + g_height);
-         log('num basis file images: ' + g_numImages);
-         log('first image mipmap num levels: ' + g_numLevels);
-         log('has alpha: ' + g_hasAlpha);
-         log('block width: ' + g_blockWidth);
-         log('block height: ' + g_blockHeight);
-
-         g_alignedWidth = Math.floor((g_width + g_blockWidth - 1) / g_blockWidth) * g_blockWidth;
-         g_alignedHeight = Math.floor((g_height + g_blockHeight - 1) / g_blockHeight) * g_blockHeight;
-
-		 setCanvasSize(g_alignedWidth, g_alignedHeight);
-		 
-         g_displayWidth = g_alignedWidth;
-         g_displayHeight = g_alignedHeight;
-
-         if (!g_basisFile.startTranscoding()) 
-         {
-            log('basis_start_transcoding() failed!');
-
-            closeBasisFile();
-
-            return;
-         }
-      }
-
-      function dataLoaded(fileData) 
-      {
-         log('Done loading .basis file');
-
-         const { BasisFile, initializeBasis } = Module;
-
-         initializeBasis();
-
-         g_dataLoadedCountDown = 50;
-
-         g_receivedFileData = fileData;
-      }
-
-      function arrayBufferCopy(src, dst, dstByteOffset, numBytes) 
-      {
-         dst32Offset = dstByteOffset / 4;
-         var tail = (numBytes % 4);
-         var src32 = new Uint32Array(src.buffer, 0, (numBytes - tail) / 4);
-         var dst32 = new Uint32Array(dst.buffer);
-         
-		 for (var i = 0; i < src32.length; i++) 
-		 {
-            dst32[dst32Offset + i] = src32[i];
-         }
-		 
-         for (var i = numBytes - tail; i < numBytes; i++) 
-		 {
-            dst[dstByteOffset + i] = src[i];
-         }
-      }
-
-
-      function run() 
-      {
-         elem('logger').innerHTML = '';
-
-         loadArrayBuffer(elem('file').value, dataLoaded, dataLoadError);
-
-         requestAnimationFrame(frame);
-      }
-
-      function checkForGPUFormatSupport(gl) 
-      {
-         g_astcSupported = !!gl.getExtension('WEBGL_compressed_texture_astc');
-         g_etcSupported = !!gl.getExtension('WEBGL_compressed_texture_etc1');
-         g_dxtSupported = !!gl.getExtension('WEBGL_compressed_texture_s3tc');
-         g_pvrtcSupported = !!(gl.getExtension('WEBGL_compressed_texture_pvrtc')) || !!(gl.getExtension('WEBKIT_WEBGL_compressed_texture_pvrtc'));
-         g_bc7Supported = !!gl.getExtension('EXT_texture_compression_bptc');
-
-         // Check for BC6H support
-         {
-            var ext = gl.getExtension('EXT_texture_compression_bptc');
-            if (ext) 
-            {
-               g_bc6hSupported = !!ext.COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT_EXT;
-            }
-         }
-
-         // Check for ASTC HDR support
-         {
-            var ext = gl.getExtension('WEBGL_compressed_texture_astc');
-
-            if (ext) 
-            {
-               var supportedProfiles = ext.getSupportedProfiles();
-
-               var hdrProfiles = supportedProfiles.filter(profile => profile.includes('hdr'));
-
-               if (hdrProfiles.length > 0) {
-                  g_astcHDRSupported = true;
-               }
-            }
-         }
-
-         // Check for half-float texture support.
-         {
-            var ext = gl.getExtension('OES_texture_half_float');
-            if (ext) 
-            {
-               g_rgbaHalfSupported = true;
-               g_halfFloatWebGLFormat = ext.HALF_FLOAT_OES;
-            }
-         }
-
-         // HACK HACK - for testing uncompressed
-         //g_astcSupported = false;
-         //g_etcSupported = false;
-         //g_dxtSupported = false;
-         //g_bc7Supported = false;
-         //g_pvrtcSupported = false;
-         //g_bc6hSupported = false;
-         //g_astcHDRSupported = false;
-         //g_rgbaHalfSupported = false;
-
-         console.log('astcSupported: ' + g_astcSupported);
-         console.log('etcSupported: ' + g_etcSupported);
-         console.log('dxtSupported: ' + g_dxtSupported);
-         console.log('bc7Supported: ' + g_bc7Supported);
-         console.log('pvrtcSupported: ' + g_pvrtcSupported);
-         console.log('bc6hSupported: ' + g_bc6hSupported);
-         console.log('astcHDRSupported: ' + g_astcHDRSupported);
-         console.log('rgbaHalfSupported: ' + g_rgbaHalfSupported);
-      }
-
-      function initialize(gl) 
-      {
-         checkForGPUFormatSupport(gl);
-
-         window.renderer = new Renderer(gl);
-
-         elem('file').addEventListener('keydown', function (e) {
-            if (e.keyCode == 13) {
-               run();
-            }
-         }, false);
-
-         run();
-      }
-
-      function alphaBlend() { g_drawMode = 0; redraw(); }
-      function viewRGB() { g_drawMode = 1; redraw(); }
-      function viewAlpha() { g_drawMode = 2; redraw(); }
-      function forceBC1Func() { g_forceBC1Flag = 1 - g_forceBC1Flag; run(); }
-
-      function visCR() 
-      {
-         var i = Module.getDebugFlags();
-         i = i ^ BASIS_DEBUG_FLAGS.DEBUG_FLAG_VIS_CR;
-         Module.setDebugFlags(i);
-      }
-
-      function visSels() 
-      {
-         var i = Module.getDebugFlags();
-         i = i ^ BASIS_DEBUG_FLAGS.DEBUG_FLAG_VIS_SELS;
-         Module.setDebugFlags(i);
-      }
-
-      function visEndpoints() 
-      {
-         var i = Module.getDebugFlags();
-         i ^= BASIS_DEBUG_FLAGS.DEBUG_FLAG_VIS_ENDPOINTS;
-         Module.setDebugFlags(i);
-      }
-
-      function togglePause() 
-      {
-         g_pausedFlag = !g_pausedFlag;
-      }
-
-      function toggleFramerateLimit() 
-      {
-         g_framerateLimit = !g_framerateLimit;
-      }
-
-      function restart() 
-      {
-         g_rewindFlag = 1;
-      }
-
-      function slow() 
-      {
-         if (g_frameRate > 5.0)
-            g_frameRate = 5.0;
-         else
-            g_frameRate = 24.0;
-      }
-
-   </script>
-
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Basis Universal — GPU Texture Video Viewer</title>
+<style>
+:root {
+   --bg: #f6f7f9; --card: #ffffff; --text: #1d2330; --muted: #5d6677; --line: #dfe3ea;
+   --accent: #2f6fde; --accent-bg: #e8f0fd; --ok: #1d7a46; --ok-bg: #e5f4ea;
+   --warn: #8a5a00; --warn-bg: #fdf3dc; --err: #a02929; --err-bg: #fbe8e8;
+   --stage: #161920; --radius: 10px;
+   font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+   :root {
+      --bg: #14171c; --card: #1d2128; --text: #e6e9ef; --muted: #9aa3b2; --line: #2e3440;
+      --accent: #7aa7ff; --accent-bg: #1f2c45; --ok: #6fd39b; --ok-bg: #173123;
+      --warn: #f2c66d; --warn-bg: #3a2f14; --err: #ff8a8a; --err-bg: #3d1c1c;
+      --stage: #0d0f13;
+   }
+}
+:root { color-scheme: light dark; }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--bg); color: var(--text); font-size: 14px; line-height: 1.4; }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+
+.topbar {
+   display: flex; gap: 12px; align-items: center; justify-content: space-between;
+   padding: 12px 18px; border-bottom: 1px solid var(--line); background: var(--card); flex-wrap: wrap;
+}
+.title-row { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+h1 { font-size: 18px; margin: 0; font-weight: 600; }
+.back-link { font-size: 13px; color: var(--muted); }
+.subtitle { margin: 3px 0 0; color: var(--muted); font-size: 13px; }
+.build-info { margin: 2px 0 0; color: var(--muted); font-size: 12px; }
+.badges { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.badge {
+   background: var(--accent-bg); color: var(--accent); border-radius: 999px;
+   padding: 3px 10px; font-size: 12px; white-space: nowrap; max-width: min(360px, 100%);
+   overflow: hidden; text-overflow: ellipsis;
+}
+.badge.ok { background: var(--ok-bg); color: var(--ok); }
+.badge.muted { background: var(--bg); color: var(--muted); border: 1px solid var(--line); }
+.badge:empty { display: none; }
+
+.page { max-width: 1120px; margin: 0 auto; padding: 14px 16px 24px; display: flex; flex-direction: column; gap: 12px; }
+
+.card {
+   background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
+   padding: 12px 14px;
+}
+.controls-grid { display: flex; flex-direction: column; gap: 10px; }
+.ctrl-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.ctrl-group { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.sep { width: 1px; height: 22px; background: var(--line); margin: 0 2px; }
+
+label.inline { display: inline-flex; gap: 6px; align-items: center; font-size: 13px; color: var(--muted); max-width: 100%; min-width: 0; }
+label.inline select, label.inline input { color: var(--text); min-width: 0; }
+label.check { display: inline-flex; gap: 6px; align-items: center; font-size: 13px; cursor: pointer; user-select: none; }
+label.check.disabled { opacity: 0.55; cursor: not-allowed; }
+
+button, select, input[type="text"] {
+   font: inherit; font-size: 13px; border-radius: 7px; border: 1px solid var(--line);
+   background: var(--card); color: var(--text); min-height: 32px;
+}
+button { padding: 0 12px; cursor: pointer; transition: border-color 0.12s, background 0.12s; }
+button:hover:not(:disabled) { border-color: var(--accent); }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 500; }
+button.primary:hover:not(:disabled) { filter: brightness(1.07); }
+button.chip { min-height: 28px; padding: 0 10px; font-size: 12px; background: var(--bg); }
+button:disabled, select:disabled { opacity: 0.45; cursor: not-allowed; }
+select { padding: 0 8px; max-width: min(280px, 100%); min-width: 0; }
+#sel-sample { max-width: min(310px, 100%); min-width: 0; flex: 0 1 auto; }
+input[type="text"] { padding: 0 10px; min-width: 190px; flex: 1 1 200px; max-width: 380px; }
+
+.error-line {
+   padding: 9px 14px; border-radius: var(--radius);
+   background: var(--err-bg); color: var(--err); border: 1px solid var(--err);
+   font-weight: 600; font-size: 13px;
+}
+.error-line:empty { display: none; }
+.warn-line {
+   padding: 8px 14px; border-radius: var(--radius);
+   background: var(--warn-bg); color: var(--warn); border: 1px solid var(--warn);
+   font-weight: 500; font-size: 13px;
+}
+.warn-line:empty { display: none; }
+
+.stage-card { padding: 0; overflow: hidden; }
+.stage {
+   display: flex;
+   min-height: 240px; padding: 14px; background: var(--stage); overflow: auto;
+}
+#canvas {
+   display: block; margin: auto; flex-shrink: 0; max-width: 100%; height: auto;
+   box-shadow: 0 2px 14px rgba(0, 0, 0, 0.4);
+   background: #101318;
+}
+.metrics {
+   display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+   gap: 8px; padding: 10px 12px; border-top: 1px solid var(--line); background: var(--card);
+}
+.metric { background: var(--bg); border-radius: 8px; padding: 6px 10px; min-width: 0; }
+.metric .k { color: var(--muted); font-size: 11px; }
+.metric .v { font-weight: 600; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.metric .v.deblock-gpu { color: var(--accent); }
+.metric .v.deblock-cpu { color: var(--ok); }
+.metric .v.deblock-warn { color: var(--warn); }
+.metric .s { color: var(--muted); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.thread-hint { color: var(--muted); font-size: 12px; }
+
+details.advanced-section {
+   border-top: 1px solid var(--line);
+   padding-top: 6px;
+   margin-top: 2px;
+}
+details.advanced-section summary {
+   cursor: pointer; font-weight: 600; font-size: 12px; color: var(--muted);
+   user-select: none; list-style: revert;
+}
+details.advanced-section summary:hover { color: var(--text); }
+details.advanced-section .ctrl-row { margin-top: 6px; }
+
+details.log-card {
+   background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
+   overflow: hidden;
+}
+details.log-card summary {
+   cursor: pointer; padding: 9px 14px; font-weight: 600; font-size: 13px;
+   color: var(--muted); user-select: none; display: flex; justify-content: space-between; align-items: center;
+}
+details.log-card summary:hover { color: var(--text); }
+.log-body {
+   border-top: 1px solid var(--line); max-height: 220px; overflow: auto;
+   padding: 8px 14px; font: 12px/1.45 ui-monospace, Menlo, Consolas, monospace;
+   white-space: pre-wrap; word-break: break-word; color: var(--text);
+}
+.log-err { color: var(--err); }
+
+dialog.help-dialog {
+   max-width: min(640px, calc(100vw - 24px)); width: 100%;
+   padding: 18px 20px; border: 1px solid var(--line); border-radius: var(--radius);
+   background: var(--card); color: var(--text); font-size: 13px; line-height: 1.5;
+   overflow-wrap: anywhere;
+}
+dialog.help-dialog::backdrop { background: rgba(0, 0, 0, 0.45); }
+dialog.help-dialog h2 { margin: 0 0 10px; font-size: 16px; }
+dialog.help-dialog p { margin: 8px 0; }
+dialog.help-dialog ul { padding-left: 20px; margin: 4px 0 10px; }
+dialog.help-dialog code { background: var(--bg); padding: 1px 4px; border-radius: 4px; font-size: 12px; }
+.dialog-actions { text-align: right; margin-top: 14px; }
+
+dialog.licenses-dialog {
+   max-width: min(820px, calc(100vw - 24px));
+   max-height: calc(100vh - 24px);
+   max-height: min(88vh, calc(100dvh - 24px));
+   padding: 0;
+   overflow: hidden;
+}
+dialog.licenses-dialog[open] {
+   display: flex;
+   flex-direction: column;
+}
+.dialog-header {
+   display: flex; align-items: center; justify-content: space-between; gap: 12px;
+   padding: 14px 20px; border-bottom: 1px solid var(--line);
+   flex: 0 0 auto;
+}
+.dialog-header h2 { margin: 0; font-size: 16px; }
+.dialog-close-x {
+   min-height: 28px; min-width: 28px; padding: 0;
+   display: inline-flex; align-items: center; justify-content: center;
+   font-size: 18px; line-height: 1; background: var(--bg); color: var(--muted);
+}
+.dialog-close-x:hover:not(:disabled) { color: var(--text); border-color: var(--accent); }
+.dialog-body {
+   padding: 14px 20px; overflow-y: auto; flex: 1 1 auto;
+   -webkit-overflow-scrolling: touch;
+}
+.dialog-footer {
+   display: flex; justify-content: flex-end; gap: 8px;
+   padding: 12px 20px; border-top: 1px solid var(--line);
+   background: var(--card); flex: 0 0 auto;
+}
+.license-callout {
+   padding: 10px 12px; border-radius: 8px; border: 1px solid var(--line);
+   background: var(--bg); margin: 0 0 14px;
+}
+.license-callout p { margin: 4px 0; }
+.license-callout p:first-child { margin-top: 0; }
+.license-callout p:last-child { margin-bottom: 0; }
+.license-callout.warn {
+   background: var(--warn-bg); border-color: var(--warn); color: var(--text);
+}
+.license-section { margin: 16px 0 0; }
+.license-section:first-child { margin-top: 0; }
+.license-section h3 {
+   margin: 0 0 6px; font-size: 14px; font-weight: 600;
+   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+}
+.license-note { color: var(--muted); font-size: 12.5px; margin: 4px 0 10px; }
+.license-list { display: flex; flex-direction: column; gap: 8px; }
+.license-item {
+   border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px;
+   background: var(--bg);
+}
+.license-item-head {
+   display: flex; align-items: baseline; justify-content: space-between;
+   gap: 8px; flex-wrap: wrap; margin-bottom: 4px;
+}
+.license-title { font-weight: 600; color: var(--text); }
+.license-tag {
+   display: inline-block; border-radius: 999px; padding: 1px 8px;
+   font-size: 11px; font-weight: 600; white-space: nowrap;
+   background: var(--accent-bg); color: var(--accent);
+}
+.license-tag.pd { background: var(--ok-bg); color: var(--ok); }
+.license-tag.warn { background: var(--warn-bg); color: var(--warn); }
+.license-meta {
+   display: grid; grid-template-columns: max-content 1fr; gap: 2px 10px;
+   margin: 4px 0 0; font-size: 12.5px;
+}
+.license-meta dt { color: var(--muted); font-weight: 500; }
+.license-meta dd { margin: 0; min-width: 0; }
+@media (max-width: 520px) {
+   .license-meta { grid-template-columns: 1fr; gap: 1px; }
+   .license-meta dt { margin-top: 4px; }
+}
+@media (max-width: 600px), (max-width: 1000px) and (max-height: 500px) {
+   .topbar { gap: 6px; padding: 8px 12px; }
+   .subtitle { display: none; }
+   .badges { flex-wrap: nowrap; overflow-x: auto; max-width: 100%; scrollbar-width: none; }
+   .badges::-webkit-scrollbar { display: none; }
+   .badge { flex: none; max-width: none; padding: 2px 8px; font-size: 11.5px; }
+   #badge-module { display: none; }
+}
+
+.drop-overlay {
+   position: fixed; inset: 0; z-index: 1000;
+   display: flex; align-items: center; justify-content: center;
+   background: rgba(47, 111, 222, 0.16);
+   backdrop-filter: blur(2px);
+   pointer-events: none;
+}
+.drop-overlay-box {
+   padding: 26px 40px; border-radius: 14px;
+   border: 2px dashed var(--accent);
+   background: var(--card); color: var(--text);
+   font-size: 16px; font-weight: 600;
+   box-shadow: 0 8px 30px rgba(0, 0, 0, 0.25);
+}
+</style>
+<script src="../ktx2_studio/wasm-feature-detect.js"></script>
+<script src="../url_options_help.js"></script>
+<script src="renderer.js"></script>
 </head>
 <body>
-   <br>
-   <div style="font-size: 24pt; font-weight: bold">
-      Basis Universal - GPU Texture Video Transcoding Test
+<header class="topbar">
+   <div>
+      <div class="title-row">
+         <h1>Basis Universal — GPU Texture Video Viewer</h1>
+         <button type="button" id="btn-help" class="chip">Help / About</button>
+         <button type="button" id="btn-licenses" class="chip" aria-haspopup="dialog" aria-controls="licenses-dialog">Video Licenses</button>
+         <a class="back-link" href="../index.html">&larr; WebGL Demos</a>
+      </div>
+      <div id="build-info" class="build-info">basis_universal (loading…)</div>
+      <p class="subtitle">Real-time WebAssembly transcoding of LDR <code>.basis</code> and <code>.ktx2</code> texture videos directly to GPU texture formats. Drop a file anywhere or open one below.</p>
    </div>
-
-   <div style="font-size: 12pt;">
-      <br>This demo uses the <a href="https://github.com/BinomialLLC/basis_universal">Basis C++ transcoder</a> (compiled to WebAssembly using Emscripten) to transcode a .basis Universal Texture file directly to GPU texture data.
-      <br>Thanks to Evan Parker for providing <a href="https://github.com/toji/webgl-texture-utils">webgl-texture-utils</a> and the original test bed. <a href="../index.html">Go back.</a>
-      <br>
-      Transcode Format: <b id='format'>FORMAT</b>
+   <div class="badges">
+      <span id="badge-module" class="badge">Loading WASM…</span>
+      <span id="badge-features" class="badge"></span>
+      <span id="badge-threads" class="badge muted" title="WASM transcoder worker threads">Threads: …</span>
+      <span id="badge-gpu" class="badge muted" title="Detected compressed LDR WebGL formats">GPU: …</span>
    </div>
-   <br>
-   <br>
-   .basis file:
-   <input id="file" type="text" size=30 value="6.1.01.basis"></input>
-   <input type="button" value="Run!" onclick="run()"></input>
-   <br>
-   <br>
-   <input type="button" value="Alpha blend" onclick="alphaBlend()"></input>
-   <input type="button" value="View RGB" onclick="viewRGB()"></input>
-   <input type="button" value="View Alpha" onclick="viewAlpha()"></input>
-   <br>
-   <input type="button" value="No Framerate Limit" onclick="toggleFramerateLimit()"></input>
-   <input type="button" value="Pause" onclick="togglePause()"></input>
-   <input type="button" value="Restart" onclick="restart()"></input>
-   <input type="button" value="Toggle Slow Speed" onclick="slow()"></input>
+</header>
 
-   <br>
-   <br>
-   Development (only on GPU's supporting BC1):
-   <br>
-   <input type="button" value="Force BC1" onclick="forceBC1Func()"></input>
-   <br>
-   <br>
-   <input type="button" id="buttonVisCRs" value="Visualize CR's" onclick="visCR()" disabled></input>
-   <input type="button" id="buttonVisSels" value="Visualize Selectors" onclick="visSels()" disabled></input>
-   <input type="button" id="buttonVisEnds" value="Visualize Endpoints" onclick="visEndpoints()" disabled></input>
-   <br>
-
-   <div style="position:absolute; left: 525px; top:170px; font-size: 20pt; font-weight: bold; color: red">
-      <canvas id='canvas'></canvas>
+<dialog id="help-dialog" class="help-dialog">
+   <h2>About Basis Universal — GPU Texture Video Viewer</h2>
+   <p>This page transcodes LDR <code>.basis</code> and <code>.ktx2</code> texture videos directly in your browser using the Basis Universal C++ transcoder compiled to WebAssembly, uploading each frame to the best LDR texture format supported by both your GPU and the file (ASTC, BC7, BC1/BC3/BC4/BC5, ETC2, PVRTC1, ETC1, or uncompressed RGBA32/RGB565).</p>
+   <p><b>Threaded transcoding:</b> When loaded over a cross-origin isolated page (COOP/COEP headers on HTTPS or localhost), a pthreads WASM build is selected automatically and passes <code>cDecodeFlagsAllowJobPool</code> to <code>BasisFile</code> / <code>KTX2File.transcodeImageWithFlags()</code>. UASTC, XUASTC, ASTC, and XUBC7 thread both compressed and uncompressed (RGBA32/RGB565) transcodes when large enough (ETC1S also threads when HQ chroma filtering is enabled); native passthrough copies and tiny frames (&le; 64 blocks) run on 1 thread internally.</p>
+   <p><b>Deblocking (GPU Shader vs. CPU):</b> XUASTC/ASTC LDR files with large block sizes (e.g. 10x10 or 12x12) set <code>DeblockFilterID=1</code>. <b>Auto</b> uses KTX2 Studio's 2D GPU shader deblocker whenever the file requests it and passes <code>cDecodeFlagsNoDeblockFiltering</code> to the transcoder so CPU and GPU deblocking never double-apply. <b>Force CPU</b> runs the transcoder's built-in CPU deblocker (supported for non-ASTC targets and ASTC LDR 4x4 re-encodes, but not native non-4x4 ASTC passthrough) while keeping the GPU deblocking shader off.</p>
+   <p><b>Local files:</b> Use <b>Open file…</b> or drag and drop any LDR <code>.basis</code> or <code>.ktx2</code> file onto the window. Container type is detected from file magic bytes; <code>KTXanimData</code> (for <code>.ktx2</code>) and <code>usPerFrame</code> (for <code>.basis</code>) set the default Auto FPS when present.</p>
+   <p><b>Selecting a file via URL:</b> Pass <code>?file=&lt;path-or-url&gt;</code> (or its alias <code>?sample=&lt;path-or-url&gt;</code>) to auto-load a specific file on startup—for example <code>?file=assets/blue_sky_xuastc_12x12.ktx2</code> or any relative/CORS-enabled <code>.basis</code>/<code>.ktx2</code> URL. This takes priority over auto-discovered custom files in <code>assets/</code> and can be combined with any flag below (e.g. <code>?file=assets/riverbed_xuastc_12x12.ktx2&amp;nosimd</code>).</p>
+   <div id="help-url-options"></div>
+   <div class="dialog-actions">
+      <button type="button" id="btn-help-close">Close</button>
    </div>
+</dialog>
 
-   <br><br>
-   <div id='logger'></div>
-</body>
+<dialog id="licenses-dialog" class="help-dialog licenses-dialog" aria-labelledby="licenses-dialog-title" aria-describedby="licenses-dialog-desc">
+   <div class="dialog-header">
+      <h2 id="licenses-dialog-title">Video Asset Licenses &amp; Attributions</h2>
+      <button type="button" id="btn-licenses-close-x" class="dialog-close-x" aria-label="Close video licenses dialog">&times;</button>
+   </div>
+   <div id="licenses-dialog-body" class="dialog-body">
+      <section class="license-section" aria-labelledby="lic-sec-software">
+         <h3 id="lic-sec-software">Software vs. Media Assets</h3>
+         <div id="licenses-dialog-desc" class="license-callout">
+            <p><b>Basis Universal software:</b> The Basis Universal codec, transcoder, and this WebGL viewer are licensed under the <a href="https://www.apache.org/licenses/LICENSE-2.0" target="_blank" rel="noopener noreferrer">Apache License 2.0</a>.</p>
+            <p><b>Video test assets:</b> The texture-video test files in <code>webgl/video_test/</code> are <b>not required</b> to build or use Basis Universal and are distributed independently under their own respective media licenses listed below. Retain all creator credits, source links, license notices, and modification descriptions when redistributing the open-license assets.</p>
+         </div>
+      </section>
+
+      <section class="license-section" aria-labelledby="lic-sec-open">
+         <h3 id="lic-sec-open">Open-License 1080p&rarr;540p XUASTC Developer Test Videos</h3>
+         <p class="license-note">Optional developer samples (auto-discovered from <code>assets/</code> when present; see <code>assets/README-testvideo.md</code>). All sequences contain every source frame. Sources were decoded to RGB24 PNGs at 1920&times;1080 (4K sources were first downsampled with Lanczos; <em>Three-wattled Bellbird</em> was tone-mapped from HLG HDR to SDR) and encoded as XUASTC LDR 12&times;12 <code>.ktx2</code> at quality 50, LRDO 50, effort 3, resample factor 0.5 (960&times;540), at a nominal playback rate of 15 FPS independently of source cadence. Any locally re-encoded variants (such as higher-quality encodes of the same clip) carry the same attribution and license.</p>
+         <div class="license-list">
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title">Riverbed &mdash; <code>riverbed_xuastc_12x12.ktx2</code> (250 frames)</span>
+                  <span class="license-tag pd">Public Domain</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Creator / credit</dt><dd>Taurus Media Technik (Dr. Karl Mauthe); producer Martin Kreitl; camera Juergen Wuerzinger; assistant Yean Ives Diss</dd>
+                  <dt>Source</dt><dd><a href="https://media.xiph.org/video/derf/" target="_blank" rel="noopener noreferrer">Xiph.org Derf&apos;s Test Media</a> &middot; <a href="https://media.xiph.org/video/derf/y4m/riverbed_1080p25.y4m" target="_blank" rel="noopener noreferrer">Original file (<code>riverbed_1080p25.y4m</code>)</a></dd>
+                  <dt>License</dt><dd><a href="https://media.xiph.org/video/derf/ftp.ldv.e-technik.tu-muenchen.de/pub/test_sequences/1080p/ReadMe_1080p.txt" target="_blank" rel="noopener noreferrer">Public domain (no copyright or restrictions in source README)</a></dd>
+                  <dt>Changes</dt><dd>Decoded to RGB24, resampled by 0.5, and encoded as XUASTC LDR 12&times;12.</dd>
+               </dl>
+            </article>
+
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title">Blue Sky &mdash; <code>blue_sky_xuastc_12x12.ktx2</code> (217 frames)</span>
+                  <span class="license-tag pd">Public Domain</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Creator / credit</dt><dd>Taurus Media Technik (Dr. Karl Mauthe); producer Martin Kreitl; camera Juergen Wuerzinger; assistant Yean Ives Diss</dd>
+                  <dt>Source</dt><dd><a href="https://media.xiph.org/video/derf/" target="_blank" rel="noopener noreferrer">Xiph.org Derf&apos;s Test Media</a> &middot; <a href="https://media.xiph.org/video/derf/y4m/blue_sky_1080p25.y4m" target="_blank" rel="noopener noreferrer">Original file (<code>blue_sky_1080p25.y4m</code>)</a></dd>
+                  <dt>License</dt><dd><a href="https://media.xiph.org/video/derf/ftp.ldv.e-technik.tu-muenchen.de/pub/test_sequences/1080p/ReadMe_1080p.txt" target="_blank" rel="noopener noreferrer">Public domain (no copyright or restrictions in source README)</a></dd>
+                  <dt>Changes</dt><dd>Decoded to RGB24, resampled by 0.5, and encoded as XUASTC LDR 12&times;12.</dd>
+               </dl>
+            </article>
+
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title">Tractor &mdash; <code>tractor_xuastc_12x12.ktx2</code> (690 frames)</span>
+                  <span class="license-tag pd">Public Domain</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Creator / credit</dt><dd>Taurus Media Technik (Dr. Karl Mauthe); producer Martin Kreitl; camera Juergen Wuerzinger; assistant Yean Ives Diss</dd>
+                  <dt>Source</dt><dd><a href="https://media.xiph.org/video/derf/" target="_blank" rel="noopener noreferrer">Xiph.org Derf&apos;s Test Media</a> &middot; <a href="https://media.xiph.org/video/derf/y4m/tractor_1080p25.y4m" target="_blank" rel="noopener noreferrer">Original file (<code>tractor_1080p25.y4m</code>)</a></dd>
+                  <dt>License</dt><dd><a href="https://media.xiph.org/video/derf/ftp.ldv.e-technik.tu-muenchen.de/pub/test_sequences/1080p/ReadMe_1080p.txt" target="_blank" rel="noopener noreferrer">Public domain (no copyright or restrictions in source README)</a></dd>
+                  <dt>Changes</dt><dd>Decoded to RGB24, resampled by 0.5, and encoded as XUASTC LDR 12&times;12.</dd>
+               </dl>
+            </article>
+
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title">Station2 &mdash; <code>station2_xuastc_12x12.ktx2</code> (313 frames)</span>
+                  <span class="license-tag pd">Public Domain</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Creator / credit</dt><dd>Taurus Media Technik (Dr. Karl Mauthe); producer Martin Kreitl; camera Juergen Wuerzinger; assistant Yean Ives Diss</dd>
+                  <dt>Source</dt><dd><a href="https://media.xiph.org/video/derf/" target="_blank" rel="noopener noreferrer">Xiph.org Derf&apos;s Test Media</a> &middot; <a href="https://media.xiph.org/video/derf/y4m/station2_1080p25.y4m" target="_blank" rel="noopener noreferrer">Original file (<code>station2_1080p25.y4m</code>)</a></dd>
+                  <dt>License</dt><dd><a href="https://media.xiph.org/video/derf/ftp.ldv.e-technik.tu-muenchen.de/pub/test_sequences/1080p/ReadMe_1080p.txt" target="_blank" rel="noopener noreferrer">Public domain (no copyright or restrictions in source README)</a></dd>
+                  <dt>Changes</dt><dd>Decoded to RGB24, resampled by 0.5, and encoded as XUASTC LDR 12&times;12.</dd>
+               </dl>
+            </article>
+
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title">Bigora Waterfall &mdash; <code>bigora_waterfall_xuastc_12x12.ktx2</code> (436 frames)</span>
+                  <span class="license-tag pd">CC0 1.0</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Creator / credit</dt><dd>Termininja</dd>
+                  <dt>Source</dt><dd><a href="https://commons.wikimedia.org/wiki/File:Bigora_waterfall.webm" target="_blank" rel="noopener noreferrer">Wikimedia Commons</a> &middot; <a href="https://upload.wikimedia.org/wikipedia/commons/c/c1/Bigora_waterfall.webm" target="_blank" rel="noopener noreferrer">Original file</a></dd>
+                  <dt>License</dt><dd><a href="https://creativecommons.org/publicdomain/zero/1.0/" target="_blank" rel="noopener noreferrer">CC0 1.0 Universal (Public Domain Dedication)</a></dd>
+                  <dt>Changes</dt><dd>Decoded to RGB24, resampled by 0.5, and encoded as XUASTC LDR 12&times;12.</dd>
+               </dl>
+            </article>
+
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title">Three-wattled Bellbird &mdash; <code>three_wattled_bellbird_xuastc_12x12.ktx2</code> (100 frames)</span>
+                  <span class="license-tag">CC BY 4.0</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Creator / credit</dt><dd>Babbage</dd>
+                  <dt>Source</dt><dd><a href="https://commons.wikimedia.org/wiki/File:Three-wattled_bellbird_regurgitating_a_seed_it_cannot_digest.webm" target="_blank" rel="noopener noreferrer">Wikimedia Commons</a> &middot; <a href="https://upload.wikimedia.org/wikipedia/commons/2/2d/Three-wattled_bellbird_regurgitating_a_seed_it_cannot_digest.webm" target="_blank" rel="noopener noreferrer">Original file</a></dd>
+                  <dt>License</dt><dd><a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener noreferrer">CC BY 4.0 (Attribution 4.0 International)</a></dd>
+                  <dt>Changes</dt><dd>Decoded to RGB24, HLG HDR tone-mapped to SDR, resampled by 0.5, and encoded as XUASTC LDR 12&times;12.</dd>
+               </dl>
+            </article>
+
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title">Fluffy Snowfall &mdash; <code>fluffy_snowfall_xuastc_12x12.ktx2</code> (720 frames)</span>
+                  <span class="license-tag pd">CC0 1.0</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Creator / credit</dt><dd>Extemporalist</dd>
+                  <dt>Source</dt><dd><a href="https://commons.wikimedia.org/wiki/File:FluffySnowfallByFence.webm" target="_blank" rel="noopener noreferrer">Wikimedia Commons</a> &middot; <a href="https://upload.wikimedia.org/wikipedia/commons/b/ba/FluffySnowfallByFence.webm" target="_blank" rel="noopener noreferrer">Original file</a></dd>
+                  <dt>License</dt><dd><a href="https://creativecommons.org/publicdomain/zero/1.0/" target="_blank" rel="noopener noreferrer">CC0 1.0 Universal (Public Domain Dedication)</a></dd>
+                  <dt>Changes</dt><dd>Decoded to RGB24, resampled by 0.5, and encoded as XUASTC LDR 12&times;12.</dd>
+               </dl>
+            </article>
+
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title">Acela passing Sharon station &mdash; <code>acela_sharon_xuastc_12x12.ktx2</code> (354 frames)</span>
+                  <span class="license-tag">CC BY 4.0</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Creator / credit</dt><dd>4300streetcar</dd>
+                  <dt>Source</dt><dd><a href="https://commons.wikimedia.org/wiki/File:Acela-Sharon-20250723.webm" target="_blank" rel="noopener noreferrer">Wikimedia Commons</a> &middot; <a href="https://upload.wikimedia.org/wikipedia/commons/4/48/Acela-Sharon-20250723.webm" target="_blank" rel="noopener noreferrer">Original file</a></dd>
+                  <dt>License</dt><dd><a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener noreferrer">CC BY 4.0 (Attribution 4.0 International)</a></dd>
+                  <dt>Changes</dt><dd>Decoded to RGB24, downsampled from 4K to 1080p, resampled by 0.5, and encoded as XUASTC LDR 12&times;12.</dd>
+               </dl>
+            </article>
+
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title">Belfort cloud time-lapse &mdash; <code>belfort_clouds_xuastc_12x12.ktx2</code> (814 frames)</span>
+                  <span class="license-tag">CC BY 4.0</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Creator / credit</dt><dd>Video: Thomas Bresson (ComputerHotline)</dd>
+                  <dt>Source</dt><dd><a href="https://commons.wikimedia.org/wiki/File:2020-04-29_timelapse-nuages-Belfort.webm" target="_blank" rel="noopener noreferrer">Wikimedia Commons</a> &middot; <a href="https://upload.wikimedia.org/wikipedia/commons/8/8b/2020-04-29_timelapse-nuages-Belfort.webm" target="_blank" rel="noopener noreferrer">Original file</a></dd>
+                  <dt>License</dt><dd><a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener noreferrer">CC BY 4.0 (Attribution 4.0 International)</a></dd>
+                  <dt>Changes</dt><dd>Decoded to RGB24, downsampled from 4K to 1080p, resampled by 0.5, and encoded as XUASTC LDR 12&times;12.</dd>
+               </dl>
+            </article>
+         </div>
+      </section>
+   </div>
+   <div class="dialog-footer">
+      <button type="button" id="btn-licenses-close">Close</button>
+   </div>
+</dialog>
+
+<div id="drop-overlay" class="drop-overlay" hidden>
+   <div class="drop-overlay-box">Drop a .basis or .ktx2 LDR video file to play</div>
+</div>
+
+<main class="page">
+   <section class="card controls-grid">
+      <div class="ctrl-row">
+         <button type="button" id="btn-open">Open file…</button>
+         <input type="file" id="file-input" hidden>
+         <div class="sep" aria-hidden="true"></div>
+         <label class="inline">Sample
+            <select id="sel-sample"></select>
+         </label>
+         <div class="sep" aria-hidden="true"></div>
+         <label class="inline" for="file-url">URL</label>
+         <input id="file-url" type="text" value="" placeholder="assets/blue_sky_xuastc_12x12.ktx2 or URL" spellcheck="false" autocomplete="off">
+         <button type="button" id="btn-load" class="primary">Load</button>
+      </div>
+
+      <div class="ctrl-row">
+         <div class="ctrl-group">
+            <button type="button" id="btn-play" disabled>Pause</button>
+            <button type="button" id="btn-restart" disabled>Restart</button>
+            <button type="button" id="btn-step" disabled title="Advance one frame while paused">Step +1</button>
+         </div>
+         <div class="sep" aria-hidden="true"></div>
+         <label class="inline">FPS
+            <select id="sel-fps">
+               <option value="auto" selected>Auto (24)</option>
+               <option value="5">5 FPS</option>
+               <option value="24">24 FPS</option>
+               <option value="30">30 FPS</option>
+               <option value="60">60 FPS</option>
+               <option value="uncapped">Uncapped</option>
+            </select>
+         </label>
+         <label class="inline">Display
+            <select id="sel-display">
+               <option value="0" selected>RGBA (Alpha Blend)</option>
+               <option value="1">RGB</option>
+               <option value="2">Alpha</option>
+            </select>
+         </label>
+         <label class="inline">Target Format
+            <select id="sel-format">
+               <option value="auto" selected>Auto</option>
+            </select>
+         </label>
+      </div>
+
+      <div class="ctrl-row">
+         <label class="inline">Deblocking
+            <select id="sel-deblock" title="Control XUASTC/ASTC LDR block-edge deblocking. GPU shader and CPU transcoder deblocking are strictly mutually exclusive (never double-deblocked).">
+               <option value="auto" selected>Auto (GPU if file requests)</option>
+               <option value="off">Off (Disabled)</option>
+               <option value="gpu_large">Force GPU (&gt;=10x8 blocks)</option>
+               <option value="gpu_all">Force GPU (all blocks)</option>
+               <option value="cpu_large">Force CPU (&gt;=10x8 blocks)</option>
+               <option value="cpu_all">Force CPU (all blocks)</option>
+            </select>
+         </label>
+         <div class="sep" aria-hidden="true"></div>
+         <span id="deblock-inline-status" class="thread-hint"></span>
+      </div>
+
+      <details id="advanced-details" class="advanced-section" open>
+         <summary>Developer / Low-Level Options</summary>
+         <div class="ctrl-row">
+            <label class="check" id="lbl-threads" title="Pass cDecodeFlagsAllowJobPool to BasisFile / KTX2File.transcodeImageWithFlags(). UASTC/XUASTC/ASTC/XUBC7 thread compressed & uncompressed outputs when large enough (ETC1S also threads with HQ chroma filtering); native passthrough copies and tiny frames (<= 64 blocks) run on 1 thread internally.">
+               <input type="checkbox" id="chk-threads" disabled>
+               <span>Threaded transcoding</span>
+            </label>
+            <label class="inline" id="lbl-thread-count" title="Total threads for WASM job pool (workers + main thread)">
+               <select id="sel-threads" disabled></select>
+            </label>
+            <span id="threads-detail" class="thread-hint"></span>
+            <div class="sep" aria-hidden="true"></div>
+            <label class="inline">Zoom
+               <select id="sel-zoom" title="Canvas zoom scale (renders WebGL at zoomed resolution so GPU GL_LINEAR vs GL_NEAREST sampling is directly visible)">
+                  <option value="0.5">50%</option>
+                  <option value="1" selected>100%</option>
+                  <option value="1.5">150%</option>
+                  <option value="2">200%</option>
+                  <option value="3">300%</option>
+                  <option value="4">400%</option>
+               </select>
+            </label>
+            <label class="check" id="lbl-bilinear" title="Enable WebGL GL_LINEAR texture filtering (bilinear) and smooth scaling; uncheck for GL_NEAREST point sampling and crisp pixelated display. Zoom != 100% or Retina DPR makes GPU GL_LINEAR vs GL_NEAREST directly visible.">
+               <input type="checkbox" id="chk-bilinear" checked>
+               <span>Bilinear filtering</span>
+            </label>
+            <div class="sep" aria-hidden="true"></div>
+            <label class="check disabled" id="lbl-deblock-edges" title="Visualize the GPU shader's block-edge filter weights (available when GPU shader deblocking is active)">
+               <input type="checkbox" id="chk-deblock-edges" disabled>
+               <span>Visualize edge weights</span>
+            </label>
+         </div>
+      </details>
+   </section>
+
+   <div id="error-line" class="error-line" role="alert"></div>
+   <div id="warn-line" class="warn-line" role="status"></div>
+
+   <section class="card stage-card">
+      <div class="stage">
+         <canvas id="canvas" width="256" height="256"></canvas>
+      </div>
+      <div class="metrics">
+         <div class="metric"><div class="k">Active Format</div><div class="v" id="stat-format">—</div><div class="s" id="stat-format-sub"></div></div>
+         <div class="metric"><div class="k">Deblocking</div><div class="v" id="stat-deblock">—</div><div class="s" id="stat-deblock-sub"></div></div>
+         <div class="metric"><div class="k">Source Codec</div><div class="v" id="stat-source">—</div><div class="s" id="stat-dims"></div></div>
+         <div class="metric"><div class="k">Frame</div><div class="v" id="stat-frame">—</div><div class="s" id="stat-fps"></div></div>
+         <div class="metric" title="Per-frame WASM transcode time over the last 1-second window (median, min, max)"><div class="k">Transcode Time / Frame</div><div class="v" id="stat-ms">—</div><div class="s" id="stat-ms-range"></div></div>
+         <div class="metric"><div class="k">File / Bitrate</div><div class="v" id="stat-bpp">—</div><div class="s" id="stat-size"></div></div>
+      </div>
+   </section>
+
+   <details id="log-details" class="log-card">
+      <summary><span>Log</span><span id="log-count" class="thread-hint">0 lines</span></summary>
+      <div id="logger" class="log-body"></div>
+   </details>
+</main>
 
 <script>
-   BASIS({
-      onRuntimeInitialized: () => 
-      {
-         var gl = elem('canvas').getContext('webgl');
+'use strict';
 
-         initialize(gl);
+// -----------------------------------------------------------------------------
+// WebGL compressed texture format enums (LDR).
+// Production note: this 2D viewer uploads UNORM formats and writes directly to an sRGB canvas.
+// In a linear-lighting 3D/PBR engine (Three.js, Babylon.js, etc.), query ktx2File.isSRGB() and
+// upload sRGB color textures with COMPRESSED_SRGB8_* WebGL enums (keeping UNORM for linear data
+// such as normal maps or masks).
+// -----------------------------------------------------------------------------
+const GL_COMPRESSED = {
+   // WEBGL_compressed_texture_astc (note WebGL 8x8 = 0x93B7, 10x5 = 0x93B8)
+   ASTC_4x4:   0x93B0,
+   ASTC_5x4:   0x93B1,
+   ASTC_5x5:   0x93B2,
+   ASTC_6x5:   0x93B3,
+   ASTC_6x6:   0x93B4,
+   ASTC_8x5:   0x93B5,
+   ASTC_8x6:   0x93B6,
+   ASTC_8x8:   0x93B7,
+   ASTC_10x5:  0x93B8,
+   ASTC_10x6:  0x93B9,
+   ASTC_10x8:  0x93BA,
+   ASTC_10x10: 0x93BB,
+   ASTC_12x10: 0x93BC,
+   ASTC_12x12: 0x93BD,
+   // EXT_texture_compression_bptc
+   BC7:        0x8E8C,
+   // WEBGL_compressed_texture_s3tc
+   BC1:        0x83F0,
+   BC3:        0x83F3,
+   // EXT_texture_compression_rgtc
+   BC4:        0x8DBB,
+   BC5:        0x8DBD,
+   // WEBGL_compressed_texture_etc
+   ETC2_RGB:   0x9274,
+   ETC2_RGBA:  0x9278,
+   // WEBGL_compressed_texture_pvrtc / WEBKIT_WEBGL_compressed_texture_pvrtc
+   PVRTC1_RGB:  0x8C00,
+   PVRTC1_RGBA: 0x8C02,
+   // WEBGL_compressed_texture_etc1
+   ETC1:       0x8D64
+};
 
+// Resolved dynamically from Module.transcoder_texture_format.*.value in bindTranscoderTextureFormats()
+// once WASM loads (fallback numbers below match basis_wrappers.cpp and are verified at init).
+const BASIS_FORMAT = {
+   cTFETC1:               0,
+   cTFETC2:               1,   // ETC2 RGBA (cTFETC2_RGBA)
+   cTFBC1:                2,
+   cTFBC3:                3,
+   cTFBC4:                4,
+   cTFBC5:                5,
+   cTFBC7:                6,
+   cTFPVRTC1_4_RGB:       8,
+   cTFPVRTC1_4_RGBA:      9,
+   cTFASTC_4x4:          10,
+   cTFRGBA32:            13,
+   cTFRGB565:            14,
+   cTFASTC_LDR_5x4_RGBA: 28,
+   cTFASTC_LDR_5x5_RGBA: 29,
+   cTFASTC_LDR_6x5_RGBA: 30,
+   cTFASTC_LDR_6x6_RGBA: 31,
+   cTFASTC_LDR_8x5_RGBA: 32,
+   cTFASTC_LDR_8x6_RGBA: 33,
+   cTFASTC_LDR_10x5_RGBA:34,
+   cTFASTC_LDR_10x6_RGBA:35,
+   cTFASTC_LDR_8x8_RGBA: 36,
+   cTFASTC_LDR_10x8_RGBA:37,
+   cTFASTC_LDR_10x10_RGBA:38,
+   cTFASTC_LDR_12x10_RGBA:39,
+   cTFASTC_LDR_12x12_RGBA:40,
+   cTFETC2_RGB:          41
+};
+
+const BASIS_FORMAT_ENUM_NAME = {
+   cTFETC1:               'cTFETC1_RGB',
+   cTFETC2:               'cTFETC2_RGBA',
+   cTFBC1:                'cTFBC1_RGB',
+   cTFBC3:                'cTFBC3_RGBA',
+   cTFBC4:                'cTFBC4_R',
+   cTFBC5:                'cTFBC5_RG',
+   cTFBC7:                'cTFBC7_RGBA',
+   cTFPVRTC1_4_RGB:       'cTFPVRTC1_4_RGB',
+   cTFPVRTC1_4_RGBA:      'cTFPVRTC1_4_RGBA',
+   cTFASTC_4x4:           'cTFASTC_4x4_RGBA',
+   cTFRGBA32:             'cTFRGBA32',
+   cTFRGB565:             'cTFRGB565',
+   cTFASTC_LDR_5x4_RGBA:  'cTFASTC_LDR_5x4_RGBA',
+   cTFASTC_LDR_5x5_RGBA:  'cTFASTC_LDR_5x5_RGBA',
+   cTFASTC_LDR_6x5_RGBA:  'cTFASTC_LDR_6x5_RGBA',
+   cTFASTC_LDR_6x6_RGBA:  'cTFASTC_LDR_6x6_RGBA',
+   cTFASTC_LDR_8x5_RGBA:  'cTFASTC_LDR_8x5_RGBA',
+   cTFASTC_LDR_8x6_RGBA:  'cTFASTC_LDR_8x6_RGBA',
+   cTFASTC_LDR_10x5_RGBA: 'cTFASTC_LDR_10x5_RGBA',
+   cTFASTC_LDR_10x6_RGBA: 'cTFASTC_LDR_10x6_RGBA',
+   cTFASTC_LDR_8x8_RGBA:  'cTFASTC_LDR_8x8_RGBA',
+   cTFASTC_LDR_10x8_RGBA: 'cTFASTC_LDR_10x8_RGBA',
+   cTFASTC_LDR_10x10_RGBA:'cTFASTC_LDR_10x10_RGBA',
+   cTFASTC_LDR_12x10_RGBA:'cTFASTC_LDR_12x10_RGBA',
+   cTFASTC_LDR_12x12_RGBA:'cTFASTC_LDR_12x12_RGBA',
+   cTFETC2_RGB:           'cTFETC2_RGB'
+};
+
+const ASTC_LDR_NON4X4 = [
+   [5, 4], [5, 5], [6, 5], [6, 6], [8, 5], [8, 6],
+   [10, 5], [10, 6], [8, 8], [10, 8], [10, 10], [12, 10], [12, 12]
+];
+
+// Single source of truth for all LDR target formats supported by this viewer.
+// useSubImage === false for ETC1 and PVRTC1 (WebGL spec forbids compressedTexSubImage2D).
+const LDR_TARGETS = [
+   { id: 'astc4x4',    label: 'ASTC 4x4',    fmtKey: 'cTFASTC_4x4',      format: BASIS_FORMAT.cTFASTC_4x4,      glFormat: GL_COMPRESSED.ASTC_4x4,    kind: 'compressed', useSubImage: true,  bw: 4, bh: 4, cap: 'astc' },
+   ...ASTC_LDR_NON4X4.map(([w, h]) => ({
+      id: 'astc' + w + 'x' + h,
+      label: 'ASTC ' + w + 'x' + h,
+      fmtKey: 'cTFASTC_LDR_' + w + 'x' + h + '_RGBA',
+      format: BASIS_FORMAT['cTFASTC_LDR_' + w + 'x' + h + '_RGBA'],
+      glFormat: GL_COMPRESSED['ASTC_' + w + 'x' + h],
+      kind: 'compressed',
+      useSubImage: true,
+      bw: w,
+      bh: h,
+      nativeAstcOnly: true,
+      cap: 'astc'
+   })),
+   { id: 'bc7',        label: 'BC7',         fmtKey: 'cTFBC7',           format: BASIS_FORMAT.cTFBC7,           glFormat: GL_COMPRESSED.BC7,         kind: 'compressed', useSubImage: true,  bw: 4, bh: 4, cap: 'bc7' },
+   { id: 'bc3',        label: 'BC3',         fmtKey: 'cTFBC3',           format: BASIS_FORMAT.cTFBC3,           glFormat: GL_COMPRESSED.BC3,         kind: 'compressed', useSubImage: true,  bw: 4, bh: 4, cap: 'dxt' },
+   { id: 'bc1',        label: 'BC1',         fmtKey: 'cTFBC1',           format: BASIS_FORMAT.cTFBC1,           glFormat: GL_COMPRESSED.BC1,         kind: 'compressed', useSubImage: true,  bw: 4, bh: 4, cap: 'dxt' },
+   { id: 'bc4',        label: 'BC4',         fmtKey: 'cTFBC4',           format: BASIS_FORMAT.cTFBC4,           glFormat: GL_COMPRESSED.BC4,         kind: 'compressed', useSubImage: true,  bw: 4, bh: 4, cap: 'rgtc' },
+   { id: 'bc5',        label: 'BC5',         fmtKey: 'cTFBC5',           format: BASIS_FORMAT.cTFBC5,           glFormat: GL_COMPRESSED.BC5,         kind: 'compressed', useSubImage: true,  bw: 4, bh: 4, cap: 'rgtc' },
+   { id: 'etc2rgba',   label: 'ETC2 RGBA',   fmtKey: 'cTFETC2',          format: BASIS_FORMAT.cTFETC2,          glFormat: GL_COMPRESSED.ETC2_RGBA,   kind: 'compressed', useSubImage: true,  bw: 4, bh: 4, cap: 'etc2' },
+   { id: 'etc2rgb',    label: 'ETC2 RGB',    fmtKey: 'cTFETC2_RGB',      format: BASIS_FORMAT.cTFETC2_RGB,      glFormat: GL_COMPRESSED.ETC2_RGB,    kind: 'compressed', useSubImage: true,  bw: 4, bh: 4, cap: 'etc2' },
+   { id: 'pvrtc1rgba', label: 'PVRTC1 RGBA', fmtKey: 'cTFPVRTC1_4_RGBA', format: BASIS_FORMAT.cTFPVRTC1_4_RGBA, glFormat: GL_COMPRESSED.PVRTC1_RGBA, kind: 'compressed', useSubImage: false, bw: 4, bh: 4, cap: 'pvrtc', needsSquarePoT: true },
+   { id: 'pvrtc1rgb',  label: 'PVRTC1 RGB',  fmtKey: 'cTFPVRTC1_4_RGB',  format: BASIS_FORMAT.cTFPVRTC1_4_RGB,  glFormat: GL_COMPRESSED.PVRTC1_RGB,  kind: 'compressed', useSubImage: false, bw: 4, bh: 4, cap: 'pvrtc', needsSquarePoT: true },
+   { id: 'etc1',       label: 'ETC1',        fmtKey: 'cTFETC1',          format: BASIS_FORMAT.cTFETC1,          glFormat: GL_COMPRESSED.ETC1,        kind: 'compressed', useSubImage: false, bw: 4, bh: 4, cap: 'etc1' },
+   { id: 'rgba32',     label: 'RGBA32',      fmtKey: 'cTFRGBA32',        format: BASIS_FORMAT.cTFRGBA32,        glFormat: 0,                         kind: 'rgba32',     useSubImage: true,  bw: 1, bh: 1, cap: null },
+   { id: 'rgb565',     label: 'RGB565',      fmtKey: 'cTFRGB565',        format: BASIS_FORMAT.cTFRGB565,        glFormat: 0,                         kind: 'rgb565',     useSubImage: true,  bw: 1, bh: 1, cap: null }
+];
+
+const LDR_TARGET_BY_ID = {};
+const LDR_TARGET_BY_FMT = {};
+function rebuildTargetIndexes() {
+   for (const k of Object.keys(LDR_TARGET_BY_FMT)) delete LDR_TARGET_BY_FMT[k];
+   for (const t of LDR_TARGETS) {
+      LDR_TARGET_BY_ID[t.id] = t;
+      LDR_TARGET_BY_FMT[t.format] = t;
+   }
+}
+rebuildTargetIndexes();
+
+// Bind transcoder_texture_format enum values directly from the loaded WASM Module.*.value
+// (preferred over hardcoded integers; also verifies fallback values have not drifted).
+function bindTranscoderTextureFormats(mod) {
+   const ttf = mod && mod.transcoder_texture_format;
+   if (!ttf) return;
+   for (const key of Object.keys(BASIS_FORMAT_ENUM_NAME)) {
+      const enumObj = ttf[BASIS_FORMAT_ENUM_NAME[key]];
+      if (enumObj && typeof enumObj.value === 'number') {
+         if (BASIS_FORMAT[key] !== enumObj.value) {
+            log('Note: Module.transcoder_texture_format.' + BASIS_FORMAT_ENUM_NAME[key] + ' = ' + enumObj.value + ' (updating from fallback ' + BASIS_FORMAT[key] + ')');
+         }
+         BASIS_FORMAT[key] = enumObj.value;
       }
-   }).then(module => window.Module = module);
-</script>
+   }
+   for (const t of LDR_TARGETS) {
+      t.format = BASIS_FORMAT[t.fmtKey];
+   }
+   rebuildTargetIndexes();
+}
 
+// Sample asset catalog (open-license .ktx2/.basis videos in assets/ are auto-discovered at runtime)
+const SAMPLE_CODECS = [
+   { slug: 'xuastc_4x4',   label: 'XUASTC 4x4' },
+   { slug: 'xuastc_6x6',   label: 'XUASTC 6x6' },
+   { slug: 'xuastc_8x8',   label: 'XUASTC 8x8' },
+   { slug: 'xuastc_12x12', label: 'XUASTC 12x12' },
+   { slug: 'xubc7',        label: 'XUBC7' },
+   { slug: 'uastc',        label: 'UASTC 4x4' },
+   { slug: 'etc1s',        label: 'ETC1S' }
+];
+
+const SAMPLE_GROUPS = [];
+
+function getBuiltInSampleSet() {
+   const set = new Set();
+   for (const grp of SAMPLE_GROUPS) {
+      for (const ex of grp.extras) {
+         set.add(ex.value.toLowerCase());
+      }
+      for (const codec of SAMPLE_CODECS) {
+         for (const ext of ['ktx2', 'basis']) {
+            set.add(('assets/' + grp.prefix + '_' + codec.slug + '.' + ext).toLowerCase());
+         }
+      }
+   }
+   return set;
+}
+
+function populateSampleSelect() {
+   const sel = elem('sel-sample');
+   if (!sel) return;
+   sel.textContent = '';
+   if (SAMPLE_GROUPS.length === 0) {
+      const opt = document.createElement('option');
+      opt.id = 'opt-empty-samples';
+      opt.value = '';
+      opt.disabled = true;
+      opt.selected = true;
+      opt.textContent = 'Drop/open a .ktx2/.basis video or place files in assets/';
+      sel.appendChild(opt);
+      return;
+   }
+   for (const grp of SAMPLE_GROUPS) {
+      const og = document.createElement('optgroup');
+      og.label = grp.label;
+      for (const ex of grp.extras) {
+         const opt = document.createElement('option');
+         opt.value = ex.value;
+         opt.textContent = ex.label;
+         og.appendChild(opt);
+      }
+      for (const codec of SAMPLE_CODECS) {
+         for (const ext of ['ktx2', 'basis']) {
+            const opt = document.createElement('option');
+            opt.value = 'assets/' + grp.prefix + '_' + codec.slug + '.' + ext;
+            opt.textContent = grp.prefix + ' · ' + codec.label + ' (.' + ext + ')';
+            og.appendChild(opt);
+         }
+      }
+      sel.appendChild(og);
+   }
+}
+
+var g_customDiscoveryPromise = null;
+var g_firstCustomUrl = '';
+var g_userPickedInitialSource = false;
+var g_pendingUrl = '';
+
+function getUrlParamFile() {
+   const sp = new URLSearchParams(window.location.search);
+   return (sp.get('file') || '').trim() || (sp.get('sample') || '').trim();
+}
+
+function syncSampleSelect(sourceLabel) {
+   const sel = elem('sel-sample');
+   if (!sel) return;
+   const target = (sourceLabel || '').trim();
+   if (target) {
+      for (let i = 0; i < sel.options.length; i++) {
+         if (sel.options[i].value === target) {
+            sel.selectedIndex = i;
+            return;
+         }
+      }
+   }
+   // Unselect when playing a local file or custom URL not in the catalog so re-picking any sample fires 'change'
+   sel.selectedIndex = -1;
+}
+
+// Auto-discover any extra .ktx2 / .basis files dropped into assets/ when hosted on a server
+// that serves HTML directory listings (e.g., webserver_cross_origin.py / serve_coi.py / Apache / Nginx).
+// Uses a 10s timeout and fails silently on static hosts that disable directory listings (GitHub Pages, S3, etc.).
+async function discoverCustomAssets() {
+   const sel = elem('sel-sample');
+   if (!sel || typeof fetch !== 'function') return;
+   let timer = null;
+   try {
+      const ctrl = (typeof AbortController === 'function') ? new AbortController() : null;
+      if (ctrl) timer = setTimeout(() => ctrl.abort(), 10000);
+      const resp = await fetch('assets/', ctrl ? { cache: 'no-store', signal: ctrl.signal } : { cache: 'no-store' });
+      if (!resp.ok) return;
+      const ct = (resp.headers.get('content-type') || '').toLowerCase();
+      if (ct && !ct.includes('text/html') && !ct.includes('application/xhtml')) return;
+      const html = await resp.text();
+      const doc = new DOMParser().parseFromString(html, 'text/html');
+      const known = getBuiltInSampleSet();
+      const seen = new Set();
+      const custom = [];
+      const assetsBaseUrl = new URL('assets/', window.location.href);
+      const assetsBasePath = assetsBaseUrl.pathname;
+
+      for (const a of doc.querySelectorAll('a[href]')) {
+         const rawHref = (a.getAttribute('href') || '').split(/[?#]/)[0].trim();
+         if (!rawHref || rawHref.endsWith('/') || rawHref.includes('..') || /^[a-z][a-z0-9+.-]*:/i.test(rawHref) || rawHref.startsWith('//')) {
+            continue;
+         }
+         // Resolve against assets/ so only direct child files of assets/ are accepted (no subdirectories or sibling paths)
+         let resolved;
+         try { resolved = new URL(rawHref, assetsBaseUrl); } catch (e) { continue; }
+         if (resolved.origin !== assetsBaseUrl.origin) continue;
+         if (!resolved.pathname.startsWith(assetsBasePath)) continue;
+         const rel = resolved.pathname.slice(assetsBasePath.length);
+         if (!rel || rel.includes('/') || rel.includes('\\')) continue;
+
+         let name;
+         try { name = decodeURIComponent(rel); } catch (e) { continue; }
+         // Re-validate after percent-decoding to block encoded traversal (%2e%2e%2f, %5c, hidden dotfiles)
+         if (!name || name.startsWith('.') || name.includes('/') || name.includes('\\') || name.includes('..')) continue;
+         if (!/\.(ktx2|basis)$/i.test(name)) continue;
+
+         const url = 'assets/' + encodeURIComponent(name);
+         const knownKey = ('assets/' + name).toLowerCase();
+         if (known.has(knownKey) || seen.has(name)) continue;
+         seen.add(name);
+         custom.push({ name: name, url: url });
+      }
+
+      if (custom.length === 0) return;
+      custom.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
+      g_firstCustomUrl = custom[0].url;
+
+      const hadSelection = sel.selectedIndex >= 0;
+      const prevVal = hadSelection ? sel.value : '';
+      const emptyOpt = elem('opt-empty-samples');
+      if (emptyOpt && emptyOpt.parentNode === sel) sel.removeChild(emptyOpt);
+      const oldOg = elem('optgroup-custom');
+      if (oldOg && oldOg.parentNode === sel) sel.removeChild(oldOg);
+
+      const og = document.createElement('optgroup');
+      og.id = 'optgroup-custom';
+      og.label = 'Videos';
+      for (const item of custom) {
+         const opt = document.createElement('option');
+         opt.value = item.url;
+         opt.textContent = item.name;
+         og.appendChild(opt);
+      }
+      sel.insertBefore(og, sel.firstChild);
+      const urlInput = elem('file-url');
+      const urlParamFile = getUrlParamFile();
+      if (!g_userPickedInitialSource && !g_pendingLocalFile && !g_pendingUrl && !urlParamFile && g_firstCustomUrl) {
+         sel.value = g_firstCustomUrl;
+         if (urlInput && document.activeElement !== urlInput) urlInput.value = g_firstCustomUrl;
+      } else if (prevVal) {
+         sel.value = prevVal;
+      } else if (!g_userPickedInitialSource && !g_pendingLocalFile && !g_pendingUrl && urlParamFile) {
+         syncSampleSelect(urlParamFile);
+      } else {
+         sel.selectedIndex = -1;
+      }
+      log('Discovered ' + custom.length + ' custom asset(s) in assets/: ' + custom.map((x) => x.name).join(', '));
+   } catch (e) {
+      // Static hosts without directory listing or timeout — silently skip
+   } finally {
+      if (timer) clearTimeout(timer);
+   }
+}
+
+// -----------------------------------------------------------------------------
+// Global state
+// -----------------------------------------------------------------------------
+var g_gl = null;
+var g_renderer = null;
+var g_isWebGL2 = false;
+var g_contextLost = false;
+var g_contextListenersWired = false;
+
+var g_gpuCaps = {
+   astc: false,
+   bc7: false,
+   dxt: false,
+   rgtc: false,
+   etc2: false,
+   pvrtc: false,
+   etc1: false
+};
+
+// WASM module & threading state
+var g_moduleGen = 0;
+var g_moduleName = '';
+var g_moduleLoadedPath = '';
+var g_moduleIsDebug = false;
+var g_threadsAvailable = false;
+var g_threadsReason = '';
+var g_poolMax = 0;
+var g_poolWorkers = 0;  // desired extra worker threads when checkbox is checked
+var g_poolCur = 0;      // currently active extra worker threads in WASM global job pool
+
+// KTX2 12-byte magic identifier (RFC / Khronos KTX2 spec)
+const KTX2_MAGIC = [0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A];
+
+function detectContainer(u8) {
+   if (!u8 || u8.length < 2) return null;
+   if (u8.length >= KTX2_MAGIC.length) {
+      let isKtx2 = true;
+      for (let i = 0; i < KTX2_MAGIC.length; i++) {
+         if (u8[i] !== KTX2_MAGIC[i]) { isKtx2 = false; break; }
+      }
+      if (isKtx2) return 'ktx2';
+   }
+   if (u8[0] === 0x73 && u8[1] === 0x42) return 'basis';
+   return null;
+}
+
+// Active video & WebGL texture state
+var g_videoFile = null; // unified wrapper for BasisFile or KTX2File
+var g_fileInfo = null;  // { container, codecName, basisTexFormat, width, height, numFrames, numLevels, hasAlpha, nativeFps, fileSize, nativeAstcFormat }
+var g_tex = null;
+var g_target = null;    // entry from LDR_TARGETS
+var g_alignedWidth = 0;
+var g_alignedHeight = 0;
+var g_dstBuf = null;    // reusable transcode Uint8Array
+
+// Playback state (preserved across file loads & format switches)
+var g_curFrame = 0;
+var g_drawMode = 0;          // 0=RGBA blend, 1=RGB, 2=Alpha
+var g_fpsMode = 'auto';      // 'auto' | '5' | '24' | '30' | '60' | 'uncapped'
+var g_deblockMode = 'auto';  // 'auto' | 'off' | 'gpu_large' | 'gpu_all' | 'cpu_large' | 'cpu_all'
+var g_showEdgeWeights = false;
+var g_displayZoom = 1.0;     // 0.5 | 1 | 1.5 | 2 | 3 | 4
+var g_bilinearFiltering = true; // true = GL_LINEAR + smooth CSS scaling, false = GL_NEAREST + pixelated
+var g_texCpuDeblocked = false; // true iff the texels currently resident in g_tex were CPU-deblocked
+const VERY_LARGE_BLOCK_SIZE_IN_PIXELS = 80; // >= 10x8 blocks (matches KTX2 Studio & transcoder threshold)
+var g_paused = false;
+var g_thenTime = 0;
+var g_timeSinceLastFrame = 0;
+var g_rafStarted = false;
+var g_needsTranscode = false;
+var g_needsRedraw = false;
+var g_timingSamples = [];
+var g_timingWindowStartMs = 0;
+var g_timingStats = null;  // { median, min, max, fps, count }
+const TIMING_WINDOW_MS = 1000;
+
+// Loading & logging state
+var g_loadSeq = 0;
+var g_activeXhr = null;
+var g_pendingLocalFile = null;
+var g_dragDepth = 0;
+var g_logCount = 0;
+const LOG_MAX_LINES = 250;
+
+function elem(id) { return document.getElementById(id); }
+
+function isPow2(n) { return (n > 0) && ((n & (n - 1)) === 0); }
+
+function isSquarePow2(w, h) { return (w >= 8) && (h >= 8) && (w === h) && isPow2(w); }
+
+function urlFlag(name) {
+   const v = new URLSearchParams(window.location.search).get(name);
+   return (v !== null) && (v !== '0') && (v.toLowerCase() !== 'false');
+}
+
+function log(msg, isErr) {
+   const logger = elem('logger');
+   if (logger) {
+      if (g_logCount >= LOG_MAX_LINES) {
+         logger.textContent = '';
+         g_logCount = 0;
+      }
+      const div = document.createElement('div');
+      if (isErr) div.className = 'log-err';
+      div.textContent = String(msg);
+      logger.appendChild(div);
+      logger.scrollTop = logger.scrollHeight;
+      g_logCount++;
+      const cnt = elem('log-count');
+      if (cnt) cnt.textContent = g_logCount + (g_logCount === 1 ? ' line' : ' lines');
+   }
+   if (isErr) console.error(msg);
+   else console.log(msg);
+}
+
+function setError(msg) {
+   const el = elem('error-line');
+   if (el) el.textContent = msg ? String(msg) : '';
+   if (msg) log('ERROR: ' + msg, true);
+}
+
+function clearError() {
+   const el = elem('error-line');
+   if (el) el.textContent = '';
+}
+
+function setWarn(msg) {
+   const el = elem('warn-line');
+   if (el) el.textContent = msg ? String(msg) : '';
+}
+
+function clearWarn() {
+   const el = elem('warn-line');
+   if (el) el.textContent = '';
+}
+
+function formatBytes(n) {
+   if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(2) + ' MB';
+   if (n >= 1024) return (n / 1024).toFixed(1) + ' KB';
+   return n + ' B';
+}
+
+function setCanvasSize(width, height) {
+   const canvas = elem('canvas');
+   if (!canvas) return;
+   const zoom = (g_displayZoom > 0) ? g_displayZoom : 1.0;
+   const dpr = Math.max(1.0, Math.min(window.devicePixelRatio || 1.0, 3.0));
+   const cssW = Math.max(1, Math.round(width * zoom));
+   const cssH = Math.max(1, Math.round(height * zoom));
+   // Render WebGL at physical device pixels (css * dpr, capped to GPU limit / 4096) so
+   // GPU GL_LINEAR vs GL_NEAREST executes natively on Retina Macs & Safari (not CSS upscaling).
+   const wantBufW = Math.max(1, Math.round(cssW * dpr));
+   const wantBufH = Math.max(1, Math.round(cssH * dpr));
+   let maxDim = 4096;
+   if (g_gl) {
+      const maxRb = g_gl.getParameter(g_gl.MAX_RENDERBUFFER_SIZE) || 4096;
+      const maxVp = g_gl.getParameter(g_gl.MAX_VIEWPORT_DIMS);
+      const maxVpMin = (maxVp && maxVp.length >= 2) ? Math.min(maxVp[0], maxVp[1]) : 4096;
+      maxDim = Math.min(4096, maxRb, maxVpMin);
+   }
+   const scaleCap = Math.min(1.0, maxDim / Math.max(wantBufW, wantBufH));
+   const bufW = Math.max(1, Math.round(wantBufW * scaleCap));
+   const bufH = Math.max(1, Math.round(wantBufH * scaleCap));
+   if (canvas.width !== bufW) canvas.width = bufW;
+   if (canvas.height !== bufH) canvas.height = bufH;
+   if (zoom === 1.0) {
+      canvas.style.width = cssW + 'px';
+      canvas.style.height = 'auto';
+      canvas.style.maxWidth = '100%';
+   } else {
+      canvas.style.width = cssW + 'px';
+      canvas.style.height = cssH + 'px';
+      canvas.style.maxWidth = 'none';
+   }
+}
+
+// -----------------------------------------------------------------------------
+// GPU format detection (LDR)
+// -----------------------------------------------------------------------------
+function checkForGPUFormatSupport(gl) {
+   const astcExt  = gl.getExtension('WEBGL_compressed_texture_astc');
+   const bptcExt  = gl.getExtension('EXT_texture_compression_bptc');
+   const s3tcExt  = gl.getExtension('WEBGL_compressed_texture_s3tc');
+   const rgtcExt  = gl.getExtension('EXT_texture_compression_rgtc');
+   const etc2Ext  = gl.getExtension('WEBGL_compressed_texture_etc');
+   const pvrtcExt = gl.getExtension('WEBGL_compressed_texture_pvrtc') || gl.getExtension('WEBKIT_WEBGL_compressed_texture_pvrtc');
+   const etc1Ext  = gl.getExtension('WEBGL_compressed_texture_etc1');
+
+   g_gpuCaps.astc  = !!astcExt;
+   g_gpuCaps.bc7   = !!(bptcExt && bptcExt.COMPRESSED_RGBA_BPTC_UNORM_EXT);
+   g_gpuCaps.dxt   = !!s3tcExt;
+   g_gpuCaps.rgtc  = !!rgtcExt;
+   g_gpuCaps.etc2  = !!(etc2Ext && etc2Ext.COMPRESSED_RGB8_ETC2 && etc2Ext.COMPRESSED_RGBA8_ETC2_EAC);
+   g_gpuCaps.pvrtc = !!pvrtcExt;
+   g_gpuCaps.etc1  = !!etc1Ext;
+
+   const names = [];
+   if (g_gpuCaps.astc)  names.push('ASTC');
+   if (g_gpuCaps.bc7)   names.push('BC7');
+   if (g_gpuCaps.dxt)   names.push('BC1/3');
+   if (g_gpuCaps.rgtc)  names.push('BC4/5');
+   if (g_gpuCaps.etc2)  names.push('ETC2');
+   if (g_gpuCaps.pvrtc) names.push('PVRTC1');
+   if (g_gpuCaps.etc1)  names.push('ETC1');
+
+   const glLabel = g_isWebGL2 ? 'WebGL2' : 'WebGL1';
+   const gpuSummary = names.length ? names.join(', ') : 'Uncompressed only';
+   const badge = elem('badge-gpu');
+   if (badge) {
+      badge.textContent = glLabel + ': ' + gpuSummary;
+      badge.title = 'Detected LDR compressed GPU formats (' + glLabel + '): ' + gpuSummary + ' + RGBA32/RGB565';
+   }
+   log('WebGL context: ' + glLabel + ' | LDR GPU formats: ' + gpuSummary);
+}
+
+// -----------------------------------------------------------------------------
+// Source codec name & native ASTC footprint helpers
+// -----------------------------------------------------------------------------
+function getCodecName(basisTexFormat) {
+   const M = window.Module;
+   if (M && M.basis_tex_format) {
+      for (const k in M.basis_tex_format) {
+         const v = M.basis_tex_format[k];
+         if (v && typeof v.value === 'number' && v.value === basisTexFormat) {
+            if (k === 'cUASTC4x4') continue; // prefer cUASTC_LDR_4x4
+            return k.replace(/^c/, '');
+         }
+      }
+   }
+   return 'Format #' + basisTexFormat;
+}
+
+function getNativeAstcTargetFormat(basisTexFormat) {
+   const M = window.Module;
+   if (!M) return null;
+   if (typeof M.getTranscoderTextureFormatFromXUASTCOrASTCLDRBasisTexFormat === 'function') {
+      const isAstc = (typeof M.isBasisTexFormatASTCLDR === 'function' && M.isBasisTexFormatASTCLDR(basisTexFormat)) ||
+                     (typeof M.isBasisTexFormatXUASTCLDR === 'function' && M.isBasisTexFormatXUASTCLDR(basisTexFormat));
+      if (isAstc) {
+         const tf = M.getTranscoderTextureFormatFromXUASTCOrASTCLDRBasisTexFormat(basisTexFormat);
+         if (LDR_TARGET_BY_FMT[tf]) return tf;
+      }
+   }
+   return null;
+}
+
+function fileSupportsTarget(fileInfo, target) {
+   if (!target) return false;
+   if (target.cap && !g_gpuCaps[target.cap]) return false;
+   if (!fileInfo) return !target.nativeAstcOnly;
+
+   if (target.needsSquarePoT && !isSquarePow2(fileInfo.width, fileInfo.height))
+      return false;
+
+   if (target.nativeAstcOnly && target.format !== fileInfo.nativeAstcFormat)
+      return false;
+
+   if (g_videoFile && typeof g_videoFile.canTranscodeTo === 'function') {
+      return !!g_videoFile.canTranscodeTo(target.format);
+   }
+   const M = window.Module;
+   if (M && typeof M.isFormatSupported === 'function') {
+      return !!M.isFormatSupported(target.format, fileInfo.basisTexFormat);
+   }
+   return true;
+}
+
+// Auto LDR target priority (matching ktx2_studio):
+// 1. Native BC passthrough: BC7 for cXUBC7/cBC7, BC3 for cBC3, BC1 for cBC1, BC4 for cBC4, BC5 for cBC5
+// 2. ASTC LDR (native 4x4..12x12 for ASTC/XUASTC LDR, or 4x4 otherwise)
+// 3. BC7
+// 4. BC3 (if alpha) / BC1 (if opaque)
+// 5. ETC2 RGBA (if alpha) / ETC2 RGB (if opaque)
+// 6. PVRTC1 RGBA / PVRTC1 RGB (when square PoT & supported)
+// 7. ETC1 (opaque only — never silently discard alpha!)
+// 8. RGBA32 uncompressed fallback
+function selectAutoTarget(fileInfo) {
+   const M = window.Module;
+   const btf = (M && M.basis_tex_format) ? M.basis_tex_format : {};
+   const btfVal = (name) => (btf[name] && typeof btf[name].value === 'number') ? btf[name].value : -1;
+   const tryFmt = (fmt) => {
+      const t = LDR_TARGET_BY_FMT[fmt];
+      return (t && fileSupportsTarget(fileInfo, t)) ? t : null;
+   };
+
+   // 1. Native BC passthrough (XUBC7 + standard BC1/BC3/BC4/BC5/BC7 KTX2)
+   if (fileInfo.basisTexFormat === btfVal('cXUBC7') || fileInfo.basisTexFormat === btfVal('cBC7')) {
+      const t = tryFmt(BASIS_FORMAT.cTFBC7);
+      if (t) return t;
+   }
+   if (fileInfo.basisTexFormat === btfVal('cBC4')) {
+      const t = tryFmt(BASIS_FORMAT.cTFBC4);
+      if (t) return t;
+   }
+   if (fileInfo.basisTexFormat === btfVal('cBC5')) {
+      const t = tryFmt(BASIS_FORMAT.cTFBC5);
+      if (t) return t;
+   }
+   if (fileInfo.basisTexFormat === btfVal('cBC3')) {
+      const t = tryFmt(BASIS_FORMAT.cTFBC3);
+      if (t) return t;
+   }
+   if (fileInfo.basisTexFormat === btfVal('cBC1')) {
+      const t = tryFmt(BASIS_FORMAT.cTFBC1);
+      if (t) return t;
+   }
+
+   // 2. ASTC LDR (native footprint or 4x4)
+   if (g_gpuCaps.astc) {
+      if (fileInfo.nativeAstcFormat !== null) {
+         const t = tryFmt(fileInfo.nativeAstcFormat);
+         if (t) return t;
+      }
+      const t4 = tryFmt(BASIS_FORMAT.cTFASTC_4x4);
+      if (t4) return t4;
+   }
+
+   // 3. BC7
+   const tBc7 = tryFmt(BASIS_FORMAT.cTFBC7);
+   if (tBc7) return tBc7;
+
+   // 4. BC3 (alpha) / BC1 (opaque)
+   const tDxt = tryFmt(fileInfo.hasAlpha ? BASIS_FORMAT.cTFBC3 : BASIS_FORMAT.cTFBC1);
+   if (tDxt) return tDxt;
+
+   // 5. ETC2 RGBA (alpha) / ETC2 RGB (opaque)
+   const tEtc2 = tryFmt(fileInfo.hasAlpha ? BASIS_FORMAT.cTFETC2 : BASIS_FORMAT.cTFETC2_RGB);
+   if (tEtc2) return tEtc2;
+
+   // 6. PVRTC1 RGBA / RGB (square PoT only)
+   const tPvrtc = tryFmt(fileInfo.hasAlpha ? BASIS_FORMAT.cTFPVRTC1_4_RGBA : BASIS_FORMAT.cTFPVRTC1_4_RGB);
+   if (tPvrtc) return tPvrtc;
+
+   // 7. ETC1 (opaque only — preserve alpha via RGBA32 when file has alpha)
+   if (!fileInfo.hasAlpha) {
+      const tEtc1 = tryFmt(BASIS_FORMAT.cTFETC1);
+      if (tEtc1) return tEtc1;
+   }
+
+   // 8. Uncompressed RGBA32 fallback
+   return LDR_TARGET_BY_FMT[BASIS_FORMAT.cTFRGBA32];
+}
+
+function refreshTargetDropdown(fileInfo) {
+   const sel = elem('sel-format');
+   if (!sel) return;
+   const prev = sel.value || 'auto';
+
+   sel.textContent = '';
+   const autoOpt = document.createElement('option');
+   autoOpt.value = 'auto';
+   autoOpt.textContent = 'Auto';
+   sel.appendChild(autoOpt);
+
+   for (const t of LDR_TARGETS) {
+      if (!fileSupportsTarget(fileInfo, t)) continue;
+      const opt = document.createElement('option');
+      opt.value = t.id;
+      opt.textContent = t.label;
+      sel.appendChild(opt);
+   }
+
+   // Preserve previous explicit selection if still supported for this file
+   if (prev !== 'auto' && LDR_TARGET_BY_ID[prev] && fileSupportsTarget(fileInfo, LDR_TARGET_BY_ID[prev])) {
+      sel.value = prev;
+   } else {
+      sel.value = 'auto';
+   }
+}
+
+function resolveTarget(fileInfo) {
+   const sel = elem('sel-format');
+   const val = sel ? sel.value : 'auto';
+   if (val !== 'auto') {
+      const explicit = LDR_TARGET_BY_ID[val];
+      if (explicit && fileSupportsTarget(fileInfo, explicit)) {
+         return explicit;
+      }
+   }
+   return selectAutoTarget(fileInfo);
+}
+
+// -----------------------------------------------------------------------------
+// Threading & WASM module loader (matching basisu_image/app.js)
+// -----------------------------------------------------------------------------
+function getMaxSelectableWorkers() {
+   if (g_poolMax <= 0) return 0;
+   const hc = (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) ? navigator.hardwareConcurrency : 4;
+   return Math.min(g_poolMax, Math.max(1, hc - 1));
+}
+
+function populateThreadCountSelect() {
+   const sel = elem('sel-threads');
+   if (!sel) return;
+   sel.textContent = '';
+   if (!g_threadsAvailable || g_poolMax <= 0 || g_poolCur <= 0) {
+      const opt = document.createElement('option');
+      opt.value = '0';
+      opt.textContent = '1 total';
+      sel.appendChild(opt);
+      sel.disabled = true;
+      return;
+   }
+   const maxWorkers = getMaxSelectableWorkers();
+   for (let w = 1; w <= maxWorkers; w++) {
+      const opt = document.createElement('option');
+      opt.value = String(w);
+      opt.textContent = (w + 1) + ' total (' + w + ' worker' + (w === 1 ? '' : 's') + ' + main)';
+      sel.appendChild(opt);
+   }
+   const clamped = Math.max(1, Math.min(g_poolWorkers || maxWorkers, maxWorkers));
+   g_poolWorkers = clamped;
+   sel.value = String(clamped);
+}
+
+function resetTimingWindow() {
+   g_timingSamples.length = 0;
+   g_timingWindowStartMs = 0;
+   g_timingStats = null;
+}
+
+function summarizeSamples(samples, elapsedMs) {
+   const n = samples.length;
+   if (n === 0) return null;
+   const sorted = samples.slice().sort((a, b) => a - b);
+   const mid = n >> 1;
+   const median = (n & 1) ? sorted[mid] : 0.5 * (sorted[mid - 1] + sorted[mid]);
+   return {
+      median: median,
+      min: sorted[0],
+      max: sorted[n - 1],
+      fps: (elapsedMs > 0) ? ((n * 1000.0) / elapsedMs) : 0,
+      elapsedSec: (elapsedMs > 0) ? (elapsedMs / 1000.0) : 0,
+      count: n
+   };
+}
+
+function updateThreadsReadout() {
+   const chk = elem('chk-threads');
+   const lbl = elem('lbl-threads');
+   const sel = elem('sel-threads');
+   const detail = elem('threads-detail');
+   const badge = elem('badge-threads');
+
+   if (lbl) lbl.classList.toggle('disabled', !g_threadsAvailable);
+
+   if (!g_threadsAvailable) {
+      if (chk) { chk.checked = false; chk.disabled = true; }
+      if (sel) sel.disabled = true;
+      const why = g_threadsReason ? ' (' + g_threadsReason + ')' : '';
+      if (detail) detail.textContent = '1 thread' + why;
+      if (badge) {
+         badge.textContent = 'Threads: 1 (ST)';
+         badge.className = 'badge muted';
+         badge.title = 'Single-threaded WASM module' + why;
+      }
+      return;
+   }
+
+   if (chk) chk.disabled = false;
+   const enabled = chk && chk.checked;
+   if (sel) sel.disabled = !enabled;
+   if (enabled && g_poolCur > 0) {
+      const total = 1 + g_poolCur;
+      const text = total + ' total (' + g_poolCur + ' worker' + (g_poolCur === 1 ? '' : 's') + ' + main)';
+      if (detail) detail.textContent = '';
+      if (badge) {
+         badge.textContent = 'Threads: ' + text;
+         badge.className = 'badge ok';
+         badge.title = 'Global job pool active (max ' + g_poolMax + ' workers). UASTC/XUASTC/ASTC/XUBC7 thread compressed & uncompressed outputs when large enough (ETC1S also threads with HQ chroma filtering); native passthrough copies and tiny frames (<= 64 blocks) run on 1 thread internally.';
+      }
+   } else {
+      if (detail) detail.textContent = '1 (single-threaded)';
+      if (badge) {
+         badge.textContent = 'Threads: 1 (single-threaded)';
+         badge.className = 'badge muted';
+         badge.title = 'Threaded module loaded (' + g_poolWorkers + ' workers available), currently unchecked';
+      }
+   }
+}
+
+function ensureJobPoolActive() {
+   const M = window.Module;
+   const chk = elem('chk-threads');
+   if (!M || !g_threadsAvailable || !chk || !chk.checked) return false;
+   if (g_poolCur !== g_poolWorkers && g_poolWorkers > 0 && typeof M.setGlobalJobPoolThreads === 'function') {
+      M.setGlobalJobPoolThreads(g_poolWorkers);
+      g_poolCur = (typeof M.getGlobalJobPoolThreads === 'function') ? M.getGlobalJobPoolThreads() : g_poolWorkers;
+      updateThreadsReadout();
+   }
+   return g_poolCur > 0;
+}
+
+// Single source of truth for CPU vs. GPU deblocking.
+// Passing 0 (neither Force nor No) lets the transcoder obey the file's DeblockFilterID on CPU,
+// which would double-deblock if a GPU deblocking shader also ran. Always pass an explicit
+// transcoder flag (Force or No) and query wrapper.willDeblock() so CPU and GPU deblocking
+// are strictly mutually exclusive.
+function resolveDeblockingState(fileInfo, target) {
+   const M = window.Module;
+   const F = (M && M.basisu_decode_flags) ? M.basisu_decode_flags : null;
+   const hasFlagNo    = !!(F && F.cDecodeFlagsNoDeblockFiltering);
+   const hasFlagForce = !!(F && F.cDecodeFlagsForceDeblockFiltering);
+   const flagNo       = hasFlagNo ? F.cDecodeFlagsNoDeblockFiltering.value : 0;
+   const flagForce    = hasFlagForce ? F.cDecodeFlagsForceDeblockFiltering.value : 0;
+
+   if (!fileInfo || !target) {
+      return {
+         deblockDecodeFlag: flagNo,
+         wantCpu: false,
+         actualCpu: false,
+         actualGpu: false,
+         label: '—',
+         sub: '',
+         inline: '',
+         cssClass: 'v',
+         warning: ''
+      };
+   }
+
+   const mode = g_deblockMode;
+   const srcBW = fileInfo.srcBlockWidth || 4;
+   const srcBH = fileInfo.srcBlockHeight || 4;
+   const srcBlockPixels = srcBW * srcBH;
+   const filterId = fileInfo.deblockingFilterId || 0;
+   const isXuastcOrAstc = !!(fileInfo.isXuastcLdr || fileInfo.isAstcLdr);
+   const canGpu = (srcBW >= 4 && srcBH >= 4);
+
+   // Step 1: Decide explicit transcoder CPU deblock flag (never leave ambiguous/0).
+   let wantCpu = false;
+   let deblockDecodeFlag = flagNo;
+   if (mode === 'cpu_all') {
+      wantCpu = true;
+      deblockDecodeFlag = flagForce;
+   } else if (mode === 'cpu_large') {
+      wantCpu = (srcBlockPixels >= VERY_LARGE_BLOCK_SIZE_IN_PIXELS);
+      deblockDecodeFlag = wantCpu ? flagForce : flagNo;
+   } else {
+      // 'auto', 'off', 'gpu_large', 'gpu_all': explicitly disable CPU deblocking
+      // so the transcoder never silently CPU-deblocks behind GPU/Off mode.
+      wantCpu = false;
+      deblockDecodeFlag = flagNo;
+   }
+
+   // Step 2: Query transcoder authoritatively (handles ASTC 4x4 built-in CPU deblocking
+   // vs. native non-4x4 ASTC passthrough vs. BC7/ETC2/RGBA32 vs. non-XUASTC/ASTC codecs).
+   const isNon4x4AstcTarget = (target.format >= BASIS_FORMAT.cTFASTC_LDR_5x4_RGBA) &&
+                              (target.format <= BASIS_FORMAT.cTFASTC_LDR_12x12_RGBA);
+   const willDeblockRes = (g_videoFile && typeof g_videoFile.willDeblock === 'function')
+      ? g_videoFile.willDeblock(target.format, deblockDecodeFlag)
+      : null;
+   let actualCpu = false;
+   if (willDeblockRes !== null) {
+      actualCpu = !!willDeblockRes;
+   } else if (wantCpu && hasFlagForce && isXuastcOrAstc && !isNon4x4AstcTarget) {
+      actualCpu = true;
+   }
+
+   // Step 3: Decide GPU shader deblocking — strictly mutually exclusive with actualCpu.
+   // Fail closed if an ancient WASM lacks both willDeblock and cDecodeFlagsNoDeblockFiltering
+   // (cannot prove CPU deblocking is suppressed).
+   const canGuaranteeNoCpuDeblock = (willDeblockRes !== null) || hasFlagNo;
+   let actualGpu = false;
+   if (!actualCpu && canGpu && canGuaranteeNoCpuDeblock) {
+      if (mode === 'auto') {
+         actualGpu = (filterId !== 0);
+      } else if (mode === 'gpu_large') {
+         actualGpu = (srcBlockPixels >= VERY_LARGE_BLOCK_SIZE_IN_PIXELS);
+      } else if (mode === 'gpu_all') {
+         actualGpu = true;
+      }
+   }
+
+   // Step 4: Build crystal-clear status labels & warning if CPU was requested on native NxN ASTC.
+   let label = 'Off';
+   let sub = 'Disabled';
+   let inline = '';
+   let cssClass = 'v';
+   let warning = '';
+
+   if (actualGpu) {
+      const gpuSourceTag = (mode === 'auto') ? ('FilterID=' + filterId) : ('Forced, FilterID=' + filterId);
+      label = 'GPU Shader';
+      sub = srcBW + 'x' + srcBH + ' src · ' + (mode === 'auto' ? ('FilterID=' + filterId) : 'Forced') + (g_showEdgeWeights ? ' · Edges' : '');
+      inline = 'Active: GPU Shader (' + srcBW + 'x' + srcBH + ' blocks, ' + gpuSourceTag + ')';
+      cssClass = 'v deblock-gpu';
+   } else if (actualCpu) {
+      label = 'CPU (transcoder)';
+      sub = srcBW + 'x' + srcBH + ' src → ' + target.label + ' · FilterID=' + filterId;
+      inline = 'Active: CPU during transcode (' + target.label + ', GPU shader off)';
+      cssClass = 'v deblock-cpu';
+   } else if (wantCpu && isXuastcOrAstc && isNon4x4AstcTarget) {
+      label = 'Off (CPU N/A)';
+      sub = 'Native ' + target.label + ' passthrough';
+      inline = 'CPU deblocking unavailable for native ' + target.label + ' passthrough';
+      cssClass = 'v deblock-warn';
+      warning = 'Warning: CPU deblocking is unavailable for native ' + target.label +
+         ' passthrough (switch Target Format to ASTC 4x4, BC7, ETC2, etc., or use Auto / Force GPU shader deblocking).';
+   } else if ((mode === 'cpu_large' || mode === 'cpu_all') && !isXuastcOrAstc) {
+      label = 'Off';
+      sub = 'CPU N/A for ' + fileInfo.codecName;
+      inline = 'Off (CPU deblocking only applies to XUASTC/ASTC LDR)';
+   } else if ((mode === 'gpu_large' || mode === 'cpu_large') && srcBlockPixels < VERY_LARGE_BLOCK_SIZE_IN_PIXELS) {
+      label = 'Off';
+      sub = srcBW + 'x' + srcBH + ' < 10x8 threshold';
+      inline = 'Off (' + srcBW + 'x' + srcBH + ' blocks < 10x8 threshold)';
+   } else if (mode === 'auto') {
+      label = 'Off';
+      sub = 'File FilterID=0';
+      inline = 'Off (file DeblockFilterID=0)';
+   } else {
+      label = 'Off';
+      sub = 'Disabled';
+      inline = 'Disabled (no CPU or GPU deblocking)';
+   }
+
+   return {
+      deblockDecodeFlag: deblockDecodeFlag,
+      wantCpu: wantCpu,
+      actualCpu: actualCpu,
+      actualGpu: actualGpu,
+      label: label,
+      sub: sub,
+      inline: inline,
+      cssClass: cssClass,
+      warning: warning
+   };
+}
+
+function getDecodeFlags(deblockState) {
+   const M = window.Module;
+   let flags = 0;
+   // Only set cDecodeFlagsAllowJobPool when the global job pool actually has active workers
+   // (passing it with 0 pool threads logs a transcoder error and falls back to 1 thread).
+   if (M && M.basisu_decode_flags && M.basisu_decode_flags.cDecodeFlagsAllowJobPool && ensureJobPoolActive()) {
+      flags |= M.basisu_decode_flags.cDecodeFlagsAllowJobPool.value;
+   }
+   const ds = deblockState || resolveDeblockingState(g_fileInfo, g_target);
+   if (ds && ds.deblockDecodeFlag) {
+      flags |= ds.deblockDecodeFlag;
+   }
+   return flags;
+}
+
+function moduleScriptPath(threads, wasm64, simd, debugMode) {
+   const dir = '../transcoder/' + (debugMode ? 'build_debug/' : 'build/');
+   if (!threads) return dir + (simd ? 'basis_transcoder_simd.js' : 'basis_transcoder.js');
+   if (wasm64)   return dir + (simd ? 'basis_transcoder_threads_wasm64_simd.js' : 'basis_transcoder_threads_wasm64.js');
+   return dir + (simd ? 'basis_transcoder_threads_simd.js' : 'basis_transcoder_threads.js');
+}
+
+async function loadWasmModule() {
+   const fd = window.wasmFeatureDetect;
+   const hasThreadsFeat = !!fd && await fd.threads();
+   const hasSimdFeat    = !!fd && await fd.simd();
+   const hasWasm64Feat  = !!fd && await fd.memory64();
+
+   const threadsOk = !urlFlag('nothreads') && hasThreadsFeat && (self.crossOriginIsolated === true);
+   const simdOk    = !urlFlag('nosimd') && hasSimdFeat;
+   const wasm64Ok  = threadsOk && !urlFlag('nowasm64') && hasWasm64Feat;
+   const debugMode = urlFlag('debugmodule');
+
+   g_threadsReason = !fd ? 'feature-detect missing'
+      : urlFlag('nothreads') ? '?nothreads'
+      : !hasThreadsFeat ? 'browser lacks WASM threads'
+      : (self.crossOriginIsolated !== true) ? 'needs COOP/COEP headers'
+      : '';
+
+   const tries = [];
+   const add = (t, w, s, dbg) => {
+      const src = moduleScriptPath(t, w, s, dbg);
+      if (!tries.some((x) => x.src === src)) tries.push({ src, t, w, s, dbg });
+   };
+   const addSet = (dbg) => {
+      add(threadsOk, wasm64Ok, simdOk, dbg);
+      if (threadsOk) {
+         add(true, false, simdOk, dbg);
+         add(true, false, false, dbg);
+      }
+      add(false, false, simdOk, dbg);
+      add(false, false, false, dbg);
+   };
+   if (debugMode) addSet(true);
+   addSet(false);
+
+   tryLoadModule(tries, 0);
+}
+
+function tryLoadModule(tries, idx) {
+   const gen = ++g_moduleGen;
+   if (idx >= tries.length) {
+      const msg = 'Failed to load any WASM transcoder module from ../transcoder/build/.';
+      setError(msg);
+      const bm = elem('badge-module');
+      if (bm) bm.textContent = 'WASM failed';
+      return;
+   }
+
+   const c = tries[idx];
+   let settled = false;
+   let startupTimer = null;
+   let modCfg = null;
+   const clearStartupTimer = () => {
+      if (startupTimer !== null) {
+         clearTimeout(startupTimer);
+         startupTimer = null;
+      }
+   };
+   const terminateSpawnedWorkers = (m) => {
+      const tgt = m || modCfg;
+      try { if (tgt && typeof tgt.setGlobalJobPoolThreads === 'function') tgt.setGlobalJobPoolThreads(0); } catch (_) {}
+      try { if (tgt && tgt.PThread && typeof tgt.PThread.terminateAllThreads === 'function') tgt.PThread.terminateAllThreads(); } catch (_) {}
+   };
+   const next = (why, skipThreaded = false) => {
+      if (settled || gen !== g_moduleGen) return;
+      settled = true;
+      clearStartupTimer();
+      terminateSpawnedWorkers();
+      log(why);
+      let nextIdx = idx + 1;
+      if (skipThreaded) {
+         while (nextIdx < tries.length && tries[nextIdx].t && tries[nextIdx].dbg === c.dbg) nextIdx++;
+      }
+      tryLoadModule(tries, nextIdx);
+   };
+
+   window.BASIS = undefined;
+   const script = document.createElement('script');
+   script.src = c.src;
+   script.onerror = () => next('Could not load ' + c.src + ' (trying fallback)');
+   script.onload = () => {
+      if (gen !== g_moduleGen) return;
+      const factory = window.BASIS;
+      if (typeof factory !== 'function') {
+         next(c.src + ' did not define BASIS (trying fallback)');
+         return;
+      }
+      const armStartupTimer = (ms, label) => {
+         clearStartupTimer();
+         if (settled || gen !== g_moduleGen) return;
+         startupTimer = setTimeout(() => {
+            next(c.src + ' ' + label + ' timed out after ' + ms + ' ms (falling back to single-threaded)', true);
+         }, ms);
+      };
+      if (c.t) armStartupTimer(60000, 'threaded download/startup');
+      modCfg = {
+         preRun: c.t ? [() => armStartupTimer(15000, 'pthread worker startup')] : [],
+         print: (t) => log('[wasm] ' + t),
+         printErr: (t) => {
+            log('[wasm] ' + t, true);
+            if (!settled && c.t && typeof t === 'string' && t.indexOf('worker sent an error!') !== -1) {
+               next(c.src + ' pthread worker failed during startup: ' + t, true);
+            }
+         },
+         onAbort: (what) => {
+            if (gen !== g_moduleGen) return;
+            log('WASM abort: ' + what, true);
+            if (!settled) {
+               next(c.src + ' aborted on startup');
+               return;
+            }
+            setError('WASM module aborted: ' + what + '. Please reload the page.');
+         }
+      };
+      let promise;
+      try {
+         promise = factory(modCfg);
+      } catch (e) {
+         next('Error starting ' + c.src + ': ' + e.message);
+         return;
+      }
+
+      promise.then((mod) => {
+         if (settled || gen !== g_moduleGen) {
+            terminateSpawnedWorkers(mod);
+            return;
+         }
+         settled = true;
+         clearStartupTimer();
+         window.Module = mod;
+         g_moduleName = c.src.replace(/^.*\//, '');
+         g_moduleLoadedPath = (c.dbg ? 'build_debug/' : 'build/') + g_moduleName;
+         g_moduleIsDebug = !!c.dbg;
+         onWasmReady(mod, c);
+      }, (err) => {
+         next('Failed to instantiate ' + c.src + ': ' + err);
+      });
+   };
+   document.head.appendChild(script);
+}
+
+function onWasmReady(mod, c) {
+   bindTranscoderTextureFormats(mod);
+   g_poolMax = (typeof mod.BASISU_WASM_PTHREAD_POOL_SIZE === 'number') ? mod.BASISU_WASM_PTHREAD_POOL_SIZE : 0;
+   g_threadsAvailable = !!(c.t && g_poolMax > 0 && typeof mod.setGlobalJobPoolThreads === 'function');
+
+   if (g_threadsAvailable) {
+      const maxWorkers = getMaxSelectableWorkers();
+      g_poolWorkers = Math.max(1, Math.min(maxWorkers, 7));
+      if (typeof mod.initializeBasisMT === 'function') {
+         mod.initializeBasisMT(g_poolWorkers);
+      } else {
+         mod.initializeBasis();
+         mod.setGlobalJobPoolThreads(g_poolWorkers);
+      }
+      g_poolCur = (typeof mod.getGlobalJobPoolThreads === 'function') ? mod.getGlobalJobPoolThreads() : 0;
+      if (g_poolCur <= 0) {
+         g_threadsAvailable = false;
+         g_poolWorkers = 0;
+         g_poolCur = 0;
+         if (!g_threadsReason) g_threadsReason = 'job pool unavailable';
+         const chk = elem('chk-threads');
+         if (chk) { chk.checked = false; chk.disabled = true; }
+      } else {
+         g_poolWorkers = g_poolCur;
+         const chk = elem('chk-threads');
+         if (chk) { chk.disabled = false; chk.checked = true; }
+      }
+   } else {
+      mod.initializeBasis();
+      g_poolWorkers = 0;
+      g_poolCur = 0;
+      if (!g_threadsReason && !c.t) g_threadsReason = 'single-threaded build';
+      else if (!g_threadsReason && g_poolMax === 0) g_threadsReason = 'pool size 0';
+   }
+
+   populateThreadCountSelect();
+
+   const bm = elem('badge-module');
+   if (bm) {
+      bm.textContent = g_moduleName + (g_moduleIsDebug ? ' (DEBUG)' : '');
+      bm.title = g_moduleLoadedPath + ' | ' + (c.w ? 'WASM64' : 'WASM32') + ' | threads: ' + (c.t ? 'on' : 'off') + ' | SIMD: ' + (c.s ? 'on' : 'off');
+   }
+   const bf = elem('badge-features');
+   if (bf) {
+      bf.textContent = (c.w ? 'WASM64' : 'WASM32') + ' \u00b7 threads ' + (c.t ? 'on' : 'off') + ' \u00b7 SIMD ' + (c.s ? 'on' : 'off');
+   }
+   if (typeof mod.getBuildInfo === 'function') {
+      const bi = mod.getBuildInfo();
+      const biEl = elem('build-info');
+      if (biEl) biEl.textContent = bi;
+      log('Build info: ' + bi);
+   } else {
+      const biEl = elem('build-info');
+      if (biEl) biEl.textContent = '';
+   }
+   log('Loaded WASM module: ' + g_moduleName + ' (' + (c.w ? 'WASM64' : 'WASM32') + ', SIMD ' + (c.s ? 'on' : 'off') + ', threads ' + (g_threadsAvailable ? (1 + g_poolCur) + ' total' : 'off') + ')');
+
+   updateThreadsReadout();
+   refreshTargetDropdown(null);
+   updatePlaybackControls();
+
+   // If the user dropped/opened a local file or picked a URL while WASM was still loading, open it now;
+   // otherwise start immediately if ?file=/?sample= was specified, or wait for custom assets/ discovery (10s timeout guard).
+   if (g_pendingLocalFile) {
+      const pending = g_pendingLocalFile;
+      g_pendingLocalFile = null;
+      loadLocalFile(pending);
+   } else if (g_pendingUrl) {
+      const pendingUrl = g_pendingUrl;
+      g_pendingUrl = '';
+      loadFromURL(pendingUrl);
+   } else {
+      const startInitialLoad = () => {
+         if (g_pendingLocalFile) {
+            const pending = g_pendingLocalFile;
+            g_pendingLocalFile = null;
+            loadLocalFile(pending);
+            return;
+         }
+         if (g_pendingUrl) {
+            const pendingUrl = g_pendingUrl;
+            g_pendingUrl = '';
+            loadFromURL(pendingUrl);
+            return;
+         }
+         if (g_userPickedInitialSource) return;
+         const urlInput = elem('file-url');
+         const urlParamFile = getUrlParamFile();
+         if (urlParamFile) {
+            syncSampleSelect(urlParamFile);
+            if (urlInput) urlInput.value = urlParamFile;
+            loadFromURL(urlParamFile);
+         } else if (g_firstCustomUrl) {
+            syncSampleSelect(g_firstCustomUrl);
+            if (urlInput) urlInput.value = g_firstCustomUrl;
+            loadFromURL(g_firstCustomUrl);
+         } else if (urlInput && urlInput.value.trim()) {
+            syncSampleSelect(urlInput.value.trim());
+            loadFromURL(urlInput.value.trim());
+         }
+      };
+      if (getUrlParamFile() || !g_customDiscoveryPromise) {
+         startInitialLoad();
+      } else {
+         g_customDiscoveryPromise.then(startInitialLoad, startInitialLoad);
+      }
+   }
+}
+
+// -----------------------------------------------------------------------------
+// Playback controls & metrics UI
+// -----------------------------------------------------------------------------
+function getEffectiveFps() {
+   if (g_fpsMode === 'uncapped') return 0;
+   if (g_fpsMode === 'auto') return (g_fileInfo && g_fileInfo.nativeFps > 0) ? g_fileInfo.nativeFps : 24.0;
+   const v = parseFloat(g_fpsMode);
+   return (v > 0) ? v : 24.0;
+}
+
+function updateAutoFpsOptionLabel() {
+   const sel = elem('sel-fps');
+   if (!sel || !sel.options.length) return;
+   const fps = (g_fileInfo && g_fileInfo.nativeFps > 0) ? g_fileInfo.nativeFps : 24;
+   const fpsStr = Number.isInteger(fps) ? String(fps) : fps.toFixed(2).replace(/\.?0+$/, '');
+   sel.options[0].textContent = 'Auto (' + fpsStr + ')';
+}
+
+function updatePlaybackControls() {
+   const hasVideo = !!g_videoFile && !g_contextLost;
+   const multiFrame = !!(g_fileInfo && g_fileInfo.numFrames > 1);
+
+   const btnPlay = elem('btn-play');
+   const btnRestart = elem('btn-restart');
+   const btnStep = elem('btn-step');
+   const selFormat = elem('sel-format');
+
+   if (btnPlay) {
+      btnPlay.disabled = !hasVideo || !multiFrame;
+      btnPlay.textContent = g_paused ? 'Play' : 'Pause';
+   }
+   if (btnRestart) {
+      btnRestart.disabled = !hasVideo || !multiFrame;
+   }
+   if (btnStep) {
+      btnStep.disabled = !hasVideo || !multiFrame || !g_paused;
+   }
+   if (selFormat) {
+      selFormat.disabled = !window.Module;
+   }
+}
+
+function updateStatsUI() {
+   const statFormat    = elem('stat-format');
+   const statFormatSub = elem('stat-format-sub');
+   const statDeblock   = elem('stat-deblock');
+   const statDeblockSub = elem('stat-deblock-sub');
+   const deblockInline = elem('deblock-inline-status');
+   const chkEdges      = elem('chk-deblock-edges');
+   const lblEdges      = elem('lbl-deblock-edges');
+   const statSource    = elem('stat-source');
+   const statDims      = elem('stat-dims');
+   const statFrame     = elem('stat-frame');
+   const statFps       = elem('stat-fps');
+   const statMs        = elem('stat-ms');
+   const statMsRange   = elem('stat-ms-range');
+   const statBpp       = elem('stat-bpp');
+   const statSize      = elem('stat-size');
+
+   if (!g_fileInfo || !g_target) {
+      if (statFormat)    statFormat.textContent = '—';
+      if (statFormatSub) statFormatSub.textContent = '';
+      if (statDeblock)   { statDeblock.textContent = '—'; statDeblock.className = 'v'; }
+      if (statDeblockSub) statDeblockSub.textContent = '';
+      if (deblockInline) deblockInline.textContent = '';
+      if (chkEdges)      chkEdges.disabled = true;
+      if (lblEdges)      lblEdges.classList.add('disabled');
+      clearWarn();
+      if (statSource)    statSource.textContent = '—';
+      if (statDims)      statDims.textContent = '';
+      if (statFrame)     statFrame.textContent = '—';
+      if (statFps)       statFps.textContent = '';
+      if (statMs)        statMs.textContent = '—';
+      if (statMsRange)   statMsRange.textContent = '';
+      if (statBpp)       statBpp.textContent = '—';
+      if (statSize)      statSize.textContent = '';
+      return;
+   }
+
+   const sel = elem('sel-format');
+   const isAuto = !sel || sel.value === 'auto';
+   if (statFormat)    statFormat.textContent = g_target.label;
+   if (statFormatSub) statFormatSub.textContent = (isAuto ? 'Auto' : 'Manual') + ' · ' + g_target.bw + 'x' + g_target.bh + (g_target.kind === 'compressed' ? (g_target.useSubImage ? ' subImg' : ' texImg') : ' uncomp');
+
+   const ds = resolveDeblockingState(g_fileInfo, g_target);
+   if (statDeblock) {
+      statDeblock.textContent = ds.label;
+      statDeblock.className = ds.cssClass;
+   }
+   if (statDeblockSub) statDeblockSub.textContent = ds.sub;
+   if (deblockInline)  deblockInline.textContent = ds.inline;
+   if (chkEdges)       chkEdges.disabled = !ds.actualGpu;
+   if (lblEdges)       lblEdges.classList.toggle('disabled', !ds.actualGpu);
+   if (ds.warning) setWarn(ds.warning);
+   else clearWarn();
+
+   if (statSource) statSource.textContent = g_fileInfo.codecName;
+   if (statDims)   statDims.textContent = g_fileInfo.width + 'x' + g_fileInfo.height + (g_fileInfo.hasAlpha ? ' · RGBA' : ' · RGB') + (g_fileInfo.numLevels > 1 ? (' · ' + g_fileInfo.numLevels + ' mips') : '');
+
+   if (statFrame) statFrame.textContent = (g_curFrame + 1) + ' / ' + g_fileInfo.numFrames;
+   if (statFps) {
+      if (g_fileInfo.numFrames <= 1) statFps.textContent = 'Still image';
+      else if (g_paused) statFps.textContent = 'Paused';
+      else if (g_timingStats && g_timingStats.elapsedSec > 0) statFps.textContent = g_timingStats.count + ' frames in ' + g_timingStats.elapsedSec.toFixed(1) + 's (' + g_timingStats.fps.toFixed(1) + ' FPS)';
+      else if (g_fpsMode === 'uncapped') statFps.textContent = 'Uncapped';
+      else statFps.textContent = getEffectiveFps().toFixed(1).replace(/\.0$/, '') + ' FPS target';
+   }
+
+   if (g_timingStats) {
+      if (statMs) statMs.textContent = g_timingStats.median.toFixed(2) + ' ms (med)';
+      if (statMsRange) statMsRange.textContent = 'min ' + g_timingStats.min.toFixed(2) + ' / max ' + g_timingStats.max.toFixed(2) + ' ms';
+   } else {
+      if (statMs) statMs.textContent = '—';
+      if (statMsRange) statMsRange.textContent = '';
+   }
+
+   const totalTexels = g_fileInfo.width * g_fileInfo.height * g_fileInfo.numFrames;
+   const bpp = totalTexels > 0 ? ((g_fileInfo.fileSize * 8.0) / totalTexels) : 0;
+   if (statBpp)  statBpp.textContent = bpp.toFixed(3) + ' bpp';
+   if (statSize) statSize.textContent = formatBytes(g_fileInfo.fileSize) + ' (' + g_fileInfo.container + ')';
+}
+
+// -----------------------------------------------------------------------------
+// Video lifecycle, transcoding, and rendering
+// -----------------------------------------------------------------------------
+function closeVideoFile() {
+   if (g_videoFile) {
+      try { g_videoFile.close(); } catch (e) {}
+      g_videoFile = null;
+   }
+   if (g_renderer && g_tex) {
+      g_renderer.deleteTexture(g_tex);
+   }
+   g_tex = null;
+   g_texCpuDeblocked = false;
+   g_fileInfo = null;
+   g_target = null;
+   g_alignedWidth = 0;
+   g_alignedHeight = 0;
+   g_curFrame = 0;
+   g_timeSinceLastFrame = 0;
+   g_needsTranscode = false;
+   g_needsRedraw = false;
+   resetTimingWindow();
+
+   if (g_renderer) {
+      const c = elem('canvas');
+      g_renderer.clearCanvas(c ? c.width : 256, c ? c.height : 256);
+   }
+   updateAutoFpsOptionLabel();
+   updatePlaybackControls();
+   updateStatsUI();
+   syncSampleSelect('');
+}
+
+function applyTargetFormat(newTarget, resetFrameForEtc1s) {
+   if (!g_fileInfo || !newTarget) return;
+   if (g_renderer && g_tex) {
+      g_renderer.deleteTexture(g_tex);
+      g_tex = null;
+   }
+   g_texCpuDeblocked = false;
+   g_target = newTarget;
+   g_alignedWidth  = Math.ceil(g_fileInfo.width  / newTarget.bw) * newTarget.bw;
+   g_alignedHeight = Math.ceil(g_fileInfo.height / newTarget.bh) * newTarget.bh;
+
+   // ETC1S texture videos use I-frame + P-frame delta/skip blocks and must decode sequentially
+   // from an I-frame; reset to frame 0 on format switch. XUASTC/XUBC7/UASTC frames are independent.
+   if (resetFrameForEtc1s && g_fileInfo.numFrames > 1 && g_videoFile && g_videoFile.isETC1S()) {
+      g_curFrame = 0;
+      g_timeSinceLastFrame = 0;
+   }
+
+   resetTimingWindow();
+   g_needsTranscode = true;
+   g_needsRedraw = true;
+   updateStatsUI();
+}
+
+function readKtx2AnimFps(ktx2) {
+   if (typeof ktx2.hasKey !== 'function' || !ktx2.hasKey('KTXanimData')) {
+      return { fps: 24.0, hasAnimData: false };
+   }
+   const sz = ktx2.getKeyValueSize('KTXanimData');
+   if (sz < 12) return { fps: 24.0, hasAnimData: false };
+   const buf = new Uint8Array(sz);
+   if (!ktx2.getKeyValue('KTXanimData', buf)) return { fps: 24.0, hasAnimData: false };
+   const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+   const duration  = dv.getUint32(0, true);
+   const timescale = dv.getUint32(4, true);
+   const loopcount = dv.getUint32(8, true);
+   if (duration > 0 && timescale > 0) {
+      const fps = timescale / duration;
+      if (isFinite(fps) && fps > 0) {
+         return { fps: fps, hasAnimData: true, duration: duration, timescale: timescale, loopcount: loopcount };
+      }
+   }
+   return { fps: 24.0, hasAnimData: true, duration: duration, timescale: timescale, loopcount: loopcount };
+}
+
+function openVideoBuffer(arrayBuffer, sourceLabel) {
+   const M = window.Module;
+   if (!M) {
+      setError('WASM transcoder module is not ready yet.');
+      return false;
+   }
+   if (!g_renderer) {
+      setError('WebGL renderer is not initialized.');
+      return false;
+   }
+
+   closeVideoFile();
+   clearError();
+
+   const u8 = (arrayBuffer instanceof Uint8Array) ? arrayBuffer : new Uint8Array(arrayBuffer);
+   if (u8.length < 4) {
+      setError('File is empty or too small: ' + sourceLabel);
+      return false;
+   }
+
+   const container = detectContainer(u8);
+   if (!container) {
+      setError('Unsupported file format (expected .basis or .ktx2 magic bytes): ' + sourceLabel);
+      refreshTargetDropdown(null);
+      updatePlaybackControls();
+      return false;
+   }
+
+   let wrapper = null;
+   let fileInfo = null;
+
+   const failOpen = (handle, msg) => {
+      if (handle) {
+         try { handle.close(); } catch (e) {}
+         try { handle.delete(); } catch (e) {}
+      }
+      setError(msg);
+      refreshTargetDropdown(null);
+      updatePlaybackControls();
+      return false;
+   };
+
+   // Container API notes (both constructors copy the Uint8Array into WASM memory, require
+   // startTranscoding() before transcoding, and need BOTH close() + delete() to avoid WASM heap leaks):
+   //  - KTX2File exposes isValid(); video frames map to array layers (level=0, layer=frameIdx, face=0),
+   //    and non-array single-image KTX2 reports getLayers() === 0 so clamp with Math.max(1, getLayers()).
+   //  - BasisFile also exposes isValid() (plus validate dims/image count + startTranscoding()); video frames map
+   //    to image indices (imageIndex=frameIdx, level=0).
+   if (container === 'ktx2') {
+      if (typeof M.KTX2File !== 'function') {
+         return failOpen(null, 'This WASM transcoder build does not include KTX2File support.');
+      }
+      let ktx2 = null;
+      try {
+         ktx2 = new M.KTX2File(u8);
+      } catch (e) {
+         return failOpen(null, 'Failed to open .ktx2 file: ' + e.message);
+      }
+      if (!ktx2.isValid()) {
+         return failOpen(ktx2, 'Invalid or corrupted .ktx2 file: ' + sourceLabel);
+      }
+      if (ktx2.isHDR()) {
+         return failOpen(ktx2, 'HDR .ktx2 files are not supported in this LDR video player: ' + sourceLabel);
+      }
+      const width = ktx2.getWidth();
+      const height = ktx2.getHeight();
+      const numFrames = Math.max(1, ktx2.getLayers());
+      const numLevels = ktx2.getLevels();
+      if (!width || !height || !numFrames || !numLevels) {
+         return failOpen(ktx2, 'Invalid dimensions or mip/layer counts in .ktx2 file: ' + sourceLabel);
+      }
+      if (!ktx2.startTranscoding()) {
+         return failOpen(ktx2, 'startTranscoding() failed for .ktx2 file: ' + sourceLabel);
+      }
+
+      const basisTexFormat = ktx2.getBasisTexFormat();
+      const hasAlpha = !!ktx2.getHasAlpha();
+      const srcBlockWidth  = (typeof ktx2.getBlockWidth === 'function') ? (ktx2.getBlockWidth() || 4) : 4;
+      const srcBlockHeight = (typeof ktx2.getBlockHeight === 'function') ? (ktx2.getBlockHeight() || 4) : 4;
+      const deblockingFilterId = (typeof ktx2.getDeblockingFilterIndex === 'function') ? (ktx2.getDeblockingFilterIndex() || 0) : 0;
+      const isXuastcLdr = (typeof ktx2.isXUASTC_LDR === 'function') ? !!ktx2.isXUASTC_LDR() : false;
+      const isAstcLdr   = (typeof ktx2.isASTC_LDR === 'function') ? !!ktx2.isASTC_LDR() : false;
+      const anim = readKtx2AnimFps(ktx2);
+      if (anim.hasAnimData) {
+         log('KTXanimData: duration=' + anim.duration + ', timescale=' + anim.timescale + ', loopcount=' + anim.loopcount + ' -> ' + anim.fps.toFixed(2) + ' FPS');
+      }
+
+      wrapper = {
+         container: '.ktx2',
+         raw: ktx2,
+         isETC1S: () => !!(wrapper.raw && wrapper.raw.isETC1S()),
+         willDeblock: (fmt, flags) =>
+            (wrapper.raw && typeof wrapper.raw.willDeblock === 'function') ? !!wrapper.raw.willDeblock(fmt, flags) : null,
+         canTranscodeTo: (fmt) => {
+            if (!wrapper.raw) return false;
+            if (typeof wrapper.raw.isTranscodeFormatSupported === 'function') {
+               return !!wrapper.raw.isTranscodeFormatSupported(fmt);
+            }
+            return (typeof M.isFormatSupported === 'function') ? !!M.isFormatSupported(fmt, basisTexFormat) : true;
+         },
+         getImageTranscodedSizeInBytes: (frameIdx, fmt) =>
+            wrapper.raw ? wrapper.raw.getImageTranscodedSizeInBytes(0, frameIdx, 0, fmt) : 0,
+         transcodeFrame: (dstView, frameIdx, fmt, flags) =>
+            wrapper.raw ? wrapper.raw.transcodeImageWithFlags(dstView, 0, frameIdx, 0, fmt, flags) : 0,
+         close: () => {
+            if (!wrapper.raw) return;
+            const h = wrapper.raw;
+            wrapper.raw = null;
+            try { h.close(); } catch (e) {}
+            try { h.delete(); } catch (e) {}
+         }
+      };
+
+      fileInfo = {
+         container: '.ktx2',
+         codecName: getCodecName(basisTexFormat),
+         basisTexFormat: basisTexFormat,
+         width: width,
+         height: height,
+         srcBlockWidth: srcBlockWidth,
+         srcBlockHeight: srcBlockHeight,
+         deblockingFilterId: deblockingFilterId,
+         isXuastcLdr: isXuastcLdr,
+         isAstcLdr: isAstcLdr,
+         numFrames: numFrames,
+         numLevels: numLevels,
+         hasAlpha: hasAlpha,
+         nativeFps: anim.fps,
+         fileSize: u8.length,
+         nativeAstcFormat: getNativeAstcTargetFormat(basisTexFormat)
+      };
+   } else {
+      let bf = null;
+      try {
+         bf = new M.BasisFile(u8);
+      } catch (e) {
+         return failOpen(null, 'Failed to open .basis file: ' + e.message);
+      }
+      if (typeof bf.isValid === 'function' && !bf.isValid()) {
+         return failOpen(bf, 'Invalid or corrupted .basis file: ' + sourceLabel);
+      }
+      const width = bf.getImageWidth(0, 0);
+      const height = bf.getImageHeight(0, 0);
+      const numFrames = bf.getNumImages();
+      const numLevels = bf.getNumLevels(0);
+      if (!width || !height || !numFrames || !numLevels) {
+         return failOpen(bf, 'Invalid or corrupted .basis file: ' + sourceLabel);
+      }
+      if (bf.isHDR()) {
+         return failOpen(bf, 'HDR .basis files are not supported in this LDR video player: ' + sourceLabel);
+      }
+      if (!bf.startTranscoding()) {
+         return failOpen(bf, 'startTranscoding() failed for .basis file: ' + sourceLabel);
+      }
+
+      const basisTexFormat = bf.getBasisTexFormat();
+      const hasAlpha = !!bf.getHasAlpha();
+      const srcBlockWidth  = (typeof bf.getBlockWidth === 'function') ? (bf.getBlockWidth() || 4) : 4;
+      const srcBlockHeight = (typeof bf.getBlockHeight === 'function') ? (bf.getBlockHeight() || 4) : 4;
+      const deblockingFilterId = (typeof bf.getDeblockingFilterIndex === 'function') ? (bf.getDeblockingFilterIndex() || 0) : 0;
+      const isXuastcLdr = (typeof bf.isXUASTC_LDR === 'function') ? !!bf.isXUASTC_LDR() : false;
+      const isAstcLdr   = (typeof bf.isASTC_LDR === 'function') ? !!bf.isASTC_LDR() : false;
+      let nativeFps = 24.0;
+      if (typeof bf.getFileDesc === 'function') {
+         const desc = bf.getFileDesc();
+         if (desc && desc.usPerFrame > 0) {
+            nativeFps = 1000000.0 / desc.usPerFrame;
+         }
+      }
+
+      wrapper = {
+         container: '.basis',
+         raw: bf,
+         isETC1S: () => !!(wrapper.raw && wrapper.raw.isETC1S()),
+         willDeblock: (fmt, flags) =>
+            (wrapper.raw && typeof wrapper.raw.willDeblock === 'function') ? !!wrapper.raw.willDeblock(fmt, flags) : null,
+         canTranscodeTo: (fmt) =>
+            (typeof M.isFormatSupported === 'function') ? !!M.isFormatSupported(fmt, basisTexFormat) : true,
+         getImageTranscodedSizeInBytes: (frameIdx, fmt) =>
+            wrapper.raw ? wrapper.raw.getImageTranscodedSizeInBytes(frameIdx, 0, fmt) : 0,
+         transcodeFrame: (dstView, frameIdx, fmt, flags) =>
+            wrapper.raw ? wrapper.raw.transcodeImageWithFlags(dstView, frameIdx, 0, fmt, flags) : 0,
+         close: () => {
+            if (!wrapper.raw) return;
+            const h = wrapper.raw;
+            wrapper.raw = null;
+            try { h.close(); } catch (e) {}
+            try { h.delete(); } catch (e) {}
+         }
+      };
+
+      fileInfo = {
+         container: '.basis',
+         codecName: getCodecName(basisTexFormat),
+         basisTexFormat: basisTexFormat,
+         width: width,
+         height: height,
+         srcBlockWidth: srcBlockWidth,
+         srcBlockHeight: srcBlockHeight,
+         deblockingFilterId: deblockingFilterId,
+         isXuastcLdr: isXuastcLdr,
+         isAstcLdr: isAstcLdr,
+         numFrames: numFrames,
+         numLevels: numLevels,
+         hasAlpha: hasAlpha,
+         nativeFps: nativeFps,
+         fileSize: u8.length,
+         nativeAstcFormat: getNativeAstcTargetFormat(basisTexFormat)
+      };
+   }
+
+   g_videoFile = wrapper;
+   g_fileInfo = fileInfo;
+   syncSampleSelect(sourceLabel);
+
+   setCanvasSize(fileInfo.width, fileInfo.height);
+   refreshTargetDropdown(g_fileInfo);
+   const target = resolveTarget(g_fileInfo);
+   applyTargetFormat(target, false);
+   updateAutoFpsOptionLabel();
+   updatePlaybackControls();
+
+   const openDeblock = resolveDeblockingState(fileInfo, target);
+   log('Opened ' + fileInfo.container + ': ' + sourceLabel + ' | ' + fileInfo.codecName + ' | ' +
+       fileInfo.width + 'x' + fileInfo.height + ' (srcBlock ' + fileInfo.srcBlockWidth + 'x' + fileInfo.srcBlockHeight + ', FilterID=' + fileInfo.deblockingFilterId + ') | ' +
+       fileInfo.numFrames + ' frame(s), ' + fileInfo.numLevels + ' mip(s), alpha=' + fileInfo.hasAlpha +
+       ' | target=' + target.label + ' | deblock=' + openDeblock.label + ' | size=' + formatBytes(u8.length));
+
+   ensureRafLoop();
+   return true;
+}
+
+function transcodeCurrentFrame() {
+   if (!g_videoFile || !g_fileInfo || !g_target || !g_renderer || g_contextLost || !g_renderer.isValid()) return false;
+
+   const dstSize = g_videoFile.getImageTranscodedSizeInBytes(g_curFrame, g_target.format);
+   if (!dstSize) {
+      setError('Failed to compute transcoded buffer size for frame ' + g_curFrame + ' (' + g_target.label + ').');
+      closeVideoFile();
+      return false;
+   }
+
+   if (!g_dstBuf || g_dstBuf.length < dstSize) {
+      g_dstBuf = new Uint8Array(dstSize);
+   }
+   const dstView = (g_dstBuf.length === dstSize) ? g_dstBuf : g_dstBuf.subarray(0, dstSize);
+   const deblockState = resolveDeblockingState(g_fileInfo, g_target);
+   const decodeFlags = getDecodeFlags(deblockState);
+
+   const t0 = performance.now();
+   const ok = g_videoFile.transcodeFrame(dstView, g_curFrame, g_target.format, decodeFlags);
+   const dt = performance.now() - t0;
+
+   if (!ok) {
+      setError('Transcoding failed on frame ' + g_curFrame + ' to ' + g_target.label + '.');
+      closeVideoFile();
+      return false;
+   }
+
+   if (g_timingWindowStartMs === 0) {
+      g_timingWindowStartMs = t0;
+   }
+   g_timingSamples.push(dt);
+
+   let uploadOk = true;
+   if (g_target.kind === 'compressed') {
+      if (g_tex) {
+         uploadOk = g_renderer.updateCompressedTexture(g_tex, dstView, g_alignedWidth, g_alignedHeight, g_target.glFormat, g_target.useSubImage);
+      } else {
+         g_tex = g_renderer.createCompressedTexture(dstView, g_alignedWidth, g_alignedHeight, g_target.glFormat, g_bilinearFiltering);
+      }
+   } else if (g_target.kind === 'rgba32') {
+      if (g_tex) {
+         g_renderer.updateRgba32Texture(g_tex, dstView, g_fileInfo.width, g_fileInfo.height);
+      } else {
+         g_tex = g_renderer.createRgba32Texture(dstView, g_fileInfo.width, g_fileInfo.height, g_bilinearFiltering);
+      }
+   } else if (g_target.kind === 'rgb565') {
+      if (g_tex) {
+         g_renderer.updateRgb565Texture(g_tex, dstView, g_fileInfo.width, g_fileInfo.height);
+      } else {
+         g_tex = g_renderer.createRgb565Texture(dstView, g_fileInfo.width, g_fileInfo.height, g_bilinearFiltering);
+      }
+   }
+
+   if (!g_tex || !uploadOk) {
+      const glErr = g_renderer.getLastError ? g_renderer.getLastError() : 0;
+      const errSuffix = glErr ? (' (WebGL error 0x' + glErr.toString(16) + ')') : '';
+      setError('WebGL failed to upload texture for ' + g_target.label + errSuffix + '.');
+      closeVideoFile();
+      return false;
+   }
+
+   g_texCpuDeblocked = deblockState.actualCpu;
+   g_needsTranscode = false;
+   g_needsRedraw = true;
+   return true;
+}
+
+function redraw() {
+   if (!g_renderer || !g_tex || !g_fileInfo || !g_target) return;
+   const canvas = elem('canvas');
+   if (canvas) {
+      const wantRendering = g_bilinearFiltering ? 'auto' : 'pixelated';
+      if (canvas.style.imageRendering !== wantRendering) {
+         canvas.style.imageRendering = wantRendering;
+      }
+   }
+   const viewW = (g_gl && g_gl.drawingBufferWidth) ? g_gl.drawingBufferWidth : (canvas ? canvas.width : g_fileInfo.width);
+   const viewH = (g_gl && g_gl.drawingBufferHeight) ? g_gl.drawingBufferHeight : (canvas ? canvas.height : g_fileInfo.height);
+   const texW = (g_target.kind === 'compressed' && g_alignedWidth > 0) ? g_alignedWidth : g_fileInfo.width;
+   const texH = (g_target.kind === 'compressed' && g_alignedHeight > 0) ? g_alignedHeight : g_fileInfo.height;
+   const uvScaleX = texW > 0 ? (g_fileInfo.width / texW) : 1.0;
+   const uvScaleY = texH > 0 ? (g_fileInfo.height / texH) : 1.0;
+
+   const deblockState = resolveDeblockingState(g_fileInfo, g_target);
+   // Belt-and-suspenders guard: never run GPU shader deblocking on a CPU-deblocked texture.
+   const useGpuDeblock = deblockState.actualGpu && !g_texCpuDeblocked;
+   if (useGpuDeblock) {
+      g_renderer.drawTextureDeblocked(
+         g_tex, viewW, viewH, g_drawMode,
+         uvScaleX, uvScaleY, g_fileInfo.width, g_fileInfo.height, texW, texH,
+         g_fileInfo.srcBlockWidth || 4, g_fileInfo.srcBlockHeight || 4,
+         g_showEdgeWeights, g_bilinearFiltering
+      );
+   } else {
+      g_renderer.drawTexture(
+         g_tex, viewW, viewH, g_drawMode,
+         uvScaleX, uvScaleY, g_bilinearFiltering,
+         g_fileInfo.width, g_fileInfo.height, texW, texH
+      );
+   }
+   g_needsRedraw = false;
+}
+
+function ensureRafLoop() {
+   if (g_rafStarted) return;
+   g_rafStarted = true;
+   requestAnimationFrame(frameTick);
+}
+
+function frameTick(nowMs) {
+   const nowSec = nowMs * 0.001;
+   if (g_thenTime === 0) {
+      g_thenTime = nowSec;
+   }
+   // Clamp deltaTime so returning from a background tab does not cause a burst
+   const deltaTime = Math.min(Math.max(0.0, nowSec - g_thenTime), 0.25);
+   g_thenTime = nowSec;
+
+   if (g_videoFile && g_fileInfo && !g_contextLost) {
+      if (g_needsTranscode) {
+         if (!transcodeCurrentFrame()) {
+            requestAnimationFrame(frameTick);
+            return;
+         }
+         const isStatic = g_paused || g_fileInfo.numFrames <= 1;
+         const perfNow = performance.now();
+         const elapsed = (g_timingWindowStartMs > 0) ? (perfNow - g_timingWindowStartMs) : 0;
+         if (isStatic) {
+            g_timingStats = summarizeSamples(g_timingSamples, 0);
+            g_timingSamples.length = 0;
+            g_timingWindowStartMs = 0;
+            updateStatsUI();
+         } else if (elapsed >= TIMING_WINDOW_MS) {
+            g_timingStats = summarizeSamples(g_timingSamples, elapsed);
+            g_timingSamples.length = 0;
+            g_timingWindowStartMs = perfNow;
+            updateStatsUI();
+         } else if (!g_timingStats && g_timingSamples.length === 1) {
+            // Show initial sample immediately while keeping the first 1-second window accumulating.
+            g_timingStats = summarizeSamples(g_timingSamples, 0);
+            updateStatsUI();
+         }
+      }
+
+      if (g_needsRedraw) {
+         redraw();
+      }
+
+      if (g_fileInfo.numFrames > 1 && !g_paused) {
+         if (g_fpsMode === 'uncapped') {
+            g_curFrame = (g_curFrame + 1) % g_fileInfo.numFrames;
+            g_timeSinceLastFrame = 0;
+            g_needsTranscode = true;
+         } else {
+            const fps = getEffectiveFps();
+            const framePeriod = 1.0 / fps;
+            g_timeSinceLastFrame += deltaTime;
+            if (g_timeSinceLastFrame >= framePeriod) {
+               g_timeSinceLastFrame = g_timeSinceLastFrame % framePeriod;
+               g_curFrame = (g_curFrame + 1) % g_fileInfo.numFrames;
+               g_needsTranscode = true;
+            }
+         }
+      }
+   }
+
+   requestAnimationFrame(frameTick);
+}
+
+// -----------------------------------------------------------------------------
+// Network loading with stale-XHR cancellation
+// -----------------------------------------------------------------------------
+function loadFromURL(uri) {
+   if (!uri) {
+      setError('Please enter a file URL to load.');
+      return;
+   }
+   if (!g_renderer) {
+      setError('WebGL renderer is not initialized.');
+      return;
+   }
+   clearError();
+   if (!window.Module) {
+      g_pendingUrl = uri;
+      g_pendingLocalFile = null;
+      log('Queued URL until WASM finishes loading: ' + uri);
+      return;
+   }
+   g_pendingUrl = '';
+   const seq = ++g_loadSeq;
+   if (g_activeXhr) {
+      try { g_activeXhr.abort(); } catch (e) {}
+      g_activeXhr = null;
+   }
+
+   log('Fetching ' + uri + '...');
+   const xhr = new XMLHttpRequest();
+   g_activeXhr = xhr;
+   xhr.responseType = 'arraybuffer';
+   xhr.open('GET', uri, true);
+
+   xhr.onreadystatechange = function () {
+      if (xhr.readyState !== 4) return;
+      if (seq !== g_loadSeq) return; // stale request superseded
+      g_activeXhr = null;
+      if (xhr.status === 200 || (xhr.status === 0 && xhr.response && xhr.response.byteLength > 0)) {
+         openVideoBuffer(xhr.response, uri);
+      } else {
+         closeVideoFile();
+         setError('Failed to fetch "' + uri + '" (HTTP ' + xhr.status + (xhr.statusText ? ' ' + xhr.statusText : '') + ').');
+      }
+   };
+   xhr.onerror = function () {
+      if (seq !== g_loadSeq) return;
+      g_activeXhr = null;
+      closeVideoFile();
+      setError('Network error while fetching "' + uri + '".');
+   };
+   xhr.send(null);
+}
+
+async function loadLocalFile(file) {
+   if (!file) return;
+   g_userPickedInitialSource = true;
+   g_pendingUrl = '';
+   if (!g_renderer) {
+      setError('WebGL renderer is not initialized.');
+      return;
+   }
+   if (!window.Module) {
+      g_pendingLocalFile = file;
+      log('Queued local file until WASM finishes loading: ' + file.name);
+      return;
+   }
+   // Supersede any in-flight URL fetch or earlier local file read
+   const seq = ++g_loadSeq;
+   if (g_activeXhr) {
+      try { g_activeXhr.abort(); } catch (e) {}
+      g_activeXhr = null;
+   }
+   try {
+      const buf = await file.arrayBuffer();
+      if (seq !== g_loadSeq) return; // superseded while reading
+      const urlInput = elem('file-url');
+      if (urlInput) urlInput.value = file.name;
+      openVideoBuffer(buf, file.name);
+   } catch (e) {
+      if (seq !== g_loadSeq) return;
+      closeVideoFile();
+      setError('Failed to read local file "' + file.name + '": ' + e.message);
+   }
+}
+
+// -----------------------------------------------------------------------------
+// Initialization & event wiring
+// -----------------------------------------------------------------------------
+function disableControlsNoWebGL() {
+   const bi = elem('build-info');
+   if (bi) bi.textContent = 'basis_universal (WASM not loaded — WebGL unavailable)';
+   const bm = elem('badge-module');
+   if (bm) bm.textContent = 'Not loaded (no WebGL)';
+   const bf = elem('badge-features');
+   if (bf) bf.textContent = '';
+   const bt = elem('badge-threads');
+   if (bt) bt.textContent = '';
+   const bo = elem('btn-open');
+   if (bo) bo.disabled = true;
+   const ss = elem('sel-sample');
+   if (ss) ss.disabled = true;
+   const fu = elem('file-url');
+   if (fu) fu.disabled = true;
+   const bl = elem('btn-load');
+   if (bl) bl.disabled = true;
+   const sf = elem('sel-format');
+   if (sf) sf.disabled = true;
+   const sd = elem('sel-deblock');
+   if (sd) sd.disabled = true;
+   const ce = elem('chk-deblock-edges');
+   if (ce) ce.disabled = true;
+   const le = elem('lbl-deblock-edges');
+   if (le) le.classList.add('disabled');
+   const sz = elem('sel-zoom');
+   if (sz) sz.disabled = true;
+   const cb = elem('chk-bilinear');
+   if (cb) cb.disabled = true;
+   const lb = elem('lbl-bilinear');
+   if (lb) lb.classList.add('disabled');
+   updatePlaybackControls();
+}
+
+function wireWebGLContextEvents(canvas) {
+   if (g_contextListenersWired || !canvas) return;
+   g_contextListenersWired = true;
+   canvas.addEventListener('webglcontextlost', (e) => {
+      e.preventDefault();
+      g_contextLost = true;
+      g_tex = null;
+      g_texCpuDeblocked = false;
+      g_needsTranscode = false;
+      g_needsRedraw = false;
+      resetTimingWindow();
+      setError('WebGL context was lost. Waiting for context restore (or reload the page).');
+      updatePlaybackControls();
+      updateStatsUI();
+   });
+   canvas.addEventListener('webglcontextrestored', () => {
+      g_contextLost = false;
+      log('WebGL context restored — reinitializing renderer...');
+      if (!g_gl) return;
+      checkForGPUFormatSupport(g_gl);
+      g_renderer = new Renderer(g_gl);
+      if (!g_renderer.isValid()) {
+         setError('WebGL context restored, but shader/program reinitialization failed. Please reload the page.');
+         updatePlaybackControls();
+         return;
+      }
+      clearError();
+      if (g_videoFile && g_fileInfo) {
+         refreshTargetDropdown(g_fileInfo);
+         applyTargetFormat(resolveTarget(g_fileInfo), true);
+      } else {
+         g_renderer.clearCanvas(canvas.width, canvas.height);
+      }
+      updatePlaybackControls();
+   });
+}
+
+function initWebGL() {
+   if (urlFlag('nowebgl')) {
+      const badge = elem('badge-gpu');
+      if (badge) badge.textContent = 'WebGL unavailable (?nowebgl)';
+      setError('WebGL context initialization failed (simulated via ?nowebgl).');
+      disableControlsNoWebGL();
+      return false;
+   }
+   const canvas = elem('canvas');
+   wireWebGLContextEvents(canvas);
+   const attrs = { alpha: false, antialias: false, depth: false, stencil: false, premultipliedAlpha: false };
+   let gl = canvas.getContext('webgl2', attrs);
+   if (gl) {
+      g_isWebGL2 = true;
+   } else {
+      gl = canvas.getContext('webgl', attrs);
+      g_isWebGL2 = false;
+   }
+   if (!gl) {
+      const badge = elem('badge-gpu');
+      if (badge) badge.textContent = 'WebGL unavailable';
+      setError('WebGL is not available in this browser or context.');
+      disableControlsNoWebGL();
+      return false;
+   }
+   g_gl = gl;
+   g_contextLost = false;
+   checkForGPUFormatSupport(gl);
+   g_renderer = new Renderer(gl);
+   if (!g_renderer.isValid()) {
+      setError('WebGL shader compilation or program linking failed.');
+      disableControlsNoWebGL();
+      return false;
+   }
+   g_renderer.clearCanvas(canvas.width, canvas.height);
+   return true;
+}
+
+function wireUI() {
+   const btnOpen = elem('btn-open');
+   const fileInput = elem('file-input');
+   if (btnOpen && fileInput) {
+      btnOpen.addEventListener('click', () => fileInput.click());
+      fileInput.addEventListener('change', () => {
+         const file = fileInput.files && fileInput.files[0];
+         fileInput.value = '';
+         if (file) loadLocalFile(file);
+      });
+   }
+
+   // Full-window drag-and-drop for .basis / .ktx2 files
+   const dropOverlay = elem('drop-overlay');
+   const showDropOverlay = (show) => {
+      if (dropOverlay) dropOverlay.hidden = !show;
+   };
+   const hasFiles = (e) => {
+      const dt = e.dataTransfer;
+      return !!(dt && dt.types && Array.prototype.indexOf.call(dt.types, 'Files') !== -1);
+   };
+   window.addEventListener('dragenter', (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      g_dragDepth++;
+      showDropOverlay(true);
+   });
+   window.addEventListener('dragover', (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+   });
+   window.addEventListener('dragleave', (e) => {
+      if (!hasFiles(e)) return;
+      g_dragDepth = Math.max(0, g_dragDepth - 1);
+      if (g_dragDepth === 0) showDropOverlay(false);
+   });
+   window.addEventListener('drop', (e) => {
+      e.preventDefault();
+      g_dragDepth = 0;
+      showDropOverlay(false);
+      const files = e.dataTransfer && e.dataTransfer.files;
+      if (files && files.length > 0) {
+         loadLocalFile(files[0]);
+      }
+   });
+
+   populateSampleSelect();
+
+   const urlInput = elem('file-url');
+   const selSample = elem('sel-sample');
+   if (selSample) {
+      selSample.addEventListener('change', () => {
+         const sample = selSample.value;
+         if (!sample) return;
+         g_userPickedInitialSource = true;
+         if (urlInput) urlInput.value = sample;
+         loadFromURL(sample);
+      });
+   }
+
+   const btnLoad = elem('btn-load');
+   if (btnLoad) {
+      btnLoad.addEventListener('click', () => {
+         g_userPickedInitialSource = true;
+         loadFromURL(urlInput.value.trim());
+      });
+   }
+   if (urlInput) {
+      urlInput.addEventListener('input', () => {
+         g_userPickedInitialSource = true;
+      });
+      urlInput.addEventListener('keydown', (e) => {
+         if (e.key === 'Enter') {
+            g_userPickedInitialSource = true;
+            loadFromURL(urlInput.value.trim());
+         }
+      });
+   }
+
+   const btnPlay = elem('btn-play');
+   if (btnPlay) {
+      btnPlay.addEventListener('click', () => {
+         g_paused = !g_paused;
+         g_timeSinceLastFrame = 0;
+         resetTimingWindow();
+         updatePlaybackControls();
+         updateStatsUI();
+      });
+   }
+
+   const btnRestart = elem('btn-restart');
+   if (btnRestart) {
+      btnRestart.addEventListener('click', () => {
+         if (!g_fileInfo) return;
+         g_curFrame = 0;
+         g_timeSinceLastFrame = 0;
+         resetTimingWindow();
+         g_needsTranscode = true;
+         updateStatsUI();
+      });
+   }
+
+   const btnStep = elem('btn-step');
+   if (btnStep) {
+      btnStep.addEventListener('click', () => {
+         if (!g_fileInfo || !g_paused || g_fileInfo.numFrames <= 1) return;
+         g_curFrame = (g_curFrame + 1) % g_fileInfo.numFrames;
+         g_timeSinceLastFrame = 0;
+         g_needsTranscode = true;
+      });
+   }
+
+   const selFps = elem('sel-fps');
+   if (selFps) {
+      selFps.addEventListener('change', () => {
+         g_fpsMode = selFps.value;
+         g_timeSinceLastFrame = 0;
+         resetTimingWindow();
+         updateStatsUI();
+      });
+   }
+
+   const selDisplay = elem('sel-display');
+   if (selDisplay) {
+      selDisplay.addEventListener('change', () => {
+         g_drawMode = parseInt(selDisplay.value, 10) || 0;
+         g_needsRedraw = true;
+         redraw();
+      });
+   }
+
+   const selZoom = elem('sel-zoom');
+   if (selZoom) {
+      const initZoom = parseFloat(selZoom.value);
+      if (initZoom > 0) g_displayZoom = initZoom;
+      selZoom.addEventListener('change', () => {
+         const z = parseFloat(selZoom.value);
+         g_displayZoom = (z > 0) ? z : 1.0;
+         if (g_fileInfo) {
+            setCanvasSize(g_fileInfo.width, g_fileInfo.height);
+            g_needsRedraw = true;
+            redraw();
+         }
+      });
+   }
+
+   // Re-sync WebGL backing store when browser zoom (Cmd+/Ctrl+) or display DPR changes
+   window.addEventListener('resize', () => {
+      if (g_fileInfo && g_tex && !g_contextLost) {
+         setCanvasSize(g_fileInfo.width, g_fileInfo.height);
+         g_needsRedraw = true;
+         redraw();
+      }
+   });
+
+   const selFormat = elem('sel-format');
+   if (selFormat) {
+      selFormat.addEventListener('change', () => {
+         if (!g_fileInfo) return;
+         const nextTarget = resolveTarget(g_fileInfo);
+         if (nextTarget) {
+            log('Switched target format to ' + nextTarget.label);
+            applyTargetFormat(nextTarget, true);
+         }
+      });
+   }
+
+   const selDeblock = elem('sel-deblock');
+   if (selDeblock) {
+      g_deblockMode = selDeblock.value || 'auto';
+      selDeblock.addEventListener('change', () => {
+         g_deblockMode = selDeblock.value || 'auto';
+         if (!g_fileInfo || !g_target) {
+            updateStatsUI();
+            return;
+         }
+         const nextState = resolveDeblockingState(g_fileInfo, g_target);
+         log('Deblocking mode: ' + g_deblockMode + ' -> ' + nextState.label + (nextState.sub ? (' (' + nextState.sub + ')') : ''));
+         if (nextState.actualCpu !== g_texCpuDeblocked) {
+            // Re-transcode current frame immediately (even if paused) so CPU-deblocked
+            // texels are never mixed with GPU shader deblocking or stale Off state.
+            resetTimingWindow();
+            g_needsTranscode = true;
+         } else {
+            g_needsRedraw = true;
+            redraw();
+         }
+         updateStatsUI();
+      });
+   }
+
+   const chkEdges = elem('chk-deblock-edges');
+   if (chkEdges) {
+      g_showEdgeWeights = !!chkEdges.checked;
+      chkEdges.addEventListener('change', () => {
+         g_showEdgeWeights = !!chkEdges.checked;
+         if (g_fileInfo && g_target) {
+            g_needsRedraw = true;
+            redraw();
+            updateStatsUI();
+         }
+      });
+   }
+
+   const chkBilinear = elem('chk-bilinear');
+   if (chkBilinear) {
+      g_bilinearFiltering = !!chkBilinear.checked;
+      const canvas = elem('canvas');
+      if (canvas) canvas.style.imageRendering = g_bilinearFiltering ? 'auto' : 'pixelated';
+      chkBilinear.addEventListener('change', () => {
+         g_bilinearFiltering = !!chkBilinear.checked;
+         const c = elem('canvas');
+         if (c) c.style.imageRendering = g_bilinearFiltering ? 'auto' : 'pixelated';
+         log('Texture filtering: ' + (g_bilinearFiltering ? 'Bilinear (GL_LINEAR)' : 'Point / Nearest (GL_NEAREST)'));
+         if (g_fileInfo && g_target) {
+            g_needsRedraw = true;
+            redraw();
+         }
+      });
+   }
+
+   const chkThreads = elem('chk-threads');
+   if (chkThreads) {
+      chkThreads.addEventListener('change', () => {
+         if (chkThreads.checked) {
+            ensureJobPoolActive();
+         }
+         resetTimingWindow();
+         updateThreadsReadout();
+         if (g_fileInfo && g_paused) {
+            g_needsTranscode = true;
+         } else {
+            updateStatsUI();
+         }
+      });
+   }
+
+   const selThreads = elem('sel-threads');
+   if (selThreads) {
+      selThreads.addEventListener('change', () => {
+         const want = parseInt(selThreads.value, 10);
+         if (!g_threadsAvailable || !(want >= 1)) return;
+         g_poolWorkers = Math.min(want, g_poolMax);
+         const M = window.Module;
+         if (M && typeof M.setGlobalJobPoolThreads === 'function') {
+            M.setGlobalJobPoolThreads(g_poolWorkers);
+            g_poolCur = (typeof M.getGlobalJobPoolThreads === 'function') ? M.getGlobalJobPoolThreads() : g_poolWorkers;
+         }
+         resetTimingWindow();
+         updateThreadsReadout();
+         if (g_fileInfo && g_paused) {
+            g_needsTranscode = true;
+         } else {
+            updateStatsUI();
+         }
+      });
+   }
+
+   const btnHelp = elem('btn-help');
+   const helpDlg = elem('help-dialog');
+   const btnHelpClose = elem('btn-help-close');
+   if (btnHelp && helpDlg) {
+      btnHelp.addEventListener('click', async () => {
+         if (typeof helpDlg.showModal === 'function') helpDlg.showModal();
+         else helpDlg.setAttribute('open', '');
+         const container = elem('help-url-options');
+         if (container && typeof fillUrlOptionsHelp === 'function' && typeof detectWasmFeatures === 'function') {
+            const det = await detectWasmFeatures();
+            const pick = async (names) => {
+               const on = (n) => names.includes(n);
+               const threads = !on('nothreads') && det.threads && det.coi;
+               const src = moduleScriptPath(threads, threads && det.memory64 && !on('nowasm64'), !on('nosimd') && det.simd, on('debugmodule'));
+               return (on('debugmodule') ? 'build_debug/' : 'build/') + src.replace(/^.*\//, '');
+            };
+            await fillUrlOptionsHelp(container, {
+               options: ['nothreads', 'nosimd', 'nowasm64', 'nowebgl', 'debugmodule'],
+               combos: [['nowasm64', 'nosimd'], ['nothreads', 'nosimd']],
+               pick: pick,
+               loaded: g_moduleLoadedPath,
+               why: [
+                  g_threadsReason ? 'no threads: ' + g_threadsReason : (g_threadsAvailable ? 'threads' : 'no threads'),
+                  'WASM SIMD ' + (det.simd ? 'supported' : 'not supported'),
+                  'WASM64 ' + (det.memory64 ? 'supported' : 'not supported'),
+                  'a module that fails to load falls back to the next one'
+               ].join('; ')
+            });
+         }
+      });
+      helpDlg.addEventListener('click', (e) => {
+         if (e.target === helpDlg && typeof helpDlg.close === 'function') helpDlg.close();
+      });
+   }
+   if (btnHelpClose && helpDlg) {
+      btnHelpClose.addEventListener('click', () => {
+         if (typeof helpDlg.close === 'function') helpDlg.close();
+         else helpDlg.removeAttribute('open');
+      });
+   }
+
+   const btnLicenses = elem('btn-licenses');
+   const licensesDlg = elem('licenses-dialog');
+   const licensesBody = elem('licenses-dialog-body');
+   const btnLicensesClose = elem('btn-licenses-close');
+   const btnLicensesCloseX = elem('btn-licenses-close-x');
+   if (btnLicenses && licensesDlg) {
+      const closeLicensesDialog = () => {
+         if (typeof licensesDlg.close === 'function') {
+            if (licensesDlg.open) licensesDlg.close();
+         } else {
+            licensesDlg.removeAttribute('open');
+            btnLicenses.focus();
+         }
+      };
+      btnLicenses.addEventListener('click', () => {
+         if (typeof licensesDlg.showModal === 'function') {
+            if (!licensesDlg.open) licensesDlg.showModal();
+         } else {
+            licensesDlg.setAttribute('open', '');
+         }
+         if (licensesBody) licensesBody.scrollTop = 0;
+      });
+      licensesDlg.addEventListener('click', (e) => {
+         if (e.target === licensesDlg) closeLicensesDialog();
+      });
+      if (btnLicensesClose) btnLicensesClose.addEventListener('click', closeLicensesDialog);
+      if (btnLicensesCloseX) btnLicensesCloseX.addEventListener('click', closeLicensesDialog);
+      // Fallback Escape handling only for browsers without native showModal()
+      document.addEventListener('keydown', (e) => {
+         if (e.key === 'Escape' && licensesDlg.hasAttribute('open') && typeof licensesDlg.showModal !== 'function') {
+            closeLicensesDialog();
+         }
+      });
+   }
+
+   // Shut down the WASM global job pool on pagehide: idle pthreads sleep inside WASM and can leak
+   // on reload in Safari (WebKit bug 328618). ensureJobPoolActive() lazily recreates the pool on bfcache return.
+   window.addEventListener('pagehide', () => {
+      if (window.Module && g_poolCur > 0 && typeof window.Module.setGlobalJobPoolThreads === 'function') {
+         window.Module.setGlobalJobPoolThreads(0);
+         g_poolCur = 0;
+      }
+   });
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+   wireUI();
+   if (initWebGL()) {
+      g_customDiscoveryPromise = discoverCustomAssets();
+      loadWasmModule();
+   }
+});
+</script>
+</body>
 </html>

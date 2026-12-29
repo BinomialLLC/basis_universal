@@ -62,6 +62,8 @@ namespace basisu
 		cPackUASTCFavorSimplerModes = 512,
 	};
 
+	void uastc_enc_init();
+
 	// pRGBAPixels: Pointer to source 4x4 block of RGBA pixels (R first in memory).
 	// block: Reference to destination UASTC block.
 	// level: Controls compression speed vs. performance tradeoff.

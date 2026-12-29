@@ -1,0 +1,36 @@
+The test textures and screenshots in python/shader_deblocking/ are NOT required
+to build or use the Basis Universal codec. Except where noted as Apache-2.0,
+they are not copyrighted or owned by Binomial LLC and are distributed under
+their respective media licenses independently of the Apache-2.0 software license.
+
+------------------------------------------------------------------------------
+1. CC0 1.0 / Public Domain Demo Screenshots (screenshots/)
+------------------------------------------------------------------------------
+
+- screenshots/1_off.png, screenshots/1_on.png,
+  screenshots/2_off.png, screenshots/2_on.png,
+  screenshots/3_off.png, screenshots/3_on.png,
+  screenshots/edge_vis.png, screenshots/edge_vis2.png:
+  Demo screenshots depicting "Large Yellow Sunflower" by Lynn Greyling.
+  Source: https://www.publicdomainpictures.net/en/view-image.php?image=756601&picture=large-yellow-sunflower
+  License: CC0-1.0 / Public Domain (see ../../LICENSES/CC0-1.0.txt).
+
+------------------------------------------------------------------------------
+2. Kodak Photo CD Photo Sampler (Eastman Kodak Company)
+------------------------------------------------------------------------------
+
+- kodim14_12x12.ktx2:
+  Kodak Photo CD Photo Sampler (Eastman Kodak Company), image #14
+  (White water rafters) — Photographer: Norm Kerr.
+  License / Terms (RIGHTS.USE):
+  https://www.math.purdue.edu/~lucier/PHOTO_CD/RIGHTS/RIGHTS.USE
+
+------------------------------------------------------------------------------
+3. William Frymire ("Rex") Benchmark Image
+------------------------------------------------------------------------------
+
+- frymire_12x12.ktx2, frymire_xubc7.ktx2:
+  Derived from "Rex" (1992 CorelDRAW vector illustration, 1118x1105) by
+  William Frymire, via the University of Waterloo BragZone ColorSet
+  (https://links.uwaterloo.ca/oldwebsite/colorset.base.html).
+  Retained for benchmark continuity; not copyrighted or owned by Binomial LLC.

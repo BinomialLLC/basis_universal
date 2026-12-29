@@ -1,4 +1,18 @@
 // basisu_uastc_hdr_4x4_enc.cpp
+// Copyright (C) 2019-2026 Binomial LLC. All Rights Reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 #include "basisu_uastc_hdr_4x4_enc.h"
 #include "../transcoder/basisu_transcoder.h"
 
@@ -205,9 +219,9 @@ static bool pack_solid(const vec4F* pBlock_linear_colors, basisu::vector<astc_hd
 			solid_block = false;
 		}
 
-		r += log2f(pBlock_linear_colors[i][0] + LOG_BIAS);
-		g += log2f(pBlock_linear_colors[i][1] + LOG_BIAS);
-		b += log2f(pBlock_linear_colors[i][2] + LOG_BIAS);
+		r += basisu::det_log2f(pBlock_linear_colors[i][0] + LOG_BIAS);
+		g += basisu::det_log2f(pBlock_linear_colors[i][1] + LOG_BIAS);
+		b += basisu::det_log2f(pBlock_linear_colors[i][2] + LOG_BIAS);
 	}
 
 	if (solid_block)
@@ -218,9 +232,9 @@ static bool pack_solid(const vec4F* pBlock_linear_colors, basisu::vector<astc_hd
 	}
 	else
 	{
-		r = maximum<float>(0.0f, powf(2.0f, r * (1.0f / 16.0f)) - LOG_BIAS);
-		g = maximum<float>(0.0f, powf(2.0f, g * (1.0f / 16.0f)) - LOG_BIAS);
-		b = maximum<float>(0.0f, powf(2.0f, b * (1.0f / 16.0f)) - LOG_BIAS);
+		r = maximum<float>(0.0f, basisu::det_exp2f(r * (1.0f / 16.0f)) - LOG_BIAS);
+		g = maximum<float>(0.0f, basisu::det_exp2f(g * (1.0f / 16.0f)) - LOG_BIAS);
+		b = maximum<float>(0.0f, basisu::det_exp2f(b * (1.0f / 16.0f)) - LOG_BIAS);
 
 		// for safety
 		r = minimum<float>(r, MAX_HALF_FLOAT);
@@ -334,7 +348,7 @@ static void pack_mode11(
 			memcpy(results.m_best_blk.m_endpoints, trial_endpoints, NUM_MODE11_ENDPOINTS);
 			memcpy(results.m_best_blk.m_weights, trial_weights, 16);
 
-#ifdef _DEBUG
+#if BASISU_DEBUG_CHECKS
 			// Sanity checking
 			{
 				half_float block_pixels_half[16][3];
@@ -555,7 +569,7 @@ static bool estimate_partition(
 
 	} // part_index;
 
-	std::sort(part_similarity, part_similarity + basist::TOTAL_ASTC_BC6H_COMMON_PARTITIONS2);
+	basisu::sort(part_similarity, part_similarity + basist::TOTAL_ASTC_BC6H_COMMON_PARTITIONS2);
 
 	for (uint32_t i = 0; i < num_best_parts; i++)
 		pBest_parts[i] = part_similarity[(basist::TOTAL_ASTC_BC6H_COMMON_PARTITIONS2 - 1) - i] & 0xFF;
@@ -878,6 +892,9 @@ bool astc_hdr_4x4_enc_block(
 		const float fr = pRGBPixels[i * 3 + 0], fg = pRGBPixels[i * 3 + 1], fb = pRGBPixels[i * 3 + 2];
 
 		// Sanity check the input block.
+		// TODO: FT-HDR4X4-NEGZERO-1 [-0.0 from direct callers]: -0.0 passes these asserts, and float_to_half() keeps its sign, so half_to_qlog16()'s
+		// signed-half assert would fire below. basis_compressor (this function's only caller in the repo) always turns -0.0 into +0 first
+		// (imagef::clean_astc_hdr_pixels()), so only an external program calling astc_hdr_4x4_enc_block() directly with -0.0 texels can hit it.
 		assert((fr >= 0) && (fr <= MAX_HALF_FLOAT) && (!std::isinf(fr)) && (!std::isnan(fr)));
 		assert((fg >= 0) && (fg <= MAX_HALF_FLOAT) && (!std::isinf(fg)) && (!std::isnan(fg)));
 		assert((fb >= 0) && (fb <= MAX_HALF_FLOAT) && (!std::isinf(fb)) && (!std::isnan(fb)));
@@ -1071,7 +1088,7 @@ bool astc_hdr_4x4_refine_weights(const half_float *pSource_block,
 		assert(res);
 
 		half_float unpacked_bc6h_blk[4][4][3];
-		res = unpack_bc6h(&trial_bc6h_blk, unpacked_bc6h_blk, false);
+		res = basist::bcu::unpack_bc6h(&trial_bc6h_blk, unpacked_bc6h_blk, false);
 		assert(res);
 		BASISU_NOTE_UNUSED(res);
 

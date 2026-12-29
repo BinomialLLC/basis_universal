@@ -59,6 +59,13 @@ namespace xbc7 {
 		// (basist::bc7f::fast_pack_bc7_auto_rgba). See bc7f::cPackBC7Flag* /
 		// cPackBC7FlagDefault* in basisu_transcoder_internal.h -- controls the
 		// quality/speed of the BC7 blocks XBC7 then supercompresses.
+		// Exact opaque alpha: OR basist::bc7f::cPackBC7FlagExactOpaqueAlpha into BOTH
+		// this and m_bc7_pack_flags_alt; every block whose 16 source alphas are all 255
+		// then decodes alpha 255 exactly in the final stream (without it, mode 6 may
+		// decode opaque alpha as 254 for slightly higher PSNR). With it set here, the
+		// repeat/endpoint/alt-pack RDO passes also reject candidates that would break
+		// it, and with the bc7e_scalar encoder (see m_bc7_encoder) the base pack sets
+		// bc7e_compress_block_params::m_opaque_settings.m_exact_opaque_alpha.
 		uint32_t m_bc7_pack_flags = basist::bc7f::cPackBC7FlagDefaultPartiallyAnalytical;
 
 		// Selects which BC7 base encoder packs the initial blocks. Default cBC7F
@@ -89,6 +96,8 @@ namespace xbc7 {
 		// vs the source measured; the cheaper alternate is KEPT as long as it's no
 		// more than m_bc7_alt_max_psnr_drop dB worse than the primary. Trades a
 		// little quality for fewer command/config bits downstream. Default off.
+		// Exact opaque alpha: OR bc7f::cPackBC7FlagExactOpaqueAlpha into
+		// m_bc7_pack_flags_alt too (see m_bc7_pack_flags).
 		bool m_bc7_alt_pack_enabled = false;
 		uint32_t m_bc7_pack_flags_alt = basist::bc7f::cPackBC7FlagPBitOpt | basist::bc7f::cPackBC7FlagUseTrivialMode6;
 		float m_bc7_alt_max_psnr_drop = 0.5f; // dB the alternate may be worse than the primary and still be kept
@@ -139,6 +148,11 @@ namespace xbc7 {
 		// Print the detailed pack statistics dashboard. Requires m_debug_output
 		// to also be set (m_debug_output gates everything).
 		bool m_print_stats = false;
+
+		// Tri-state override (-1 = global default, 0 = oracle, 1 = fast) and live
+		// verification flag propagated to raw packed BC7 debug metric prints.
+		int m_use_fast_metrics = -1;
+		bool m_verify_fast_metrics = false;
 
 		// When true, the encoder writes visualization PNG(s) -- one pixel block
 		// per BC7 block -- to (m_debug_file_prefix + "<name>.png"). Encode-time
@@ -197,8 +211,8 @@ namespace xbc7 {
 		uint8_vec& comp_bytes,
 		vector2D<basist::bc7u::log_bc7_block>& coded_log_blocks);
 
-	// NOTE: the decoder API (unpack_image / unpack_image_threaded) now lives in
-	// basisu_xbc7_decode.h.
+	// NOTE: the decoder API (unpack_image / image_unpacker) now lives in
+	// transcoder/basisu_xbc7_decoder.h.
 
 } // namespace xbc7
 } // namespace basisu

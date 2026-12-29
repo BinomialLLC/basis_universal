@@ -1,0 +1,274 @@
+@@SHORT_BEGIN
+Transcodes LDR images (.jpg/.png/.webp/.qoi/.tga/.bmp/.gif/.jxl) directly to
+GPU textures (.ktx2/.dds/.ktx/.astc) via real-time encoders (1 file/format).
+Project & wiki: https://github.com/BinomialLLC/basis_universal/wiki
+
+Quick start:
+  basisu_image photo.jpg                                # All formats -> .ktx2
+  basisu_image -format BC7 photo.jpg                    # Write photo_bc7.ktx2
+  basisu_image -format BC7 -mipmap -dds photo.jpg       # BC7 + full mip chain
+  basisu_image -format ASTC_4x4 -output_path out a.png  # ASTC_4x4 into out/
+  basisu_image -format BC7 -output_file a.dds img.webp  # Exact output file
+  basisu_image -info photo.jpg                          # Inspect image only
+
+Output formats (-format <name>, repeatable; default: all container formats):
+  Desktop:      BC1 BC2 BC3 BC4 BC5 BC7
+  Mobile:       ASTC_4x4 ETC1 ETC2_RGB ETC2_RGBA EAC_R11 EAC_RG11
+                PVRTC1_RGB PVRTC1_RGBA (power-of-2 dimensions)
+  Uncompressed: RGBA8 RGB565 BGR565 RGBA4444 (see -help formats for aliases)
+
+Core options (accept -opt or --opt):
+  -format <name>       Select GPU format (repeatable; alias -dds_format)
+  -container <type>    Select container: ktx2 (default), dds, ktx, astc
+                       (shorthands: -ktx2 / -dds / -ktx / -astc)
+  -output_file <path>  Set exact output file (one input + one -format)
+  -output_path <dir>   Set output dir (must exist; default: next to input)
+  -file <path>         Specify input image (optional prefix; @listfile OK)
+  -info                Print image/mip info without writing files
+  -srgb / -linear      Set sRGB/UNORM label (default: from image; -ts/-tl)
+  -mipmap              Generate mipmap chain (see -help mipmap)
+  -swizzle <xyzw>      Swizzle channels using rgba/xyzw/0/1 (default: rgba)
+  -y_flip              Flip image vertically (records KTXorientation in .ktx2)
+  -jpeg_decoder <name> Select JPEG decoder: auto (default), wuffs, libjpeg
+  -max_threads <N>     Limit total threads (-no_multithreading disables)
+  -no_simd             Disable optional SIMD paths (alias -no_sse)
+  -quiet / -verbose    Suppress status (-no_status_output) / print timings
+  -debug / -version    Print settings + pool logs / print version and exit
+@@SHORT_END
+
+@@TOPIC general | Intro, examples, inputs, color label, threading, status, exit | io,options,core,inputs,info,other,srgb,linear,color,threads,examples
+Transcodes .jpg/.jpeg/.jfif, .png, .webp, .qoi, .tga, .bmp, .gif and .jxl
+images straight to GPU texture files (.ktx2, .dds, .ktx, .astc) with the
+transcoder's real-time encoders: one file per output format. Images are
+decoded by Wuffs (JPEG, PNG, WebP, QOI, TGA, BMP, GIF) or, if compiled
+in, libjpeg/libjpeg-turbo (JPEG) and libjxl (JPEG XL). One level, or a
+mipmap chain with -mipmap (box default, or cr4). For high quality mipmaps
+or slower, higher quality encoders use basisu_pack; for small universal
+textures use basisu.
+(For output formats, output files, and containers, see -help formats.)
+
+Examples:
+  basisu_image photo.jpg                           # Every format -> .ktx2
+  basisu_image -format BC7 photo.jpg               # Write photo_bc7.ktx2
+  basisu_image -format ASTC_4x4 -format ETC2_RGBA -output_path out sprite.png
+  basisu_image -format BC7 -dds -output_file albedo.dds albedo.webp
+  basisu_image -info photo.jpg
+  basisu_image -mipmap -format BC7 -dds photo.jpg  # BC7 with all mips
+
+Inputs: <path> ..., -file <path>, @listfile (one name per line; blank
+lines are skipped and spaces around a name trimmed; no comments; only a
+positional @name is a listfile).
+(See -help decoders for supported input image formats and limits.)
+
+Color label:
+ -srgb / -linear (aliases -ts / -tl): the sRGB or UNORM label written in
+  the file, for formats that have both (not ETC1 in .ktx; .astc files have
+  no label). Default: the image's own (sRGB, except a linear lossless JPEG
+  XL). Mip 0's texels don't change; with -mipmap it is also the default mip
+  colorspace (-mip_srgb/-mip_linear), so the smaller levels do.
+
+Other:
+
+ -info: describe the images (size, components, alpha); write nothing.
+  With -mipmap or -ensure_divisible_by_4_*: the chain's level sizes (and
+  each -format's bytes per level). -format is still checked against the
+  container.
+
+ -no_multithreading (aliases -no_threading, -no_threads): use one thread.
+ -max_threads <N>: use at most N threads (1-1024; default: every CPU
+  thread). The output is identical with any number of threads.
+ -no_simd (alias -no_sse): disable all optional SIMD (SSE/AVX2/NEON/WASM
+  SIMD) code paths in both the encoder and the transcoder.
+
+ -quiet (alias -no_status_output): print only the banner, warnings, errors
+  and -info output (no per-image or "Wrote" lines, no notes); -debug
+  output still prints.
+ -verbose: add the transcode time to each "Wrote" line.
+ -debug: -verbose, plus the settings and job pool messages.
+
+ -help [topic|all] (or -h, --help, -?, -help_all): show short help, a single
+  topic, or the complete reference manual (also -help-all / --help-all) and
+  exit 0; unknown topics exit 1. Other options after -help aren't checked.
+ -version (or --version): print the version and exit 0; options after it
+  aren't checked.
+
+Options are case-insensitive and may also start with --. Of options that
+conflict (-srgb/-linear, -mip_srgb/-mip_linear, -container and -ktx2/-dds/
+-ktx/-astc, -full_etc2_transcoding/-no_full_etc2_transcoding, a repeated
+option such as -swizzle) the last one wins, with no message;
+-no_multithreading wins over -max_threads.
+
+Exit code: 0 when everything was written (or -info succeeded, or valid
+-help/-version), else 1. A bad input fails only that input: the others
+are still written, then "ERROR: N of M inputs failed". Option errors and
+the overwrite checks stop the run before anything is written. Within one
+input, the first format that fails ends that input; files of earlier
+formats stay.
+
+@@TOPIC formats | Output formats, files, containers (.ktx2/.dds/.ktx/.astc), Zstd | format,containers,container,ktx2,dds,ktx,astc,output,zstd
+Output formats, -format <name> (any case; repeat it for several):
+  BC1 BC2 BC3 BC4 BC5 BC7 ASTC_4x4 ETC1 ETC2_RGB ETC2_RGBA EAC_R11 EAC_RG11
+  PVRTC1_RGB PVRTC1_RGBA (power-of-2 width and height)
+  RGBA8 RGB565 BGR565 RGBA4444 (uncompressed; the 16-bit names give the
+  fields from the top bit down, as the transcoder's formats. A8B8G8R8,
+  R5G6B5, B5G6R5, R4G4B4A4 and A4R4G4B4 are aliases of RGBA8, RGB565,
+  BGR565, RGBA4444 and RGBA4444; files are always named after the main
+  names, e.g. photo_rgba4444.ktx2. Unlike basisu_pack, where A4R4G4B4 is
+  its own format (alpha on top), -format A4R4G4B4 writes RGBA4444:
+  _rgba4444 files, its .ktx as GL_RGBA/4_4_4_4.)
+  Without -format, every format the container holds is written (PVRTC1
+  only for power-of-2 images). Unlike basisu_pack's -format, it can be
+  given more than once (repeats are merged). (-dds_format is an alias.)
+
+Output files:
+
+ Each output is <input name>_<format>.<container>, e.g. photo_bc7.ktx2,
+ next to the input. An output never overwrites an input (or @listfile), and
+ two outputs never share a name; other existing files are replaced.
+
+ -output_path <dir> (alias -out_path): write them in <dir> instead (must
+  already exist).
+
+ -output_file <path> (alias -out_file): the exact file to write, for one
+  input and one -format (for a .astc mip chain it's the base name: see
+  astc below). Its extension (.ktx2 .ktx .dds .astc) picks the
+  container if -container isn't given (any other extension: KTX2 data).
+
+ -container <ktx2|dds|ktx|astc> (or -ktx2, -dds, -ktx, -astc; any case, a
+  leading dot is allowed): default ktx2.
+    ktx2  every format
+    dds   BC1 BC2 BC3 BC4 BC5 BC7 and the uncompressed formats
+    ktx   (KTX1) every format
+    astc  ASTC_4x4 only; one .astc file per level: <base>.astc for a
+          single level, else <base>_level_<L>_face_0_layer_0000.astc
+  The 16-bit formats are stored losslessly; where a container has no exact
+  match its fields are rearranged (never resized): BGR565 in .dds and .ktx
+  as RGB565 bits (R and B swapped), RGBA4444 in .dds as A4R4G4B4 bits
+  (DXGI B4G4R4A4: alpha on top). .ktx2 stores all three as they are.
+
+ -ktx2_no_zstandard: don't Zstandard-compress .ktx2 files (lossless, on by
+  default).
+ -ktx2_zstandard_level <1-22>: Zstandard level (default 6). The -ktx2_*
+  options are ignored for the other containers.
+
+(For -srgb / -linear output color labels, see -help general.)
+
+@@TOPIC encode | Transcode quality flags, channel swizzle, Y-flip, -via_rgba32 | encoding,transcode,swizzle,channels,flip,orientation
+Encoding (the same options as basisu -unpack):
+
+ -higher_quality_transcoding: slower, higher quality BC1/BC2/BC3/BC7/ETC2/EAC.
+
+ -no_full_etc2_transcoding: ETC2 RGB/RGBA color as plain ETC1 blocks
+  (faster). -full_etc2_transcoding is the default.
+
+ -bc7_exact_opaque_alpha_transcoding: BC7 opaque blocks decode alpha 255
+  exactly (otherwise it may be 254).
+
+Channels and orientation:
+
+ -swizzle <xyzw>: reorder the image's channels right after decoding,
+  before everything else (default rgba: no change). The 4 characters are
+  the sources of output R,G,B,A: channel letters from ONE set, r g b a or
+  x y z w (any case; mixing the sets is an error), or the constants 0 and
+  1 (= 255). E.g. rgb1 (force opaque), xyz1, rg00, aaaa, 000r. Digits are
+  constants, as in basisu_unpack's -out_swizzle (unlike basisu's own
+  -swizzle, where they are channel indices); 2-9 are errors. Alpha of an
+  image without alpha reads 255. Slots a format doesn't store are ignored:
+  BC4/EAC_R11 store the first, BC5/EAC_RG11 the first two (e.g. -swizzle
+  ragb: BC5 stores R and A), the RGB formats the first three. The file's
+  alpha label (ASTC_4x4 .ktx2) follows the swizzle (rgb1: no alpha).
+
+ -y_flip: flip the image upside down (after -swizzle), for loaders/APIs
+  that expect the bottom row first (e.g. an OpenGL-style bottom-left
+  origin). .ktx2 files record it with the KTXorientation key "ru" (as
+  basisu_pack), so loaders that honor KTXorientation show the image
+  upright again; basisu_image writes no orientation record to .dds, .ktx
+  or .astc files. The whole image is decoded into memory first
+  (-libjpeg_method doesn't apply; a note says so).
+
+ -via_rgba32: transcode from the decoded RGBA32 pixels (same output).
+
+@@TOPIC mipmap | Mipmap chains, filters, colorspace, normal renorm, div-by-4 | mipmaps,mips,mip,div4,normal,renorm
+Mipmaps (basisu's option names; .ktx2, .ktx and .dds store the whole
+  chain; .astc writes one file per level):
+
+ -mipmap: write a mipmap chain: each level is filtered from the previous
+  one (-mip_filter), in one pass over the decoded image. Alpha doesn't
+  weight the colors; premultiplied input is filtered as stored.
+
+ -mip_filter <box|cr4>: box (default): a 2x2 box (an odd last row/column
+  is folded into the last texel). cr4: 4-tap Catmull-Rom, crisper.
+
+ -mip_smallest <1-16384>: add levels while the larger dimension is above
+  this (default 1: down to 1x1).
+ -mip_max_levels <0-16>: at most this many levels, mip 0 included
+  (default 0: no limit).
+
+ -mip_srgb_channels <rgba letters, or none>: the channels filtered in
+  linear light (sRGB data); the others are filtered as stored.
+ -mip_srgb / -mip_linear: shortcuts for -mip_srgb_channels rgb / none
+  (a different -mip_srgb_channels with them is an error).
+  Default: rgb if the output label is sRGB, else none; none with
+  -mip_renorm. The channels are those after -swizzle, for every format;
+  BC4/BC5/EAC and 16-bit files are labeled UNORM all the same.
+
+ -mip_renorm: for normal maps: R,G,B are tangent-space X,Y,Z, and every
+  level below mip 0 is renormalized to unit length (alpha untouched).
+  R,G,B are then filtered linear unless -mip_srgb or -mip_srgb_channels
+  is also given. Use -linear with it: without -linear, a warning is printed
+  if an output is labeled sRGB.
+
+Divisible-by-4 alignment (D3D11/12):
+
+ -ensure_divisible_by_4_replicate: make mip 0's width and height multiples
+  of 4 (D3D11/12) by repeating the last column/row. Also without -mipmap.
+
+ -ensure_divisible_by_4_point: the same by point resampling (each new
+  texel is the nearest source texel, no blur; up to 3 rows/columns
+  duplicated, spread evenly). PVRTC1 needs the new size to be a power of 2.
+
+ Giving both -ensure_divisible_by_4_* options is an error.
+ With these options the whole image is decoded once (-libjpeg_method
+  doesn't apply), using more memory (about 5 bytes per texel, PVRTC1 6.3).
+
+@@TOPIC decoders | Input format details (JPEG/PNG/WebP/QOI/JXL) & JPEG decoders | decoder,jpeg,libjpeg,wuffs,jxl,input_formats
+Input image formats:
+ The extension picks the decoder: .jpg .jpeg .jfif (JPEG), .png, .webp, .qoi,
+ .tga, .bmp, .gif, .jxl (JPEG XL, only if the banner lists libjxl). 12-bit
+ JPEGs aren't supported; CMYK/YCCK JPEGs only by Wuffs (libjpeg rejects
+ them). Images up to 16384x16384.
+
+ JPEG, PNG, WebP: color profiles, gamma and EXIF orientation are ignored (a
+ rotated phone JPEG comes out as stored), 16-bit PNGs are read as 8-bit,
+ and an animated PNG gives its first frame.
+
+ QOI, TGA, BMP, GIF: always labeled sRGB (QOI's linear flag isn't read); an
+ animated GIF gives its first frame, transparent GIF pixels get alpha 0.
+
+ JPEG XL (LDR only): lossy images are decoded to sRGB, lossless ones as
+ stored (color profiles ignored, like PNG; more than 8 bits per sample is
+ rounded to 8). The file's orientation is applied, an animation gives its
+ first frame, alpha is passed through as stored (premultiplied stays
+ premultiplied; -info says so, and since the output files can't record it
+ yet, writing one prints a warning). HDR JPEG XL images (float, PQ, HLG,
+ or linear above 8 bits) aren't supported yet: -info describes them,
+ transcoding them is an error. CMYK JPEG XL images and float ones with only
+ an ICC color profile are rejected (they can't be read, -info too). A
+ lossless image with a linear transfer function is linear (-info says so;
+ its files are labeled UNORM). The whole image is decoded into memory; JPEG
+ XL images are limited to 8192x8192 (libjxl's working memory grows with the
+ image).
+
+JPEG decoder options:
+
+ -jpeg_decoder <auto|wuffs|libjpeg>: auto (default) uses libjpeg/
+  libjpeg-turbo when compiled in (it decodes in strips, using less
+  memory), else Wuffs. The banner lists the decoders in this build.
+
+ -libjpeg_method <auto|streaming|groups>: how libjpeg decodes and encodes:
+  streaming (small steps of rows; with threads, decoding overlaps the
+  encode) or groups (up to 64 MiB of rows at a time). auto (default)
+  streams, except for small block-format images with threads (uses groups
+  when the image fits one streaming buffer and has fewer than twice as many
+  steps as groups' bands). The output is identical with every method; no
+  effect on Wuffs inputs (PNG, WebP, JPEG with -jpeg_decoder wuffs).

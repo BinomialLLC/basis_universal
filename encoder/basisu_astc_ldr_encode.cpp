@@ -31,13 +31,8 @@
 #include "../zstd/zstd.h"
 #endif
 
-#ifndef BASISU_SUPPORT_ASTCENC
-#define BASISU_SUPPORT_ASTCENC (0)
-#endif
-
-#if BASISU_SUPPORT_ASTCENC
-#include "3rdparty/astc-encoder-main/Source/astcenc.h"
-#endif
+#include "basisu_astc_ldr_gencode.h"
+#include "basisu_metrics_fast.h"
 
 // Compensate for endpoint adjustment (otherwise we're too pessimestic/underranks 2-3 levels)
 #define BASISU_MODIFIED_WEIGHT_QUANT_MSE_ESTIMATE (1)
@@ -49,6 +44,7 @@ const bool g_devel_messages = true;
 const bool ASTC_LDR_CONSISTENCY_CHECKING = true;
 
 bool g_initialized;
+astc_block_grid_data_hash_t g_astc_block_grid_data_hash;
 
 const uint32_t BLUR_ID_GAUSSIAN_ALTERNATE = 1;
 const uint32_t BLUR_ID_GRID_DIM_BASE = 32; // experimental
@@ -56,7 +52,7 @@ const uint32_t BLUR_ID_DC_LATENT_BASE = 128;
 const uint32_t BLUR_ID_AC_LATENT_BASE = 138;
 const uint32_t BLUR_ID_BEST_CANDIDATE = 256; // experimental
 
-[[maybe_unused]] const uint32_t BLUR_ID_ASTCENC = 512;
+const uint32_t BLUR_ID_ASTCG = 512;
 const uint32_t BLUR_ID_ASTCF = 513;
 
 const uint32_t BLUR_ID_EXP = 1024;
@@ -302,10 +298,10 @@ static void code_block_weights(
 	for (uint32_t i = 0; i < grid_width * grid_height; i++)
 		dequantized_raw_weights0[i] = astc_helpers::g_dequant_tables.get_weight_tab(log_blk.m_weight_ise_range).m_ISE_to_val[log_blk.m_weights[i * num_planes + plane_index]];
 
-	auto grid_dim_vals_iter = gw_dct.m_grid_dim_key_vals.find(basist::astc_ldr_t::grid_dim_key(grid_width, grid_height));
-	assert(grid_dim_vals_iter != gw_dct.m_grid_dim_key_vals.end());
+	const basist::astc_ldr_t::grid_dim_value* pGrid_dim_vals = gw_dct.find_grid_dim_val(grid_width, grid_height);
+	assert(pGrid_dim_vals != nullptr);
 
-	auto& grid_dim_vals = grid_dim_vals_iter->second;
+	const basist::astc_ldr_t::grid_dim_value& grid_dim_vals = *pGrid_dim_vals;
 
 	float orig_weights[astc_helpers::MAX_BLOCK_PIXELS];
 	float weight_sum = 0;
@@ -342,7 +338,7 @@ static void code_block_weights(
 	int dct_quant_tab[astc_helpers::MAX_BLOCK_PIXELS];
 	gw_dct.compute_quant_table(q, grid_width, grid_height, level_scale, dct_quant_tab);
 
-#if defined(DEBUG) || defined(_DEBUG)
+#if BASISU_DEBUG_CHECKS
 	// sanity checking
 	basist::astc_ldr_t::sample_quant_table_state quant_state;
 	quant_state.init(q, gw_dct.m_block_width, gw_dct.m_block_height, level_scale);
@@ -366,9 +362,12 @@ static void code_block_weights(
 
 			const int levels = dct_quant_tab[x + y * grid_width];
 
-#if defined(DEBUG) || defined(_DEBUG)			
+#if BASISU_DEBUG_CHECKS			
 			// sanity checking
-			assert(levels == gw_dct.sample_quant_table(quant_state, x, y));
+			// Within 1, not exact: the quant step is computed by separate float expressions (compute_quant_table() here, sample_quant_table() in this
+			// check, sample_quant_table_precomputed() in the decoder). With SSE math they agree exactly, but in optimized x87 code each keeps different
+			// intermediates at extended precision, so right at a .5 rounding boundary they can land on neighbouring integers.
+			assert(basisu::iabs(levels - gw_dct.sample_quant_table(quant_state, x, y)) <= 1);
 #endif
 
 			float d = dct_weights[x + y * grid_width];
@@ -634,7 +633,7 @@ static uint64_t eval_error(
 		return UINT64_MAX;
 	}
 
-#if defined(_DEBUG) || defined(DEBUG)
+#if BASISU_DEBUG_CHECKS
 	// Sanity check vs. unoptimized decoder
 	color_rgba dec_block_pixels_alt[astc_ldr::ASTC_LDR_MAX_BLOCK_PIXELS];
 	bool alt_status = astc_helpers::decode_block(enc_log_block, dec_block_pixels_alt, block_width, block_height, params.m_decode_mode_srgb ? astc_helpers::cDecodeModeSRGB8 : astc_helpers::cDecodeModeLDR8);
@@ -714,7 +713,7 @@ static float compute_psnr_from_wsse(uint32_t block_width, uint32_t block_height,
 {
 	const uint32_t total_block_pixels = block_width * block_height;
 	const float wmse = (float)sse / (total_comp_weights * (float)total_block_pixels);
-	const float wpsnr = (wmse > 1e-5f) ? (20.0f * log10f(255.0f / sqrtf(wmse))) : 10000.0f;
+	const float wpsnr = (wmse > 1e-5f) ? (20.0f * basisu::det_log10f(255.0f / sqrtf(wmse))) : 10000.0f;
 	return wpsnr;
 }
 
@@ -779,7 +778,7 @@ namespace qcd
 
 			m_labels.assign(pLabels_u, pLabels_u + Q);
 
-#if defined(_DEBUG) || defined(DEBUG)
+#if BASISU_DEBUG_CHECKS
 			for (size_t i = 1; i < m_labels.size(); ++i)
 			{
 				assert(m_labels[i] > m_labels[i - 1]); // strictly increasing
@@ -1015,7 +1014,7 @@ static bool polish_block_weights_final_fast(
 	uint32_t block_width, uint32_t block_height, uint32_t grid_width, uint32_t grid_height, 
 	const astc_ldr::pixel_stats_t& pixel_stats,
 	const astc_ldr::cem_encode_params& params,
-	const basist::astc_ldr_t::astc_block_grid_data* pGrid_data,
+	const astc_ldr::astc_block_grid_data* pGrid_data,
 	uint64_t& cur_err)
 {
 	if (!cur_err)
@@ -1055,7 +1054,7 @@ static bool polish_block_weights_final_fast(
 				{
 
 #if BASISU_POLISH_DEBUG
-#if defined(_DEBUG) || defined(DEBUG)
+#if BASISU_DEBUG_CHECKS
 					assert(cur_err == eval_error(block_width, block_height, cur_log_block, pixel_stats, params));
 
 					{
@@ -1202,11 +1201,11 @@ static bool polish_block_weights(
 	const auto& dequant_tab = astc_helpers::g_dequant_tables.get_weight_tab(weight_ise_range).m_ISE_to_val;
 	const auto& quant_tab = astc_helpers::g_dequant_tables.get_weight_tab(weight_ise_range).m_val_to_ise;
 
-	const basist::astc_ldr_t::astc_block_grid_data *pGrid_data = basist::astc_ldr_t::find_astc_block_grid_data(block_width, block_height, grid_width, grid_height);
+	const astc_ldr::astc_block_grid_data *pGrid_data = astc_ldr::find_astc_block_grid_data(block_width, block_height, grid_width, grid_height);
 
 	//const bool is_downsampling = (grid_width < block_width) || (grid_height < block_height);
 
-#if defined(_DEBUG) || defined(DEBUG)
+#if BASISU_DEBUG_CHECKS
 	if (num_subsets > 1)
 	{
 		for (uint32_t i = 1; i < num_subsets; i++)
@@ -1438,7 +1437,7 @@ static bool polish_block_weights(
 					ideal_block_weights1[i] = (float)ideal_block_raw_weights1[i];
 			}
 
-			//const float* pUpsample_matrix = basist::astc_ldr_t::find_astc_block_grid_data(block_width, block_height, grid_width, grid_height)->m_upsample_matrix.get_ptr();
+			//const float* pUpsample_matrix = astc_ldr::find_astc_block_grid_data(block_width, block_height, grid_width, grid_height)->m_upsample_matrix.get_ptr();
 			const float* pUpsample_matrix = pGrid_data->m_upsample_matrix.get_ptr();
 
 			qcd::qcd_min_solver solver;
@@ -1583,7 +1582,7 @@ static bool polish_block_weights(
 
 	} // polish_flag
 
-#if defined(_DEBUG) || defined(DEBUG)
+#if BASISU_DEBUG_CHECKS
 	// sanity checking
 	if (improved_flag)
 	{
@@ -1600,7 +1599,7 @@ static bool polish_block_weights(
 			astc_helpers::set_weights(enc_log_block, weights1, 1);
 	}
 
-#if defined(_DEBUG) || defined(DEBUG)
+#if BASISU_DEBUG_CHECKS
 	// sanity checking
 	uint64_t new_err = eval_error(block_width, block_height, enc_log_block, pixel_stats, params);
 	assert(cur_err == new_err);
@@ -1652,7 +1651,7 @@ static bool encode_trial_subsets(
 		} // x
 	} // y
 
-#if defined(_DEBUG) || defined(DEBUG)
+#if BASISU_DEBUG_CHECKS
 	for (uint32_t i = 0; i < num_parts; i++)
 		assert(num_part_pixels[i]);
 #endif
@@ -1722,7 +1721,7 @@ static bool encode_trial_subsets(
 		if (is_downsampling)
 		{
 			// TODO: Make the downsample step faster
-			const float* pDownsample_matrix = basist::astc_ldr_t::find_astc_block_grid_data(block_width, block_height, grid_width, grid_height)->m_downsample_matrix.get_ptr();
+			const float* pDownsample_matrix = astc_ldr::find_astc_block_grid_data(block_width, block_height, grid_width, grid_height)->m_downsample_matrix.get_ptr();
 
 			// Now downsample the weight grid (quantized to quantized)
 			astc_ldr_downsample_ise_weights(
@@ -1811,7 +1810,7 @@ static bool encode_trial_subsets(
 			if ((pTry_direct_encoding_flag) && (try_direct_encoding_flag))
 				*pTry_direct_encoding_flag = true;
 
-#if defined(_DEBUG) || defined(DEBUG)
+#if BASISU_DEBUG_CHECKS
 			for (uint32_t i = 0; i < part_pixel_stats[part_index].m_num_pixels; i++)
 			{
 				assert(temp_weights[i] == temp_params.m_pForced_weight_vals0[i]);
@@ -1875,7 +1874,7 @@ static bool encode_trial(
 	const float* pDownsample_matrix = nullptr;
 	if (is_downsampling)
 	{
-		const basist::astc_ldr_t::astc_block_grid_data* pBlock_grid_data = basist::astc_ldr_t::find_astc_block_grid_data(block_width, block_height, grid_width, grid_height);
+		const astc_ldr::astc_block_grid_data* pBlock_grid_data = astc_ldr::find_astc_block_grid_data(block_width, block_height, grid_width, grid_height);
 		pDownsample_matrix = pBlock_grid_data->m_downsample_matrix.get_ptr();
 	}
 
@@ -2178,7 +2177,7 @@ static bool encode_trial_refine_only(
 	if ((pTry_direct_encoding_flag) && (try_direct_encoding_flag))
 		*pTry_direct_encoding_flag = try_direct_encoding_flag;
 
-#if defined(_DEBUG) || defined(DEBUG)
+#if BASISU_DEBUG_CHECKS
 	for (uint32_t i = 0; i < total_grid_pixels; i++)
 	{
 		assert(refined_weights0[i] == upsampled_weights0[i]);
@@ -2195,7 +2194,7 @@ static bool encode_trial_refine_only(
 		astc_helpers::log_astc_block alt_enc_log_block(enc_log_block);
 		memcpy(alt_enc_log_block.m_endpoints, refined_endpoints, astc_helpers::get_num_cem_values(cem_index));
 
-#if defined(_DEBUG) || defined(DEBUG)
+#if BASISU_DEBUG_CHECKS
 		// refined_block_err was computed on the actual ASTC [0,64] upsampled weights the decoder would use. But double check this for sanity.
 		{
 			uint64_t ref_err = eval_error(block_width, block_height, alt_enc_log_block, pixel_stats, params);
@@ -2303,7 +2302,7 @@ void log_surrogate_astc_blk::decode(uint32_t block_width, uint32_t block_height,
 
 	if (needs_upsampling)
 	{
-		const basist::astc_ldr_t::astc_block_grid_data* pGrid_data = basist::astc_ldr_t::find_astc_block_grid_data(block_width, block_height, m_grid_width, m_grid_height);
+		const astc_ldr::astc_block_grid_data* pGrid_data = astc_ldr::find_astc_block_grid_data(block_width, block_height, m_grid_width, m_grid_height);
 		const astc_helpers::weighted_sample* pUp_weights = pGrid_data->m_upsample_weights.get_ptr();
 
 		upsample_surrogate_weights(pUp_weights, m_weights0, upsampled_weights0, block_width, block_height, m_grid_width, m_grid_height, m_num_weight_levels);
@@ -2483,7 +2482,7 @@ static float encode_surrogate_trial(
 	const float* pDownsample_matrix = nullptr;
 	if (is_downsampling)
 	{
-		const basist::astc_ldr_t::astc_block_grid_data* pBlock_grid_data = basist::astc_ldr_t::find_astc_block_grid_data(block_width, block_height, grid_width, grid_height);
+		const astc_ldr::astc_block_grid_data* pBlock_grid_data = astc_ldr::find_astc_block_grid_data(block_width, block_height, grid_width, grid_height);
 		pDownsample_matrix = pBlock_grid_data->m_downsample_matrix.get_ptr();
 	}
 
@@ -2544,7 +2543,7 @@ static float encode_surrogate_trial(
 			flags);
 
 #if 0
-#if defined(_DEBUG) || defined(DEBUG)
+#if BASISU_DEBUG_CHECKS
 		{
 			float alt_wsse_err = decode_surrogate_and_compute_error(block_width, block_height, pixel_stats, log_block, nullptr, params);
 			//assert(fabs(wsse_err - alt_wsse_err) < .125f);
@@ -2580,7 +2579,7 @@ static float encode_surrogate_trial_subsets(
 	const float* pDownsample_matrix = nullptr;
 	if (is_downsampling)
 	{
-		const basist::astc_ldr_t::astc_block_grid_data* pBlock_grid_data = basist::astc_ldr_t::find_astc_block_grid_data(block_width, block_height, grid_width, grid_height);
+		const astc_ldr::astc_block_grid_data* pBlock_grid_data = astc_ldr::find_astc_block_grid_data(block_width, block_height, grid_width, grid_height);
 		pDownsample_matrix = pBlock_grid_data->m_downsample_matrix.get_ptr();
 	}
 
@@ -2601,7 +2600,7 @@ static float encode_surrogate_trial_subsets(
 		} // x
 	} // y
 
-#if defined(_DEBUG) || defined(DEBUG)
+#if BASISU_DEBUG_CHECKS
 	for (uint32_t i = 0; i < num_subsets; i++)
 		assert(num_part_pixels[i] > 0);
 #endif
@@ -2670,7 +2669,7 @@ static float encode_surrogate_trial_subsets(
 	}
 
 #if 0
-#if defined(_DEBUG) || defined(DEBUG)
+#if BASISU_DEBUG_CHECKS
 	if (!is_downsampling)
 	{
 		float alt_subset_err = decode_surrogate_and_compute_error(block_width, block_height, pixel_stats, log_block, pPat, params);
@@ -3086,7 +3085,7 @@ static bool estimate_partition2(
 
 		} // part_index;
 
-		std::sort(part_similarity, part_similarity + pPart_data->m_total_unique_patterns);
+		basisu::sort(part_similarity, part_similarity + pPart_data->m_total_unique_patterns);
 
 		for (int i = 0; i < num_best_parts; i++)
 			pBest_parts[i] = part_similarity[(pPart_data->m_total_unique_patterns - 1) - i] & 0xFFFF;
@@ -3130,7 +3129,7 @@ static bool estimate_partition2(
 
 		} // part_index;
 
-		std::sort(part_similarity, part_similarity + total_results);
+		basisu::sort(part_similarity, part_similarity + total_results);
 
 		num_best_parts = minimum<int>(num_best_parts, total_results);
 
@@ -3320,7 +3319,7 @@ static bool estimate_partition3(
 
 		} // part_index;
 
-		std::sort(part_similarity, part_similarity + pPart_data->m_total_unique_patterns);
+		basisu::sort(part_similarity, part_similarity + pPart_data->m_total_unique_patterns);
 
 		for (int i = 0; i < num_best_parts; i++)
 			pBest_parts[i] = part_similarity[i] & 0xFFFF;
@@ -3360,7 +3359,7 @@ static bool estimate_partition3(
 
 		} // part_index;
 
-		std::sort(part_similarity, part_similarity + total_results);
+		basisu::sort(part_similarity, part_similarity + total_results);
 
 		num_best_parts = minimum<int>(num_best_parts, total_results);
 
@@ -3734,7 +3733,11 @@ struct trial_surrogate
 
 	bool operator < (const trial_surrogate& rhs) const
 	{
-		return m_err < rhs.m_err;
+		if (m_err != rhs.m_err)
+			return m_err < rhs.m_err;
+		if (m_trial_mode_index != rhs.m_trial_mode_index)
+			return m_trial_mode_index < rhs.m_trial_mode_index;
+		return m_log_blk.m_seed_index < rhs.m_log_blk.m_seed_index;
 	}
 };
 
@@ -3755,6 +3758,8 @@ struct encode_block_output
 		m_trial_mode_index = -1;
 		m_blur_id = 0;
 		m_log_blk.clear();
+		m_packed_dct_plane_data[0].clear();
+		m_packed_dct_plane_data[1].clear();
 		m_sse = 0;
 	}
 };
@@ -3964,20 +3969,25 @@ struct trial_mode_estimate_superbucket_key
 		clear_obj(*this);
 	}
 
-	inline operator size_t() const
+	// The key's full 64-bit hash. hash_map uses it through trial_mode_estimate_superbucket_hasher, so the hash isn't truncated to size_t on
+	// 32-bit builds (that kept only the low 32 bits there, so 32-bit and 64-bit builds iterated the map in different orders - and the
+	// trial mode estimates are ranked by WSSE only, so ties were broken differently: FT-LDR-SORT-TIEBREAK-1 [todo: tiebreak]).
+	inline uint64_t get_hash64() const
 	{
 #if 0
 		return basist::hash_hsieh((const uint8_t*)this, BASISU_OFFSETOF(trial_mode_estimate_superbucket_key, m_last));
 #elif 1
 		static_assert(sizeof(*this) == sizeof(uint64_t), "struct size must be sizeof(uint64_t)");
 
-		uint64_t x = *reinterpret_cast<const uint64_t*>(this);
+		// memcpy, not a uint64_t* cast: the fields are written as uint8_t/int8_t/uint16_t, so reading them through uint64_t* breaks strict aliasing.
+		uint64_t x;
+		memcpy(&x, this, sizeof(x));
 
 		x ^= (x >> 33);
 		x *= 0xff51afd7ed558ccdULL; // Murmur finalizer constant
 		x ^= (x >> 33);
 
-		return (size_t)x;
+		return x;
 #else
 		uint64_t x =
 			(uint64_t)m_cem_index |
@@ -3989,9 +3999,12 @@ struct trial_mode_estimate_superbucket_key
 		x *= 0xff51afd7ed558ccdULL; // Murmur finalizer constant
 		x ^= (x >> 33);
 
-		return (size_t)x;
+		return x;
 #endif
 	}
+
+	// Not used by hash_map any more (it uses trial_mode_estimate_superbucket_hasher); kept for compatibility.
+	inline operator size_t() const { return (size_t)get_hash64(); }
 
 	inline bool operator== (const trial_mode_estimate_superbucket_key& rhs) const
 	{
@@ -4007,7 +4020,11 @@ struct trial_mode_estimate_superbucket_key
 
 		static_assert(sizeof(*this) == sizeof(uint64_t), "struct size must be sizeof(uint64_t)");
 
-		return *reinterpret_cast<const uint64_t*>(this) == *reinterpret_cast<const uint64_t*>(&rhs);
+		// memcpy, not uint64_t* casts (strict aliasing, see get_hash64()).
+		uint64_t a, b;
+		memcpy(&a, this, sizeof(a));
+		memcpy(&b, &rhs, sizeof(b));
+		return a == b;
 	}
 
 	inline bool operator!= (const trial_mode_estimate_superbucket_key& rhs) const
@@ -4022,7 +4039,14 @@ struct trial_mode_estimate_superbucket_value
 	basisu::vector<uint32_t> m_trial_mode_list;
 };
 
-typedef hash_map<trial_mode_estimate_superbucket_key, trial_mode_estimate_superbucket_value> trial_mode_estimate_superbucket_hash;
+// Returns the key's full 64-bit hash (the default hasher<T> would go through operator size_t(), truncating it on 32-bit builds). hash_map's
+// hash_key() works in 64 bits, so keys land in the same slots - and the map iterates in the same order - in 32-bit and 64-bit builds.
+struct trial_mode_estimate_superbucket_hasher
+{
+	inline uint64_t operator() (const trial_mode_estimate_superbucket_key& k) const { return k.get_hash64(); }
+};
+
+typedef hash_map<trial_mode_estimate_superbucket_key, trial_mode_estimate_superbucket_value, trial_mode_estimate_superbucket_hasher> trial_mode_estimate_superbucket_hash;
 
 struct trial_mode_estimate
 {
@@ -4033,7 +4057,17 @@ struct trial_mode_estimate
 
 	bool operator< (const trial_mode_estimate& rhs) const
 	{
-		return m_wsse < rhs.m_wsse;
+		if (m_wsse != rhs.m_wsse)
+			return m_wsse < rhs.m_wsse;
+		if (m_trial_mode_index != rhs.m_trial_mode_index)
+			return m_trial_mode_index < rhs.m_trial_mode_index;
+		if (m_superbucket_key.m_num_subsets != rhs.m_superbucket_key.m_num_subsets)
+			return m_superbucket_key.m_num_subsets < rhs.m_superbucket_key.m_num_subsets;
+		if (m_superbucket_key.m_cem_index != rhs.m_superbucket_key.m_cem_index)
+			return m_superbucket_key.m_cem_index < rhs.m_superbucket_key.m_cem_index;
+		if (m_superbucket_key.m_ccs_index != rhs.m_superbucket_key.m_ccs_index)
+			return m_superbucket_key.m_ccs_index < rhs.m_superbucket_key.m_ccs_index;
+		return m_superbucket_key.m_subset_unique_index < rhs.m_superbucket_key.m_subset_unique_index;
 	}
 };
 
@@ -4042,7 +4076,24 @@ struct ranked_shortlist_bucket
 	shortlist_bucket m_bucket;
 	trial_mode_index_vec m_trial_mode_indices;
 
-	bool operator < (const ranked_shortlist_bucket& rhs) const { return m_bucket.m_sse < rhs.m_bucket.m_sse; }
+	// Strict total order: primary key is surrogate SSE, with deterministic tiebreak on all shortlist_bucket key fields
+	// so equal-SSE ordering is independent of hash_map iteration order and STL std::sort implementation across OSes.
+	bool operator < (const ranked_shortlist_bucket& rhs) const
+	{
+		if (m_bucket.m_sse != rhs.m_bucket.m_sse)
+			return m_bucket.m_sse < rhs.m_bucket.m_sse;
+		if (m_bucket.m_num_parts != rhs.m_bucket.m_num_parts)
+			return m_bucket.m_num_parts < rhs.m_bucket.m_num_parts;
+		if (m_bucket.m_cem_index != rhs.m_bucket.m_cem_index)
+			return m_bucket.m_cem_index < rhs.m_bucket.m_cem_index;
+		if (m_bucket.m_ccs_index != rhs.m_bucket.m_ccs_index)
+			return m_bucket.m_ccs_index < rhs.m_bucket.m_ccs_index;
+		if (m_bucket.m_grid_width != rhs.m_bucket.m_grid_width)
+			return m_bucket.m_grid_width < rhs.m_bucket.m_grid_width;
+		if (m_bucket.m_grid_height != rhs.m_bucket.m_grid_height)
+			return m_bucket.m_grid_height < rhs.m_bucket.m_grid_height;
+		return m_bucket.m_unique_seed_index < rhs.m_bucket.m_unique_seed_index;
+	}
 };
 
 struct ldr_astc_lowlevel_block_encoder
@@ -4709,7 +4760,7 @@ struct ldr_astc_lowlevel_block_encoder
 						const vec4F subset_chan_spans(log_blk.m_endpoints[subset_index][1] - log_blk.m_endpoints[subset_index][0]);
 						for (uint32_t c = 0; c < 4; c++)
 						{
-							float span_size = fabs(subset_chan_spans[c]);
+							float span_size = fabsf(subset_chan_spans[c]);
 							max_span_size = maximum(max_span_size, span_size);
 						}
 					}
@@ -4782,7 +4833,7 @@ struct ldr_astc_lowlevel_block_encoder
 					assert(tm.m_ccs_index == key.m_ccs_index);
 					assert(tm.m_num_parts == key.m_num_subsets);
 
-					const basist::astc_ldr_t::astc_block_grid_data* pGrid_data = basist::astc_ldr_t::find_astc_block_grid_data(p.m_block_width, p.m_block_height, tm.m_grid_width, tm.m_grid_height);
+					const astc_ldr::astc_block_grid_data* pGrid_data = astc_ldr::find_astc_block_grid_data(p.m_block_width, p.m_block_height, tm.m_grid_width, tm.m_grid_height);
 
 					const uint32_t total_endpoint_levels = astc_helpers::get_ise_levels(tm.m_endpoint_ise_range);
 					const uint32_t total_weight_levels = astc_helpers::get_ise_levels(tm.m_weight_ise_range);
@@ -4801,7 +4852,7 @@ struct ldr_astc_lowlevel_block_encoder
 
 						for (uint32_t c = 0; c < 4; c++)
 						{
-							float span_size = fabs(subset_chan_spans[c]);
+							float span_size = fabsf(subset_chan_spans[c]);
 
 							if ((span_size == 0.0f) && ((log_blk.m_endpoints[subset_index][1][c] == 0.0f) || (log_blk.m_endpoints[subset_index][1][c] == 1.0f)))
 								continue;
@@ -4857,7 +4908,7 @@ struct ldr_astc_lowlevel_block_encoder
 
 							for (uint32_t c = 0; c < 4; c++)
 							{
-								float span_size = fabs(subset_chan_spans[c]);
+								float span_size = fabsf(subset_chan_spans[c]);
 
 								if ((span_size == 0.0f) && ((log_blk.m_endpoints[subset_index][1][c] == 0.0f) || (log_blk.m_endpoints[subset_index][1][c] == 1.0f)))
 								{
@@ -4893,7 +4944,7 @@ struct ldr_astc_lowlevel_block_encoder
 
 						for (uint32_t c = 0; c < 4; c++)
 						{
-							float span_size = fabs(subset_chan_spans[c]);
+							float span_size = fabsf(subset_chan_spans[c]);
 
 							if ((span_size == 0.0f) && ((log_blk.m_endpoints[subset_index][1][c] == 0.0f) || (log_blk.m_endpoints[subset_index][1][c] == 1.0f)))
 							{
@@ -5322,8 +5373,8 @@ struct ldr_astc_lowlevel_block_encoder
 
 		assert(m_ranked_buckets.size());
 
-		// Sort the buckets by their surrogate encoded SSE to rank them.
-		std::sort(m_ranked_buckets.begin(), m_ranked_buckets.end());
+		// Sort the buckets by their surrogate encoded SSE to rank them (strict total order via ranked_shortlist_bucket::operator<).
+		basisu::sort(m_ranked_buckets.begin(), m_ranked_buckets.end());
 
 		return true;
 	}
@@ -5373,7 +5424,7 @@ struct ldr_astc_lowlevel_block_encoder
 			if (bucket_trial_mode_indices.size() == 1)
 			{
 				// Bucket only contains 1 mode, so we've already encoded its surrogate.
-				trial_surrogate& s = *shortlist_trials.try_enlarge(1);
+				trial_surrogate& s = *shortlist_trials.enlarge(1);
 
 				s.m_trial_mode_index = bucket_trial_mode_indices[0];
 				s.m_err = bucket.m_sse;
@@ -5404,7 +5455,7 @@ struct ldr_astc_lowlevel_block_encoder
 				const uint32_t bucket_surrogate_weight_levels = bucket.m_surrogate_log_blk.m_num_weight_levels;
 				const float bucket_surrogate_base_sse = bucket.m_sse;
 
-				const basist::astc_ldr_t::astc_block_grid_data* pGrid_data = basist::astc_ldr_t::find_astc_block_grid_data(p.m_block_width, p.m_block_height, bucket.m_grid_width, bucket.m_grid_height);
+				const astc_ldr::astc_block_grid_data* pGrid_data = astc_ldr::find_astc_block_grid_data(p.m_block_width, p.m_block_height, bucket.m_grid_width, bucket.m_grid_height);
 				const astc_ldr::partitions_data* pBucket_part_data = (bucket.m_num_parts == 1) ? nullptr : ((bucket.m_num_parts == 2) ? p.m_pPart_data_p2 : p.m_pPart_data_p3);
 
 				bool can_use_base_ofs = false;
@@ -5415,7 +5466,7 @@ struct ldr_astc_lowlevel_block_encoder
 					{
 						for (uint32_t c = 0; c < 4; c++)
 						{
-							float span_size = fabs(bucket.m_surrogate_log_blk.m_endpoints[part_iter][1][c] - bucket.m_surrogate_log_blk.m_endpoints[part_iter][0][c]);
+							float span_size = fabsf(bucket.m_surrogate_log_blk.m_endpoints[part_iter][1][c] - bucket.m_surrogate_log_blk.m_endpoints[part_iter][0][c]);
 							max_span_size = maximum(max_span_size, span_size);
 						}
 					}
@@ -5435,7 +5486,7 @@ struct ldr_astc_lowlevel_block_encoder
 
 					for (uint32_t c = 0; c < 4; c++)
 					{
-						float span_size = fabs(bucket.m_surrogate_log_blk.m_endpoints[part_iter][1][c] - bucket.m_surrogate_log_blk.m_endpoints[part_iter][0][c]);
+						float span_size = fabsf(bucket.m_surrogate_log_blk.m_endpoints[part_iter][1][c] - bucket.m_surrogate_log_blk.m_endpoints[part_iter][0][c]);
 
 						chan_mse_est chan_mse_est(compute_quantized_channel_mse_estimates(
 							can_use_base_ofs ? minimum<uint32_t>(bucket_surrogate_endpoint_levels * 2, 256) : bucket_surrogate_endpoint_levels,
@@ -5464,9 +5515,9 @@ struct ldr_astc_lowlevel_block_encoder
 					bucket_surrogate_endpoint_levels, bucket_surrogate_weight_levels,
 					bucket.m_sse,
 					bucket_sse_est.m_ep, bucket_sse_est.m_wp,
-					(fabs(bucket.m_surrogate_log_blk.m_endpoints[0][1][0] - bucket.m_surrogate_log_blk.m_endpoints[0][0][0]) +
-						fabs(bucket.m_surrogate_log_blk.m_endpoints[0][1][1] - bucket.m_surrogate_log_blk.m_endpoints[0][0][1]) +
-						fabs(bucket.m_surrogate_log_blk.m_endpoints[0][1][2] - bucket.m_surrogate_log_blk.m_endpoints[0][0][2])) / 3.0f);
+					(fabsf(bucket.m_surrogate_log_blk.m_endpoints[0][1][0] - bucket.m_surrogate_log_blk.m_endpoints[0][0][0]) +
+						fabsf(bucket.m_surrogate_log_blk.m_endpoints[0][1][1] - bucket.m_surrogate_log_blk.m_endpoints[0][0][1]) +
+						fabsf(bucket.m_surrogate_log_blk.m_endpoints[0][1][2] - bucket.m_surrogate_log_blk.m_endpoints[0][0][2])) / 3.0f);
 #endif
 
 				for (uint32_t j = 0; j < bucket_trial_mode_indices.size(); j++)
@@ -5492,7 +5543,7 @@ struct ldr_astc_lowlevel_block_encoder
 
 						for (uint32_t c = 0; c < 4; c++)
 						{
-							float span_size = fabs(bucket.m_surrogate_log_blk.m_endpoints[part_iter][1][c] - bucket.m_surrogate_log_blk.m_endpoints[part_iter][0][c]);
+							float span_size = fabsf(bucket.m_surrogate_log_blk.m_endpoints[part_iter][1][c] - bucket.m_surrogate_log_blk.m_endpoints[part_iter][0][c]);
 
 							chan_mse_est chan_mse_est(compute_quantized_channel_mse_estimates(
 								can_use_base_ofs ? minimum<uint32_t>(trial_mode_endpoint_levels * 2, 256) : trial_mode_endpoint_levels,
@@ -5601,7 +5652,7 @@ struct ldr_astc_lowlevel_block_encoder
 			{
 				const uint32_t j = bucket_indices[q];
 
-				trial_surrogate& s = *shortlist_trials.try_enlarge(1);
+				trial_surrogate& s = *shortlist_trials.enlarge(1);
 
 				const uint32_t trial_mode_index = bucket_trial_mode_indices[j];
 				const basist::astc_ldr_t::trial_mode& tm = p.m_pTrial_modes[trial_mode_index];
@@ -6457,6 +6508,8 @@ struct ldr_astc_block_encode_image_high_level_config
 	bool m_debug_images = false;
 	bool m_debug_output = false;
 	bool m_debug_output_image_metrics = true;
+	int m_use_fast_metrics = -1;
+	bool m_verify_fast_metrics = false;
 
 	std::string m_debug_file_prefix;
 
@@ -6501,22 +6554,9 @@ struct ldr_astc_block_encode_image_output
 		
 	struct block_info
 	{
-		block_info()
-		{
-			m_pixel_stats.clear();
-		}
-
-		astc_ldr::pixel_stats_t m_pixel_stats; // of original/input block
-
 		basisu::vector<encode_block_output> m_out_blocks;
 
 		uint32_t m_packed_out_block_index = 0; // index of chosen block (typically best out block by WSSE, but not necessarily)
-			
-		// TODO: Remove, lossy supercompression uses it, but not all compressors write them.
-		bool m_low_freq_block_flag = false;
-		bool m_super_strong_edges = false;
-		bool m_very_strong_edges = false;
-		bool m_strong_edges = false;
 	};
 
 	vector2D<block_info> m_image_block_info;
@@ -6775,7 +6815,7 @@ struct encoder_config_manager
 		enc_blk_params.m_pEnc_params = &enc_cfg.m_cem_enc_params;
 
 		float ang_dot = saturate(pixel_stats.m_zero_rel_axis3.dot3(pixel_stats.m_mean_rel_axis3));
-		const float pca_axis_angles = acosf(ang_dot) * (180.0f / (float)cPiD);
+		const float pca_axis_angles = basisu::det_acosf(ang_dot) * (180.0f / (float)cPiD);
 
 		enc_blk_params.m_use_alpha_or_opaque_modes = m_used_alpha_encoder_modes;
 		enc_blk_params.m_use_lum_direct_modes = m_is_lum_only;
@@ -6989,7 +7029,7 @@ static bool apply_weight_grid_dct(
 		}
 
 		// decode the actual post-DCT/quant weights
-		const bool status = grid_coder.decode_block_weights(enc_cfg.m_base_q, plane_index, log_astc_blk, nullptr, nullptr, dct_temp, &syms);
+		const bool status = grid_coder.decode_block_weights(enc_cfg.m_base_q, plane_index, log_astc_blk, dct_temp, syms);
 
 		assert(status);
 		if (!status)
@@ -7058,7 +7098,7 @@ static bool apply_weight_grid_dct(
 				basist::astc_ldr_t::dct_syms& syms = out_block.m_packed_dct_plane_data[plane_index];
 
 				// decode the actual post-DCT/quant weights
-				status = grid_coder.decode_block_weights(enc_cfg.m_base_q, plane_index, new_log_astc_blk, nullptr, nullptr, dct_temp, &syms);
+				status = grid_coder.decode_block_weights(enc_cfg.m_base_q, plane_index, new_log_astc_blk, dct_temp, syms);
 				assert(status);
 
 				if (!status)
@@ -7093,7 +7133,7 @@ static void filter_block(
 	const uint32_t num_block_samples = block_width * block_height;
 	const uint32_t num_grid_samples = grid_width * grid_height;
 
-	const basist::astc_ldr_t::astc_block_grid_data* pGrid_data = basist::astc_ldr_t::find_astc_block_grid_data(block_width, block_height, grid_width, grid_height);
+	const astc_ldr::astc_block_grid_data* pGrid_data = astc_ldr::find_astc_block_grid_data(block_width, block_height, grid_width, grid_height);
 
 	const basisu::vector<float>& d = pGrid_data->m_downsample_matrix; // rows=output num_grid_sampless, cols=input num_block_samples (texels)
 	const basisu::vector2D<float>& u = pGrid_data->m_upsample_matrix; // rows=output num_block_samples (texels), cols=input num_grid_samples
@@ -7577,64 +7617,145 @@ static bool encode_block_to_linear_latent(
 	return true;
 }
 
-static void enforce_max_candidate_limit(ldr_astc_block_encode_image_output::block_info& block_info_out, uint32_t max_candidates)
+static bool compare_log_blocks_for_equality(const astc_helpers::log_astc_block& trial_log_blk, const astc_helpers::log_astc_block& neighbor_log_blk);
+
+static bool dct_syms_equal(const basist::astc_ldr_t::dct_syms& a, const basist::astc_ldr_t::dct_syms& b)
+{
+	if (a.m_coeffs.size() != b.m_coeffs.size())
+		return false;
+	if (a.m_coeffs.empty())
+		return true;
+	if ((a.m_dc_sym != b.m_dc_sym) ||
+		(a.m_num_dc_levels != b.m_num_dc_levels) ||
+		(a.m_max_coeff_mag != b.m_max_coeff_mag) ||
+		(a.m_max_zigzag_index != b.m_max_zigzag_index))
+		return false;
+	for (uint32_t i = 0; i < a.m_coeffs.size_u32(); i++)
+	{
+		if ((a.m_coeffs[i].m_num_zeros != b.m_coeffs[i].m_num_zeros) ||
+			(a.m_coeffs[i].m_coeff != b.m_coeffs[i].m_coeff))
+			return false;
+	}
+	return true;
+}
+
+static bool encode_block_outputs_equal(const encode_block_output& a, const encode_block_output& b)
+{
+	if (a.m_trial_mode_index != b.m_trial_mode_index)
+		return false;
+	if (!compare_log_blocks_for_equality(a.m_log_blk, b.m_log_blk))
+		return false;
+	if (!dct_syms_equal(a.m_packed_dct_plane_data[0], b.m_packed_dct_plane_data[0]))
+		return false;
+	if (!dct_syms_equal(a.m_packed_dct_plane_data[1], b.m_packed_dct_plane_data[1]))
+		return false;
+	return true;
+}
+
+#if BASISU_DEBUG_CHECKS
+static void debug_verify_block_candidates(const ldr_astc_block_encode_image_output::block_info& blk_info, uint32_t max_candidates = UINT32_MAX)
+{
+	const basisu::vector<encode_block_output>& blks = blk_info.m_out_blocks;
+	BASISU_NOTE_UNUSED(max_candidates);
+	assert(!blks.empty());
+	assert(blks.size_u32() <= max_candidates);
+	assert(blk_info.m_packed_out_block_index < blks.size_u32());
+	assert(blks[blk_info.m_packed_out_block_index].m_sse == blks[0].m_sse);
+	for (uint32_t i = 1; i < blks.size_u32(); i++)
+		assert(blks[i - 1].m_sse <= blks[i].m_sse);
+	for (uint32_t i = 0; i < blks.size_u32(); i++)
+	{
+		for (uint32_t j = i + 1; j < blks.size_u32(); j++)
+			assert(!encode_block_outputs_equal(blks[i], blks[j]));
+	}
+}
+#endif
+
+// Deterministically sorts m_out_blocks ascending by (m_sse, original_index), deduplicates
+// keeping the earliest (lowest-m_sse) copy, caps strictly to max_candidates, and sets
+// m_packed_out_block_index = 0.
+static void enforce_max_candidate_limit(ldr_astc_block_encode_image_output::block_info& block_info_out, uint32_t max_candidates, uint_vec* pSorted_indices_scratch = nullptr)
 {
 	assert(max_candidates >= 1);
 
-	if (block_info_out.m_out_blocks.size() <= max_candidates)
-		return;
+	basisu::vector<encode_block_output>& blks = block_info_out.m_out_blocks;
+	const uint32_t n = blks.size_u32();
+	assert(n >= 1);
 
-	uint_vec sorted_indices(block_info_out.m_out_blocks.size());
-	for (uint32_t i = 0; i < block_info_out.m_out_blocks.size(); i++)
+	if (n == 1)
+	{
+		block_info_out.m_packed_out_block_index = 0;
+#if BASISU_DEBUG_CHECKS
+		debug_verify_block_candidates(block_info_out, max_candidates);
+#endif
+		return;
+	}
+
+	if (max_candidates == 1)
+	{
+		uint32_t best_idx = 0;
+		uint64_t best_err = blks[0].m_sse;
+		for (uint32_t i = 1; i < n; i++)
+		{
+			if (blks[i].m_sse < best_err)
+			{
+				best_err = blks[i].m_sse;
+				best_idx = i;
+			}
+		}
+
+		basisu::vector<encode_block_output> single_blk(1);
+		single_blk[0] = blks[best_idx];
+		blks.swap(single_blk);
+		block_info_out.m_packed_out_block_index = 0;
+#if BASISU_DEBUG_CHECKS
+		debug_verify_block_candidates(block_info_out, 1);
+#endif
+		return;
+	}
+
+	uint_vec local_sorted_indices;
+	uint_vec& sorted_indices = pSorted_indices_scratch ? *pSorted_indices_scratch : local_sorted_indices;
+	sorted_indices.resize(n);
+	for (uint32_t i = 0; i < n; i++)
 		sorted_indices[i] = i;
 
-	std::partial_sort(sorted_indices.begin(), sorted_indices.begin() + max_candidates, sorted_indices.end(),
-		[&sorted_indices, &block_info_out](const uint32_t a, const uint32_t b) 
-		{ 
-			BASISU_NOTE_UNUSED(sorted_indices); // comparator only reads block_info_out
-			if (block_info_out.m_out_blocks[a].m_sse < block_info_out.m_out_blocks[b].m_sse)
-			{
-				return true;
-			}
-			else if (block_info_out.m_out_blocks[a].m_sse == block_info_out.m_out_blocks[b].m_sse)
-			{
-				if (a < b)
-					return true;
-			}
-
-			return false;
-		} 
-	);	
+	basisu::sort(sorted_indices.begin(), sorted_indices.end(),
+		[&blks](const uint32_t a, const uint32_t b)
+		{
+			const uint64_t ea = blks[a].m_sse;
+			const uint64_t eb = blks[b].m_sse;
+			if (ea != eb)
+				return ea < eb;
+			return a < b;
+		}
+	);
 
 	basisu::vector<encode_block_output> new_blocks;
-	
-	int new_packed_out_block_index = -1;
+	new_blocks.reserve(minimum<uint32_t>(n, max_candidates));
 
-	for (uint32_t i = 0; i < max_candidates; i++)
-		if (sorted_indices[i] == block_info_out.m_packed_out_block_index)
-			new_packed_out_block_index = i;
-
-	if (new_packed_out_block_index < 0)
+	for (uint32_t i = 0; (i < n) && (new_blocks.size_u32() < max_candidates); i++)
 	{
-		new_packed_out_block_index = 0;
-
-		new_blocks.resize(max_candidates + 1); // one more than requested, not the end of the world
-				
-		new_blocks[0] = block_info_out.m_out_blocks[block_info_out.m_packed_out_block_index];
-
-		for (uint32_t i = 0; i < max_candidates; i++)
-			new_blocks[1 + i] = block_info_out.m_out_blocks[sorted_indices[i]];
-	}
-	else
-	{
-		new_blocks.resize(max_candidates);
-
-		for (uint32_t i = 0; i < max_candidates; i++)
-			new_blocks[i] = block_info_out.m_out_blocks[sorted_indices[i]];
+		const encode_block_output& cand = blks[sorted_indices[i]];
+		bool is_dup = false;
+		for (uint32_t j = 0; j < new_blocks.size_u32(); j++)
+		{
+			if (encode_block_outputs_equal(cand, new_blocks[j]))
+			{
+				is_dup = true;
+				break;
+			}
+		}
+		if (!is_dup)
+			new_blocks.push_back(cand);
 	}
 
-	block_info_out.m_out_blocks.swap(new_blocks);
-	block_info_out.m_packed_out_block_index = new_packed_out_block_index;
+	blks.swap(new_blocks);
+	block_info_out.m_packed_out_block_index = 0;
+
+#if BASISU_DEBUG_CHECKS
+	debug_verify_block_candidates(block_info_out, max_candidates);
+#endif
 }
 
 static void display_candidate_statistics(const ldr_astc_block_encode_image_output &enc_out) 
@@ -7663,6 +7784,8 @@ static bool ldr_astc_block_encode_image(
 {
 	if (enc_cfg.m_debug_output)
 		fmt_debug_printf("ldr_astc_block_encode_image:\n");
+
+	max_candidate_limit = maximum<uint32_t>(1u, max_candidate_limit);
 
 	const uint32_t block_width = enc_cfg.m_block_width, block_height = enc_cfg.m_block_height;
 	const uint32_t width = orig_img.get_width(), height = orig_img.get_height();
@@ -7736,7 +7859,11 @@ static bool ldr_astc_block_encode_image(
 					sy = w; break;
 				}
 
-				image_resample(orig_img, orig_img_blurred[k], srgb_flag, "gaussian", sx, false, 0, 4, sy);
+				if (!image_resample(orig_img, orig_img_blurred[k], srgb_flag, "gaussian", sx, false, 0, 4, sy))
+				{
+					fmt_error_printf("ldr_astc_block_encode_image: image_resample() failed\n");
+					return false;
+				}
 			}
 		}
 		else
@@ -7751,7 +7878,11 @@ static bool ldr_astc_block_encode_image(
 
 				float sx = w, sy = w;
 
-				image_resample(orig_img, orig_img_blurred[i], srgb_flag, "gaussian", sx, false, 0, 4, sy);
+				if (!image_resample(orig_img, orig_img_blurred[i], srgb_flag, "gaussian", sx, false, 0, 4, sy))
+				{
+					fmt_error_printf("ldr_astc_block_encode_image: image_resample() failed\n");
+					return false;
+				}
 			}
 		}
 	}
@@ -7898,7 +8029,12 @@ static bool ldr_astc_block_encode_image(
 	};
 
 	enc_out.m_image_block_info.resize(0, 0);
-	enc_out.m_image_block_info.resize(num_blocks_x, num_blocks_y);
+	// try_resize: a valid but very large image can exceed the address space (32-bit) - fail cleanly instead of aborting.
+	if (!enc_out.m_image_block_info.try_resize(num_blocks_x, num_blocks_y))
+	{
+		fmt_error_printf("ldr_astc_block_encode_image: out of memory allocating the per-block info ({}x{} blocks)\n", num_blocks_x, num_blocks_y);
+		return false;
+	}
 
 #if 0
 	for (uint32_t y = 0; y < num_blocks_y; y++)
@@ -7993,7 +8129,9 @@ static bool ldr_astc_block_encode_image(
 
 							ldr_astc_block_encode_image_output::block_info_superpass1& out_block_info_superpass1 = enc_out.m_image_block_info_superpass2(bx, by);
 
-							const astc_ldr::pixel_stats_t& pixel_stats = out_block_info.m_pixel_stats;
+							astc_ldr::pixel_stats_t pixel_stats;
+							pixel_stats.clear();
+							pixel_stats.init(total_block_pixels, block_pixels);
 
 							const bool is_purely_solid_block = (pixel_stats.m_min == pixel_stats.m_max);
 
@@ -8131,7 +8269,7 @@ static bool ldr_astc_block_encode_image(
 
 									if (enc_cfg.m_use_dct)
 									{
-										//const basist::astc_ldr_t::astc_block_grid_data* pGrid_data = basist::astc_ldr_t::find_astc_block_grid_data(block_width, block_height, new_log_block.m_grid_width, new_log_block.m_grid_height);
+										//const astc_ldr::astc_block_grid_data* pGrid_data = astc_ldr::find_astc_block_grid_data(block_width, block_height, new_log_block.m_grid_width, new_log_block.m_grid_height);
 
 										const uint32_t num_planes = (new_log_block.m_dual_plane ? 2 : 1);
 
@@ -8147,7 +8285,7 @@ static bool ldr_astc_block_encode_image(
 											for (uint32_t i = 0; i < (uint32_t)(new_log_block.m_grid_width * new_log_block.m_grid_height); i++)
 												new_log_block.m_weights[i * num_planes + plane_index] = 0;
 																						
-											bool dec_status = grid_coder.decode_block_weights(enc_cfg.m_base_q, plane_index, new_log_block, nullptr, nullptr, dct_temp, &syms);
+											bool dec_status = grid_coder.decode_block_weights(enc_cfg.m_base_q, plane_index, new_log_block, dct_temp, syms);
 																						
 											assert(dec_status);
 											if (!dec_status)
@@ -8216,7 +8354,7 @@ static bool ldr_astc_block_encode_image(
 
 									if (enc_cfg.m_use_dct)
 									{
-										//const basist::astc_ldr_t::astc_block_grid_data* pGrid_data = basist::astc_ldr_t::find_astc_block_grid_data(block_width, block_height, new_log_block.m_grid_width, new_log_block.m_grid_height);
+										//const astc_ldr::astc_block_grid_data* pGrid_data = astc_ldr::find_astc_block_grid_data(block_width, block_height, new_log_block.m_grid_width, new_log_block.m_grid_height);
 
 										const uint32_t num_planes = (new_log_block.m_dual_plane ? 2 : 1);
 
@@ -8232,7 +8370,7 @@ static bool ldr_astc_block_encode_image(
 											for (uint32_t i = 0; i < (uint32_t)(new_log_block.m_grid_width * new_log_block.m_grid_height); i++)
 												new_log_block.m_weights[i * num_planes + plane_index] = 0;
 																																
-											bool dec_status = grid_coder.decode_block_weights(enc_cfg.m_base_q, plane_index, new_log_block, nullptr, nullptr, dct_temp, &syms);
+											bool dec_status = grid_coder.decode_block_weights(enc_cfg.m_base_q, plane_index, new_log_block, dct_temp, syms);
 
 											assert(dec_status);
 											if (!dec_status)
@@ -8272,10 +8410,12 @@ static bool ldr_astc_block_encode_image(
 							basisu::vector<encode_block_output>& out_blocks = enc_out.m_image_block_info(bx, by).m_out_blocks;
 							out_blocks.resize(0);
 
-							astc_ldr::pixel_stats_t& pixel_stats = enc_out.m_image_block_info(bx, by).m_pixel_stats;
+							astc_ldr::pixel_stats_t pixel_stats;
+							pixel_stats.clear();
+							pixel_stats.init(total_block_pixels, block_pixels);
 
 							if (superpass_index == 0)
-								pixel_stats.init(total_block_pixels, block_pixels);
+								output_block_devel_info(bx, by).m_had_alpha = pixel_stats.m_has_alpha;
 
 							const bool is_purely_solid_block = (pixel_stats.m_min == pixel_stats.m_max);
 
@@ -8301,10 +8441,6 @@ static bool ldr_astc_block_encode_image(
 
 								ldr_astc_block_encode_image_output::block_info& block_info_out = enc_out.m_image_block_info(bx, by);
 
-								block_info_out.m_low_freq_block_flag = true;
-								block_info_out.m_super_strong_edges = false;
-								block_info_out.m_very_strong_edges = false;
-								block_info_out.m_strong_edges = false;
 								block_info_out.m_packed_out_block_index = 0;
 
 								// Create packed ASTC block
@@ -8560,7 +8696,6 @@ static bool ldr_astc_block_encode_image(
 							// Find best output block
 							uint64_t best_out_blocks_err = UINT64_MAX;
 							uint32_t best_out_blocks_index = 0;
-							astc_helpers::log_astc_block best_out_blocks_log_astc_blk;
 
 							for (uint32_t out_block_iter = 0; out_block_iter < out_blocks.size_u32(); out_block_iter++)
 							{
@@ -8598,7 +8733,6 @@ static bool ldr_astc_block_encode_image(
 								if (total_err < best_out_blocks_err)
 								{
 									best_out_blocks_err = total_err;
-									best_out_blocks_log_astc_blk = log_astc_blk;
 									best_out_blocks_index = out_block_iter;
 								}
 							} // out_block_iter
@@ -8688,7 +8822,6 @@ static bool ldr_astc_block_encode_image(
 										if (total_err < best_out_blocks_err)
 										{
 											best_out_blocks_err = total_err;
-											best_out_blocks_log_astc_blk = log_astc_blk;
 											best_out_blocks_index = out_block_iter;
 										}
 									} // out_block_iter
@@ -8712,25 +8845,24 @@ static bool ldr_astc_block_encode_image(
 														
 							ldr_astc_block_encode_image_output::block_info& block_info_out = enc_out.m_image_block_info(bx, by);
 
-							block_info_out.m_low_freq_block_flag = cfg_man.m_low_freq_block_flag;
-							block_info_out.m_super_strong_edges = scoped_block_encoder.get_ptr()->m_super_strong_edges;
-							block_info_out.m_very_strong_edges = scoped_block_encoder.get_ptr()->m_very_strong_edges;
-							block_info_out.m_strong_edges = scoped_block_encoder.get_ptr()->m_strong_edges;
-
 							block_info_out.m_packed_out_block_index = best_out_blocks_index;
 
 							const uint64_t check_wsse = out_blocks[best_out_blocks_index].m_sse;
 
-							enforce_max_candidate_limit(block_info_out, max_candidate_limit);
+							// Preserve pass 0/1 candidate pool for superpass 2 neighbor config lookup when enabled;
+							// final capping to max_candidate_limit happens after superpass 2 merges.
+							const uint32_t pass01_max_candidates = (enc_cfg.m_third_superpass_try_neighbors && (max_candidate_limit < 16u)) ? 16u : max_candidate_limit;
+							enforce_max_candidate_limit(block_info_out, pass01_max_candidates);
 
 							best_out_blocks_index = block_info_out.m_packed_out_block_index;  // may have changed
 
 							BASISU_NOTE_UNUSED(check_wsse);
+							assert(best_out_blocks_index == 0);
 							assert(check_wsse == out_blocks[best_out_blocks_index].m_sse);
 
 							// Create packed ASTC block
 							astc_helpers::astc_block& best_phys_block = packed_blocks(bx, by);
-							bool pack_success = astc_helpers::pack_astc_block(best_phys_block, best_out_blocks_log_astc_blk);
+							bool pack_success = astc_helpers::pack_astc_block(best_phys_block, out_blocks[best_out_blocks_index].m_log_blk);
 							if (!pack_success)
 							{
 								encoder_failed_flag.store(true);
@@ -8828,12 +8960,7 @@ static bool ldr_astc_block_encode_image(
 
 		} // by
 
-		if (encoder_failed_flag)
-		{
-			fmt_error_printf("Main compressor block loop failed!\n");
-			return false;
-		}
-
+		// Always wait for every queued job before returning, even on failure: the jobs reference this function's locals.
 		job_pool.wait_for_all();
 
 		if (encoder_failed_flag)
@@ -8996,6 +9123,12 @@ static bool ldr_astc_block_encode_image(
 		}
 	}
 
+#if BASISU_DEBUG_CHECKS
+	for (uint32_t by = 0; by < num_blocks_y; by++)
+		for (uint32_t bx = 0; bx < num_blocks_x; bx++)
+			debug_verify_block_candidates(enc_out.m_image_block_info(bx, by), max_candidate_limit);
+#endif
+
 	if (ASTC_LDR_CONSISTENCY_CHECKING)
 	{
 		if (enc_cfg.m_debug_output)
@@ -9037,8 +9170,14 @@ static bool ldr_astc_block_encode_image(
 				}
 #endif
 
+				color_rgba check_block_pixels[astc_ldr::ASTC_LDR_MAX_BLOCK_PIXELS];
+				orig_img.extract_block_clamped(check_block_pixels, bx * block_width, by * block_height, block_width, block_height);
+				astc_ldr::pixel_stats_t check_pixel_stats;
+				check_pixel_stats.clear();
+				check_pixel_stats.init(total_block_pixels, check_block_pixels);
+
 				if (out_block_info.m_out_blocks[out_block_info.m_packed_out_block_index].m_sse !=
-					eval_error(block_width, block_height, out_block_info.m_out_blocks[out_block_info.m_packed_out_block_index].m_log_blk, out_block_info.m_pixel_stats, enc_cfg.m_cem_enc_params))
+					eval_error(block_width, block_height, out_block_info.m_out_blocks[out_block_info.m_packed_out_block_index].m_log_blk, check_pixel_stats, enc_cfg.m_cem_enc_params))
 				{
 					fmt_error_printf("consistency check failed\n");
 					assert(0);
@@ -9072,7 +9211,7 @@ static bool ldr_astc_block_encode_image(
 						return false;
 					}
 
-					//const basist::astc_ldr_t::astc_block_grid_data* pGrid_data = basist::astc_ldr_t::find_astc_block_grid_data(block_width, block_height, best_log_blk.m_grid_width, best_log_blk.m_grid_height);
+					//const astc_ldr::astc_block_grid_data* pGrid_data = astc_ldr::find_astc_block_grid_data(block_width, block_height, best_log_blk.m_grid_width, best_log_blk.m_grid_height);
 					const uint32_t total_planes = best_log_blk.m_num_partitions ? (best_log_blk.m_dual_plane ? 2 : 1) : 0;
 
 					astc_helpers::log_astc_block verify_log_blk(best_log_blk);
@@ -9088,8 +9227,8 @@ static bool ldr_astc_block_encode_image(
 							return false;
 						}
 												
-						bool dec_status = grid_coder.decode_block_weights(enc_cfg.m_base_q, plane_index, verify_log_blk, nullptr, nullptr, dct_temp,
-							&out_block_info.m_out_blocks[out_block_info.m_packed_out_block_index].m_packed_dct_plane_data[plane_index]);
+						bool dec_status = grid_coder.decode_block_weights(enc_cfg.m_base_q, plane_index, verify_log_blk, dct_temp,
+							out_block_info.m_out_blocks[out_block_info.m_packed_out_block_index].m_packed_dct_plane_data[plane_index]);
 
 						if (!dec_status)
 						{
@@ -9130,16 +9269,13 @@ static bool ldr_astc_block_encode_image(
 		for (uint32_t bx = 0; bx < num_blocks_x; bx++)
 		{
 			const ldr_astc_block_encode_image_output::block_info& out_block_info = enc_out.m_image_block_info(bx, by);
-			const astc_ldr::pixel_stats_t& pixel_stats = out_block_info.m_pixel_stats;
 
 			const encode_block_output& best_out_block = out_block_info.m_out_blocks[out_block_info.m_packed_out_block_index];
 			const astc_helpers::log_astc_block& best_out_blocks_log_astc_blk = best_out_block.m_log_blk;
 
-			if (pixel_stats.m_has_alpha)
-				total_alpha_blocks++;
-
 			output_block_devel_desc& out_devel_desc = output_block_devel_info(bx, by);
-			out_devel_desc.m_had_alpha = pixel_stats.m_has_alpha;
+			if (out_devel_desc.m_had_alpha)
+				total_alpha_blocks++;
 			out_devel_desc.m_trial_mode_index = best_out_block.m_trial_mode_index;
 			out_devel_desc.m_pTrial_modes = encoder_trial_modes.data();
 
@@ -9609,7 +9745,9 @@ static bool ldr_astc_block_encode_image(
 		if (enc_cfg.m_debug_output_image_metrics)
 		{
 			fmt_debug_printf("orig vs. ASTC compressed:\n");
-			print_image_metrics(orig_img, unpacked_img);
+			if (!print_ldr_image_metrics_maybe_fast(orig_img, unpacked_img, enc_cfg.m_use_fast_metrics, enc_cfg.m_verify_fast_metrics) &&
+				(enc_cfg.m_verify_fast_metrics || basisu_get_verify_fast_metrics()))
+				return false;
 		}
 
 		fmt_debug_printf("Total encode time: {.3} secs, {.3} ms per block, {.1} blocks/sec\n", total_enc_time, total_enc_time * 1000.0f / total_blocks, total_blocks / total_enc_time);
@@ -9657,11 +9795,7 @@ bool ldr_astc_block_encode_image_fast_4x4(
 		fmt_debug_printf("max_candidate_limit: {}\n", max_candidate_limit);;
 	}
 
-	if ((enc_cfg.m_cem_enc_params.m_comp_weights[0] != 1) || (enc_cfg.m_cem_enc_params.m_comp_weights[1] != 1) ||
-		(enc_cfg.m_cem_enc_params.m_comp_weights[2] != 1) || (enc_cfg.m_cem_enc_params.m_comp_weights[3] != 1))
-	{
-		printf("WARNING: Fast (effort 0) ASTC/XUASTC LDR 4x4 compressor doesn't support non-default channel weights\n");
-	}
+	// This path picks blocks with uniform channel weights (m_comp_weights only weights the per-block errors it reports); basis_compressor prints a status Note about it.
 
 	// We don't use this here, but the supercompressors use these tables.
 	// TODO: The transcoder already creates all this stuff for each block size.
@@ -9694,7 +9828,12 @@ bool ldr_astc_block_encode_image_fast_4x4(
 	}
 
 	enc_out.m_image_block_info.resize(0, 0);
-	enc_out.m_image_block_info.resize(num_blocks_x, num_blocks_y);
+	// try_resize: a valid but very large image can exceed the address space (32-bit) - fail cleanly instead of aborting.
+	if (!enc_out.m_image_block_info.try_resize(num_blocks_x, num_blocks_y))
+	{
+		fmt_error_printf("ldr_astc_block_encode_image_fast_4x4: out of memory allocating the per-block info ({}x{} blocks)\n", num_blocks_x, num_blocks_y);
+		return false;
+	}
 
 	enc_out.m_packed_phys_blocks.resize(num_blocks_x, num_blocks_y);
 
@@ -9771,6 +9910,12 @@ bool ldr_astc_block_encode_image_fast_4x4(
 						const int ccs_to_find = log_blk.m_dual_plane ? log_blk.m_color_component_selector : -1;
 						BASISU_NOTE_UNUSED(ccs_to_find);
 
+						// WARNING: We hardcode grid_size = 1 here (meaning grid_width >= 3 && grid_height >= 3, i.e. 4x4, 3x4, 4x3, 3x3)
+						// because we assume bc7f::fast_pack_astc() only emits those grid sizes and won't need smaller grids (e.g. 4x2 / 2x4,
+						// which live in bucket grid_size = 0). If fast_pack_astc() ever emits a grid with width < 3 or height < 3, this
+						// lookup will fail (assert(0) below) unless grid_size is computed as:
+						//   (log_blk.m_grid_width >= 3) && (log_blk.m_grid_height >= 3)
+						// and the emitted (grid, CEM, dual_plane, endpoint_ise_range, weight_ise_range) tuple exists in g_encoder_trial_modes[0].
 						const basisu::uint_vec& tms = basist::astc_ldr_t::get_tm_candidates(basist::astc_ldr_t::g_grouped_encoder_trial_modes[0],
 							cem_to_find, log_blk.m_num_partitions - 1, log_blk.m_dual_plane ? log_blk.m_color_component_selector + 1 : 0,
 							1, basist::astc_ldr_t::calc_grid_aniso_val(log_blk.m_grid_width, log_blk.m_grid_height, 4, 4));
@@ -9806,7 +9951,7 @@ bool ldr_astc_block_encode_image_fast_4x4(
 
 						if (enc_cfg.m_use_dct)
 						{
-							//const basist::astc_ldr_t::astc_block_grid_data* pGrid_data = basist::astc_ldr_t::find_astc_block_grid_data(block_width, block_height, new_log_block.m_grid_width, new_log_block.m_grid_height);
+							//const astc_ldr::astc_block_grid_data* pGrid_data = astc_ldr::find_astc_block_grid_data(block_width, block_height, new_log_block.m_grid_width, new_log_block.m_grid_height);
 
 							const uint32_t num_planes = (log_blk.m_dual_plane ? 2 : 1);
 
@@ -9822,7 +9967,7 @@ bool ldr_astc_block_encode_image_fast_4x4(
 								for (uint32_t i = 0; i < (uint32_t)(log_blk.m_grid_width * log_blk.m_grid_height); i++)
 									log_blk.m_weights[i * num_planes + plane_index] = 0;
 
-								bool dec_status = grid_coder.decode_block_weights(enc_cfg.m_base_q, plane_index, log_blk, nullptr, nullptr, dct_temp, &syms);
+								bool dec_status = grid_coder.decode_block_weights(enc_cfg.m_base_q, plane_index, log_blk, dct_temp, syms);
 
 								assert(dec_status);
 								if (!dec_status)
@@ -9860,6 +10005,8 @@ bool ldr_astc_block_encode_image_fast_4x4(
 								sum_a = (sum_a + 8) >> 4;
 
 								astc_helpers::set_ldr_solid_block(log_blk, sum_r, sum_g, sum_b, sum_a);
+								pEnc_block_output->m_packed_dct_plane_data[0].clear();
+								pEnc_block_output->m_packed_dct_plane_data[1].clear();
 
 								pEnc_block_output->m_trial_mode_index = -1;
 							}
@@ -9889,6 +10036,8 @@ bool ldr_astc_block_encode_image_fast_4x4(
 						}
 					}
 
+					blk_info.m_packed_out_block_index = 0;
+
 					bool pack_status = astc_helpers::pack_astc_block(enc_out.m_packed_phys_blocks(bx, by), log_blk);
 					if (!pack_status)
 					{
@@ -9896,6 +10045,9 @@ bool ldr_astc_block_encode_image_fast_4x4(
 						encoder_failed_flag.store(true);
 						return;
 					}
+#if BASISU_DEBUG_CHECKS
+					debug_verify_block_candidates(blk_info, 1u);
+#endif
 
 				} // bx
 
@@ -9923,198 +10075,444 @@ bool ldr_astc_block_encode_image_fast_4x4(
 	return true;
 }
 
-#if BASISU_SUPPORT_ASTCENC
-static astcenc_context* comp_astc_init_ldr(
-	uint32_t block_w,
-	uint32_t block_h,
-	bool srgb,
-	float quality,  // ASTCENC_PRE_MEDIUM etc.
-	uint32_t thread_count,
-	uint32_t max_partitions,
-	bool xuastc_ldr_flag,
-	const uint32_t chan_weights[4],
-	bool disable_rgb_dual_planes,
-	uint32_t candidate_row_pitch, std::vector< std::vector<astcenc_physblk> > *pCandidates)
+static bool try_copy_encode_block_output(encode_block_output& dst, const encode_block_output& src)
 {
-	astcenc_config config{};
-
-	const astcenc_profile profile = srgb ? ASTCENC_PRF_LDR_SRGB : ASTCENC_PRF_LDR;
-
-	uint32_t flags = ASTCENC_FLG_USE_DECODE_UNORM8;
-
-	// flags = 0 for ordinary LDR color compression
-	astcenc_error status = astcenc_config_init(
-		profile,
-		block_w,
-		block_h,
-		1,
-		quality,
-		flags,
-		&config);
-
-	if (status != ASTCENC_SUCCESS)
+	dst.m_trial_mode_index = src.m_trial_mode_index;
+	dst.m_blur_id = src.m_blur_id;
+	dst.m_log_blk = src.m_log_blk;
+	dst.m_sse = src.m_sse;
+	for (uint32_t p = 0; p < 2; p++)
 	{
-		std::printf("astcenc_config_init() failed\n");
-		return nullptr;
+		const basist::astc_ldr_t::dct_syms& s = src.m_packed_dct_plane_data[p];
+		basist::astc_ldr_t::dct_syms& d = dst.m_packed_dct_plane_data[p];
+		d.m_dc_sym = s.m_dc_sym;
+		d.m_num_dc_levels = s.m_num_dc_levels;
+		d.m_max_coeff_mag = s.m_max_coeff_mag;
+		d.m_max_zigzag_index = s.m_max_zigzag_index;
+		if (!d.m_coeffs.try_resize(s.m_coeffs.size()))
+			return false;
+		if (s.m_coeffs.size())
+			memcpy(d.m_coeffs.data(), s.m_coeffs.data(), s.m_coeffs.size_in_bytes());
 	}
-
-	config.cw_r_weight = (float)chan_weights[0];
-	config.cw_g_weight = (float)chan_weights[1];
-	config.cw_b_weight = (float)chan_weights[2];
-	config.cw_a_weight = (float)chan_weights[3];
-
-	config.m_xuastc_ldr_flag = xuastc_ldr_flag;
-
-	config.tune_partition_count_limit = maximum(1u, max_partitions);
-	config.m_disable_rgb_dual_planes = disable_rgb_dual_planes;
-
-	if (pCandidates)
-	{
-		config.candidate_row_pitch = candidate_row_pitch;
-		config.m_pCandidates = pCandidates;
-	}
-
-	astcenc_context* pContext = nullptr;
-
-	status = astcenc_context_alloc(&config, thread_count, &pContext);
-
-	if (status != ASTCENC_SUCCESS)
-	{
-		std::printf("astcenc_context_alloc() failed\n");
-		return nullptr;
-	}
-
-	return pContext;
+	return true;
 }
 
-static void comp_astc_deinit(astcenc_context* pContext)
+static int find_tm_index(uint32_t block_width, uint32_t block_height, uint32_t block_size_index, const astc_helpers::log_astc_block& log_blk);
+
+// Shared astcf context setup used by both ldr_astc_block_encode_image_astcf() and the astcg->astcf watchdog.
+static bool init_astcf_enc_context(
+	astc_ldrf::subset_enc_context& ctx,
+	uint32_t block_width, uint32_t block_height,
+	bool has_alpha,
+	int effort_level,
+	const ldr_astc_block_encode_image_high_level_config& enc_cfg,
+	const astc_ldr_encode_config& global_cfg,
+	astc_ldr::partitions_data* pPart_data_p2,
+	astc_ldr::partitions_data* pPart_data_p3,
+	bool& out_use_subsets,
+	uint32_t& out_num_candidates,
+	bool& out_weight_polishing)
 {
-	astcenc_context_free(pContext);
-}
+	const uint32_t total_block_pixels = block_width * block_height;
+	uint32_t max_subsets = 1;
+	bool use_subsets = false;
+	const float var_thresh_2subsets = squaref(6.0f);
+	const float var_thresh_3subsets = squaref(6.0f);
+	uint32_t num_subset_carriers = 1, num_subset_pats = 1;
+	uint32_t dot_thresh_fract_index_2subsets = 0;
 
-static uint32_t get_astc_block_count(uint32_t dim, uint32_t block_dim)
-{
-	return (dim + block_dim - 1) / block_dim;
-}
+	const bool weight_polishing = (effort_level >= 2);
+	const float feffort_level = effort_level * (1.0f / 10.0f);
+	const uint32_t num_candidates = has_alpha
+		? (uint32_t)clamp<int>((int)std::round(lerp(16.0f, 48.0f, feffort_level)), 1, 64)
+		: (uint32_t)clamp<int>((int)std::round(lerp(1.0f, 48.0f, feffort_level)), 1, 64);
 
-// Compress from tightly packed RGBA8 input.
-// src_rgba must point to w * h * 4 bytes.
-static bool comp_astc_image_u8(
-	astcenc_context* pContext,
-	const uint8_t* src_rgba,
-	uint32_t w,
-	uint32_t h,
-	uint32_t block_w,
-	uint32_t block_h,
-	basisu::vector2D<astc_helpers::astc_block>& out_blocks,
-	job_pool &job_pool)
-{
-	static const astcenc_swizzle swizzle{
-		ASTCENC_SWZ_R, ASTCENC_SWZ_G, ASTCENC_SWZ_B, ASTCENC_SWZ_A
-	};
-
-	astcenc_image image{};
-	image.dim_x = w;
-	image.dim_y = h;
-	image.dim_z = 1;
-	image.data_type = ASTCENC_TYPE_U8;
-
-	// astcenc_image::data is an array of pointers to 2D slices.
-	// For a 2D image we provide one slice pointer.
-	void* slices[1];
-	slices[0] = const_cast<uint8_t*>(src_rgba);
-	image.data = slices;
-
-	out_blocks.resize(get_astc_block_count(w, block_w), get_astc_block_count(h, block_h));
-
-	const uint32_t num_threads = (uint32_t)job_pool.get_total_threads();
-
-	if (num_threads == 1)
+	if (effort_level)
 	{
-		astcenc_error status = astcenc_compress_image(
-			pContext,
-			&image,
-			&swizzle,
-			reinterpret_cast<uint8_t*>(out_blocks.get_ptr()),
-			out_blocks.size_in_bytes(),
-			0);
+		if (total_block_pixels <= 25)
+		{
+			num_subset_carriers = (uint32_t)clamp<int>((int)std::round(lerp(1.0f, 2.0f, feffort_level)), 1, 3);
+			num_subset_pats = (uint32_t)clamp<int>((int)std::round(lerp(1.0f, 6.0f, feffort_level)), 1, 16);
+		}
+		else
+		{
+			num_subset_carriers = (uint32_t)clamp<int>((int)std::round(lerp(1.0f, 3.0f, feffort_level)), 1, 3);
+			num_subset_pats = (uint32_t)clamp<int>((int)std::round(lerp(1.0f, 16.0f, feffort_level)), 1, 16);
+		}
 
-		return (status == ASTCENC_SUCCESS);
-	}
-	
-	std::atomic<bool> any_failures;
-	any_failures.store(false);
+		if (effort_level == 8)
+			dot_thresh_fract_index_2subsets = 1;
+		else if (effort_level == 9)
+			dot_thresh_fract_index_2subsets = 2;
+		else if (effort_level == 10)
+			dot_thresh_fract_index_2subsets = 3;
 
-	for (uint32_t thread_index = 0; thread_index < num_threads; thread_index++)
-	{
-		job_pool.add_job([thread_index, pContext, &image, &out_blocks, &any_failures]
-			{
-				if (any_failures)
-					return;
-
-				astcenc_error status = astcenc_compress_image(
-					pContext,
-					&image,
-					&swizzle,
-					reinterpret_cast<uint8_t*>(out_blocks.get_ptr()),
-					out_blocks.size_in_bytes(),
-					thread_index);
-
-				if (status != ASTCENC_SUCCESS)
-				{
-					any_failures.store(true);
-				}
-			}
-		);
+		use_subsets = (num_subset_carriers > 0) && (num_subset_pats > 0);
+		if (use_subsets)
+			max_subsets = (effort_level > 1) ? 3u : 2u;
 	}
 
-	job_pool.wait_for_all();
+	if (global_cfg.m_force_disable_subsets)
+		use_subsets = false;
 
-	if (any_failures)
+	const astc_helpers::decode_mode dec_mode = enc_cfg.m_cem_enc_params.m_decode_mode_srgb
+		? astc_helpers::decode_mode::cDecodeModeSRGB8
+		: astc_helpers::decode_mode::cDecodeModeLDR8;
+
+	bool status = astc_ldrf::init_single_subset_context(
+		ctx, block_width, block_height, dec_mode,
+		enc_cfg.m_cem_enc_params.m_comp_weights,
+		num_candidates, 2, global_cfg.m_force_disable_rgb_dual_plane, has_alpha, weight_polishing);
+
+	if (effort_level <= 6)
+	{
+		// both very rarely worth the effort
+		ctx.m_higher_effort_bc = false;
+		ctx.m_try_base_ofs = false;
+	}
+
+	if (status && use_subsets)
+	{
+		status = astc_ldrf::init_multi_subset_context(ctx, max_subsets, num_subset_carriers, num_subset_pats,
+			var_thresh_2subsets, dot_thresh_fract_index_2subsets, var_thresh_3subsets,
+			pPart_data_p2, pPart_data_p3);
+
+		// After init_multi_subset_context(), which turns both subset methods on.
+		if (effort_level <= 2)
+			ctx.m_use_method2 = false;
+	}
+
+	if (!status)
 		return false;
 
-	astcenc_compress_reset(pContext);
+	out_use_subsets = use_subsets;
+	out_num_candidates = num_candidates;
+	out_weight_polishing = weight_polishing;
+	return true;
+}
+
+// Release-safe validation for an astcg candidate:
+// checks XUASTC LDR flags/dims, unique partition seed, O(1) trial mode, and per-symbol ISE bounds before a single
+// pack_astc_block() call (full pack + phys_block memcmp when !m_use_dct; skip-final-packing layout check when m_use_dct),
+// plus optional Release decode_block_xuastc_ldr() WSSE verification.
+static bool is_valid_astcg_candidate(
+	const astcg::block_candidate& bc,
+	const color_rgba* pBlock_pixels,
+	uint32_t block_width, uint32_t block_height, uint32_t total_block_pixels,
+	const ldr_astc_block_encode_image_high_level_config& enc_cfg,
+	astc_helpers::decode_mode decode_mode,
+	const astc_ldr::partitions_data* pPart_data_p2,
+	const astc_ldr::partitions_data* pPart_data_p3,
+	const basisu::vector<basist::astc_ldr_t::trial_mode>& encoder_trial_modes,
+	double max_wsse_bound,
+	bool check_decode_wsse,
+	uint64_t& out_wsse)
+{
+	const astc_helpers::log_astc_block& log_blk = bc.m_log_block;
+
+	// 1. Pre-guards for pack_astc_block() Debug asserts + XUASTC LDR gate + WSSE llround bound.
+	if (log_blk.m_solid_color_flag_hdr || log_blk.m_uses_suboptimal_cem_encoding ||
+		(log_blk.m_user_mode != 0) || !astc_helpers::is_block_xuastc_ldr(log_blk))
+		return false;
+
+	if (log_blk.m_dual_plane)
+	{
+		if (log_blk.m_solid_color_flag_ldr || (log_blk.m_color_component_selector > 3u))
+			return false;
+	}
+	else if (log_blk.m_color_component_selector != 0u)
+	{
+		return false;
+	}
+
+	if (!std::isfinite(bc.m_wsse) || (bc.m_wsse < 0.0) || (bc.m_wsse > max_wsse_bound))
+		return false;
+
+	// 2. Validate XUASTC structural fields, O(1) trial mode, partition seed, and per-symbol ISE bounds
+	// before calling pack_astc_block() once (so encode_bise() cannot OOB-read in Release).
+	if (log_blk.m_solid_color_flag_ldr)
+	{
+		if (bc.m_xuastc_tm_index != -1)
+			return false;
+		for (uint32_t c = 0; c < 4; c++)
+		{
+			if ((log_blk.m_solid_color[c] >> 8) != (log_blk.m_solid_color[c] & 0xFF))
+				return false;
+		}
+	}
+	else
+	{
+		const uint32_t gw = log_blk.m_grid_width, gh = log_blk.m_grid_height;
+		const uint32_t num_parts = log_blk.m_num_partitions;
+		if ((num_parts < 1u) || (gw < 2u) || (gw > block_width) || (gh < 2u) || (gh > block_height))
+			return false;
+
+		if (num_parts == 1u)
+		{
+			if (log_blk.m_partition_id != 0u)
+				return false;
+		}
+		else
+		{
+			if (log_blk.m_partition_id >= astc_helpers::NUM_PARTITION_PATTERNS)
+				return false;
+			const astc_ldr::partitions_data* pPart = (num_parts == 2u) ? pPart_data_p2 : pPart_data_p3;
+			if (!pPart || (pPart->m_part_seed_to_unique_index[log_blk.m_partition_id] < 0))
+				return false;
+		}
+
+		// O(1) trial-mode verification (avoids find_tm_index()'s Debug assert(0); also guarantees valid ISE ranges & DCT grid key).
+		if ((bc.m_xuastc_tm_index < 0) || (bc.m_xuastc_tm_index > INT16_MAX) ||
+			((size_t)bc.m_xuastc_tm_index >= encoder_trial_modes.size()))
+			return false;
+
+		const uint32_t cem = log_blk.m_color_endpoint_modes[0];
+		uint32_t canon_cem = cem;
+		if (canon_cem == astc_helpers::CEM_LDR_RGB_BASE_PLUS_OFFSET)
+			canon_cem = astc_helpers::CEM_LDR_RGB_DIRECT;
+		else if (canon_cem == astc_helpers::CEM_LDR_RGBA_BASE_PLUS_OFFSET)
+			canon_cem = astc_helpers::CEM_LDR_RGBA_DIRECT;
+
+		const int expected_ccs = log_blk.m_dual_plane ? (int)log_blk.m_color_component_selector : -1;
+		const basist::astc_ldr_t::trial_mode& tm = encoder_trial_modes[bc.m_xuastc_tm_index];
+		if ((tm.m_cem != canon_cem) || (tm.m_num_parts != num_parts) || (tm.m_ccs_index != expected_ccs) ||
+			(tm.m_endpoint_ise_range != log_blk.m_endpoint_ise_range) || (tm.m_weight_ise_range != log_blk.m_weight_ise_range) ||
+			(tm.m_grid_width != gw) || (tm.m_grid_height != gh))
+			return false;
+
+		// Per-symbol ISE value bounds (only asserted in Debug inside encode_bise/decode_block_xuastc_ldr/code_block_weights).
+		const uint32_t total_cem_vals = num_parts * astc_helpers::get_num_cem_values(cem);
+		const uint32_t total_grid_weights = (log_blk.m_dual_plane ? 2u : 1u) * gw * gh;
+		if ((total_cem_vals > astc_helpers::MAX_ENDPOINT_VALS) || (total_grid_weights > astc_helpers::MAX_GRID_WEIGHTS))
+			return false;
+
+		const uint32_t ep_levels = astc_helpers::get_ise_levels(log_blk.m_endpoint_ise_range);
+		for (uint32_t i = 0; i < total_cem_vals; i++)
+		{
+			if (log_blk.m_endpoints[i] >= ep_levels)
+				return false;
+		}
+
+		const uint32_t wt_levels = astc_helpers::get_ise_levels(log_blk.m_weight_ise_range);
+		for (uint32_t i = 0; i < total_grid_weights; i++)
+		{
+			if (log_blk.m_weights[i] >= wt_levels)
+				return false;
+		}
+	}
+
+	// 3. Single pack_astc_block() call: full pack + phys_block check when !m_use_dct; layout/bit-budget validation when m_use_dct.
+	astc_helpers::astc_block packed_check;
+	const uint32_t pack_flags = enc_cfg.m_use_dct ? static_cast<uint32_t>(astc_helpers::cValidateSkipFinalEndpointWeightPacking) : 0u;
+	if (!astc_helpers::pack_astc_block(packed_check, log_blk, nullptr, nullptr, pack_flags))
+		return false;
+
+	if (!enc_cfg.m_use_dct && (memcmp(&packed_check, &bc.m_phys_block, sizeof(packed_check)) != 0))
+		return false;
+
+	const uint64_t wsse_u64 = (uint64_t)std::llround(bc.m_wsse);
+	if (check_decode_wsse)
+	{
+		color_rgba dec_block_pixels[astc_helpers::MAX_BLOCK_PIXELS];
+		if (!astc_helpers::decode_block_xuastc_ldr(log_blk, dec_block_pixels, block_width, block_height, decode_mode))
+			return false;
+
+		uint64_t check_err = 0;
+		for (uint32_t i = 0; i < total_block_pixels; i++)
+			check_err += weighted_color_error(dec_block_pixels[i], pBlock_pixels[i], enc_cfg.m_cem_enc_params);
+
+		if (wsse_u64 != check_err)
+			return false;
+
+		out_wsse = check_err;
+	}
+	else
+	{
+		out_wsse = wsse_u64;
+	}
 
 	return true;
 }
 
-static bool ldr_astc_block_encode_image_astcenc(
+// Runs single-block astcf and appends its evaluated candidates to work_out_blocks[num_work_cands..].
+static bool append_astcf_block_candidates(
+	const astc_ldrf::subset_enc_context& astcf_ctx,
+	astc_ldrf::subset_enc_thread_context& astcf_thread_ctx,
+	bool astcf_use_subsets,
+	astc_ldrf::astc_lblock_vec& astcf_cands,
+	const color_rgba* pBlock_pixels,
+	uint32_t block_width, uint32_t block_height, uint32_t block_dim_index, uint32_t total_block_pixels,
+	uint32_t solid_r, uint32_t solid_g, uint32_t solid_b, uint32_t solid_a,
+	const ldr_astc_block_encode_image_high_level_config& enc_cfg,
+	astc_helpers::decode_mode decode_mode,
+	basist::astc_ldr_t::grid_weight_dct& grid_coder,
+	basist::astc_ldr_t::fvec& dct_temp,
+	bool dedup_existing,
+	basisu::vector<encode_block_output>& work_out_blocks,
+	uint32_t& num_work_cands,
+	uint64_t& best_cand_err,
+	uint32_t& best_cand_index)
+{
+	// Pre-reserve exact worst-case astcf candidate count fallibly before calling astcf (whose internal push_back()
+	// aborts on OOM) so Tier 2 can roll back cleanly at every effort level (0..10) without over-reserving at low effort.
+	static const uint32_t s_num_dot_fracts[astc_ldrf::NUM_DOT_THRESH_FRACTS] = { 1, 3, 5, 9, 11, 15 };
+	uint32_t max_astcf_cands = maximum<uint32_t>(1u, astcf_ctx.m_max_candidates + (astcf_ctx.m_weight_polishing ? 1u : 0u));
+	if (astcf_use_subsets)
+	{
+		const uint32_t num_methods = (astcf_ctx.m_use_method1 ? 1u : 0u) + (astcf_ctx.m_use_method2 ? 1u : 0u);
+		const uint32_t num_dot_fracts = s_num_dot_fracts[minimum<uint32_t>(astc_ldrf::NUM_DOT_THRESH_FRACTS - 1u, astcf_ctx.m_two_subset_dot_thresh_fract_index)];
+		const uint32_t per_pass = astcf_ctx.m_num_carrier_candidates * astcf_ctx.m_num_pattern_candidates * num_methods;
+		max_astcf_cands += per_pass * num_dot_fracts;
+		if (astcf_ctx.m_max_subsets >= 3u)
+			max_astcf_cands += per_pass;
+	}
+	if ((astcf_cands.capacity() < max_astcf_cands) && !astcf_cands.try_reserve(max_astcf_cands))
+		return false;
+
+	astcf_cands.resize(0);
+	astc_helpers::log_astc_block best_lblock;
+	const double astcf_err = astcf_use_subsets
+		? astc_ldrf::compress_block_subsets(astcf_ctx, astcf_thread_ctx, (const uint8_t*)pBlock_pixels, best_lblock, &astcf_cands)
+		: astc_ldrf::compress_single_subset(astcf_ctx, (const uint8_t*)pBlock_pixels, best_lblock, &astcf_cands, false);
+
+	// Reject astcf failure sentinel (DBL_MAX + magenta block when shortlist is empty) or empty output.
+	if (!std::isfinite(astcf_err) || (astcf_err >= DBL_MAX) || astcf_cands.empty())
+		return false;
+
+	const uint32_t existing_count = num_work_cands;
+	if (work_out_blocks.size() < (size_t)existing_count + astcf_cands.size())
+	{
+		if (!work_out_blocks.try_resize((size_t)existing_count + astcf_cands.size()))
+			return false;
+	}
+
+	uint32_t added = 0;
+	for (uint32_t ci = 0; ci < astcf_cands.size_u32(); ci++)
+	{
+		encode_block_output& out = work_out_blocks[num_work_cands];
+		out.clear();
+		out.m_packed_dct_plane_data[0].clear();
+		out.m_packed_dct_plane_data[1].clear();
+		out.m_blur_id = BLUR_ID_ASTCF;
+
+		astc_helpers::log_astc_block& log_blk = out.m_log_blk;
+		log_blk = astcf_cands[ci];
+		astc_ldrf::convert_rank_lblock_to_ise(log_blk);
+
+		int tm_index = find_tm_index(block_width, block_height, block_dim_index, log_blk);
+		if (tm_index == -2)
+			return false;
+
+		if ((tm_index >= 0) && enc_cfg.m_use_dct)
+		{
+			const uint32_t num_planes = log_blk.m_dual_plane ? 2u : 1u;
+			uint32_t total_empty_planes = 0;
+
+			for (uint32_t plane_index = 0; plane_index < num_planes; plane_index++)
+			{
+				basist::astc_ldr_t::dct_syms& syms = out.m_packed_dct_plane_data[plane_index];
+				code_block_weights(grid_coder, enc_cfg.m_base_q, plane_index, log_blk, syms, dct_temp);
+
+				for (uint32_t i = 0; i < (uint32_t)(log_blk.m_grid_width * log_blk.m_grid_height); i++)
+					log_blk.m_weights[i * num_planes + plane_index] = 0;
+
+				if (!grid_coder.decode_block_weights(enc_cfg.m_base_q, plane_index, log_blk, dct_temp, syms))
+					return false;
+
+				if ((syms.m_coeffs.size() == 1) && ((1 + syms.m_coeffs[0].m_num_zeros) == (log_blk.m_grid_width * log_blk.m_grid_height)))
+					total_empty_planes++;
+			}
+
+			if ((log_blk.m_num_partitions == 1) && (total_empty_planes == num_planes))
+			{
+				astc_helpers::set_ldr_solid_block(log_blk, solid_r, solid_g, solid_b, solid_a);
+				out.m_packed_dct_plane_data[0].clear();
+				out.m_packed_dct_plane_data[1].clear();
+				tm_index = -1;
+			}
+		}
+
+		out.m_trial_mode_index = basisu::safe_cast_int16(tm_index);
+
+		if (dedup_existing)
+		{
+			bool is_dup = false;
+			for (uint32_t j = 0; j < num_work_cands; j++)
+			{
+				if (encode_block_outputs_equal(out, work_out_blocks[j]))
+				{
+					is_dup = true;
+					break;
+				}
+			}
+			if (is_dup)
+				continue;
+		}
+
+		color_rgba dec_block_pixels[astc_helpers::MAX_BLOCK_PIXELS];
+		if (!astc_helpers::decode_block_xuastc_ldr(log_blk, dec_block_pixels, block_width, block_height, decode_mode))
+			return false;
+
+		uint64_t total_err = 0;
+		for (uint32_t i = 0; i < total_block_pixels; i++)
+			total_err += weighted_color_error(dec_block_pixels[i], pBlock_pixels[i], enc_cfg.m_cem_enc_params);
+
+		out.m_sse = total_err;
+
+		if (total_err < best_cand_err)
+		{
+			best_cand_err = total_err;
+			best_cand_index = num_work_cands;
+		}
+
+		num_work_cands++;
+		added++;
+	}
+
+	return (added > 0) || (existing_count > 0);
+}
+
+static bool ldr_astc_block_encode_image_astcg(
 	const image& orig_img,
+	bool has_alpha,
 	const ldr_astc_block_encode_image_high_level_config& enc_cfg,
 	const astc_ldr_encode_config& global_cfg,
 	ldr_astc_block_encode_image_output& enc_out,
 	uint32_t max_candidate_limit)
 {
 	if (enc_cfg.m_debug_output)
-		fmt_debug_printf("ldr_astc_block_encode_image_astcenc:\n");
+		fmt_debug_printf("ldr_astc_block_encode_image_astcg:\n");
+
+	max_candidate_limit = maximum<uint32_t>(1u, max_candidate_limit);
 
 	const uint32_t block_width = enc_cfg.m_block_width, block_height = enc_cfg.m_block_height;
-
-	//const uint32_t width = orig_img.get_width(), height = orig_img.get_height();
-	//const uint32_t total_pixels = width * height;
-	const uint32_t total_block_pixels = enc_cfg.m_block_width * enc_cfg.m_block_height;
-	const uint32_t num_blocks_x = orig_img.get_block_width(enc_cfg.m_block_width);
-	const uint32_t num_blocks_y = orig_img.get_block_height(enc_cfg.m_block_height);
-	const uint32_t total_blocks = num_blocks_x * num_blocks_y;
+	const int block_dim_index = astc_helpers::find_astc_block_size_index(block_width, block_height);
+	if ((block_dim_index < 0) || (block_dim_index >= (int)astc_helpers::NUM_ASTC_BLOCK_SIZES))
+	{
+		fmt_error_printf("ldr_astc_block_encode_image_astcg: invalid block dimensions {}x{}!\n", block_width, block_height);
+		return false;
+	}
+	const uint32_t total_block_pixels = block_width * block_height;
+	const uint32_t num_blocks_x = orig_img.get_block_width(block_width);
+	const uint32_t num_blocks_y = orig_img.get_block_height(block_height);
+	const uint32_t req_max_cands = clamp<uint32_t>(
+		enc_cfg.m_use_dct ? maximum<uint32_t>(max_candidate_limit, 48u) : max_candidate_limit,
+		1u, astcg::MAX_BLOCK_CANDIDATES);
 
 	if (enc_cfg.m_debug_output)
 	{
-		fmt_debug_printf("\nASTC base bitrate: {3.3} bpp\n", 128.0f / (float)(enc_cfg.m_block_width * enc_cfg.m_block_height));
-
-		fmt_debug_printf("ASTC block size: {}x{}\n", enc_cfg.m_block_width, enc_cfg.m_block_height);
-
-		fmt_debug_printf("Image has alpha: {}\n", orig_img.has_alpha());
-
-		fmt_debug_printf("max_candidate_limit: {}\n", max_candidate_limit);
+		fmt_debug_printf("\nASTC base bitrate: {3.3} bpp\n", 128.0f / (float)total_block_pixels);
+		fmt_debug_printf("ASTC block size: {}x{}\n", block_width, block_height);
+		fmt_debug_printf("Image has alpha: {}\n", has_alpha);
+		fmt_debug_printf("max_candidate_limit: {} (astcg cap: {})\n", max_candidate_limit, req_max_cands);
 	}
 
-	// We don't use this here, but the supercompressors use these tables.
-	// TODO: The transcoder already creates all this stuff for each block size.
+	// We don't use these here, but the supercompressors and LZ RDO stages use them (and the astcf watchdog reuses them).
 	astc_ldr::partitions_data* pPart_data_p2 = &enc_out.m_part_data_p2;
-	pPart_data_p2->init(2, enc_cfg.m_block_width, enc_cfg.m_block_height, BASISU_USE_LSH2 == 0, BASISU_USE_LSH2 != 0);
+	pPart_data_p2->init(2, block_width, block_height, BASISU_USE_LSH2 == 0, BASISU_USE_LSH2 != 0);
 
 	astc_ldr::partitions_data* pPart_data_p3 = &enc_out.m_part_data_p3;
-	pPart_data_p3->init(3, enc_cfg.m_block_width, enc_cfg.m_block_height, BASISU_USE_LSH3 == 0, BASISU_USE_LSH3 != 0);
+	pPart_data_p3->init(3, block_width, block_height, BASISU_USE_LSH3 == 0, BASISU_USE_LSH3 != 0);
 
 	basisu::vector<basist::astc_ldr_t::trial_mode>& encoder_trial_modes = enc_out.m_encoder_trial_modes;
 	encoder_trial_modes.reserve(4096);
@@ -10122,280 +10520,184 @@ static bool ldr_astc_block_encode_image_astcenc(
 	basist::astc_ldr_t::grouped_trial_modes& grouped_encoder_trial_modes = enc_out.m_grouped_encoder_trial_modes;
 	basist::astc_ldr_t::create_encoder_trial_modes_table(block_width, block_height, encoder_trial_modes, grouped_encoder_trial_modes, enc_cfg.m_debug_output, false);
 
-	const uint32_t block_size_index = astc_helpers::get_block_size_index(block_width, block_height);
-
-	assert(enc_cfg.m_pJob_pool);
-	job_pool& job_pool = *enc_cfg.m_pJob_pool;
-	const uint32_t num_threads = (uint32_t)job_pool.get_total_threads();
-
-	float astcenc_quality = ASTCENC_PRE_FASTEST;
-
-	switch (global_cfg.m_effort_level)
+	vector2D<astc_helpers::astc_block>& packed_blocks = enc_out.m_packed_phys_blocks;
+	if (!packed_blocks.try_resize(num_blocks_x, num_blocks_y))
 	{
-	case 0:
-		astcenc_quality = ASTCENC_PRE_FASTEST;
-		break;
-	case 1:
-		astcenc_quality = lerp(ASTCENC_PRE_FASTEST, ASTCENC_PRE_FAST, 1.0f / 3.0f);
-		break;
-	case 2:
-		astcenc_quality = lerp(ASTCENC_PRE_FASTEST, ASTCENC_PRE_FAST, 2.0f / 3.0f);
-		break;
-	case 3:
-		astcenc_quality = ASTCENC_PRE_FAST;
-		break;
-	case 4:
-		astcenc_quality = (ASTCENC_PRE_FAST + ASTCENC_PRE_MEDIUM) * .5f;
-		break;
-	case 5:
-		astcenc_quality = ASTCENC_PRE_MEDIUM;
-		break;
-	case 6:
-		astcenc_quality = (ASTCENC_PRE_MEDIUM + ASTCENC_PRE_THOROUGH) * .5f;
-		break;
-	case 7:
-		astcenc_quality = ASTCENC_PRE_THOROUGH;
-		break;
-	case 8:
-		astcenc_quality = (ASTCENC_PRE_THOROUGH + ASTCENC_PRE_VERYTHOROUGH) * .5f;
-		break;
-	case 9:
-		astcenc_quality = ASTCENC_PRE_VERYTHOROUGH;
-		break;
-	case 10:
-	default:
-		astcenc_quality = ASTCENC_PRE_EXHAUSTIVE;
-		break;
-	}
-
-	std::vector< std::vector<astcenc_physblk> > block_candidates(total_blocks);
-
-	astcenc_context* pContext = comp_astc_init_ldr(
-		block_width,
-		block_height,
-		enc_cfg.m_cem_enc_params.m_decode_mode_srgb,
-		astcenc_quality,
-		num_threads,
-		global_cfg.m_force_disable_subsets ? 1 : 3,
-		true, enc_cfg.m_cem_enc_params.m_comp_weights,
-		global_cfg.m_force_disable_rgb_dual_plane,
-		num_blocks_x, &block_candidates);
-
-	if (!pContext)
-	{
-		assert(0);
+		fmt_error_printf("ldr_astc_block_encode_image_astcg: out of memory allocating packed_blocks ({}x{} blocks)\n", num_blocks_x, num_blocks_y);
 		return false;
 	}
-	
-	if (enc_cfg.m_debug_output)
-		fmt_debug_printf("Compressing with astcenc\n");
-
-	interval_timer itm;
-	itm.start();
-		
-	const bool comp_status = comp_astc_image_u8(
-		pContext,
-		(const uint8_t*)orig_img.get_ptr(),
-		orig_img.get_width(),
-		orig_img.get_height(),
-		block_width,
-		block_height,
-		enc_out.m_packed_phys_blocks,
-		job_pool);
-
-	if (enc_cfg.m_debug_output)
-		fmt_debug_printf("Total time: {} seconds\n", itm.get_elapsed_secs());
-
-	comp_astc_deinit(pContext);
-	pContext = nullptr;
-
-	if (!comp_status)
-	{
-		fmt_error_printf("comp_astc_image_u8() failed!\n");
-
-		assert(0);
-		return false;
-	}
-			
-	if (enc_cfg.m_debug_output)
-		fmt_debug_printf("Compressing with astcenc: OK\n");
+	memset(packed_blocks.get_ptr(), 0, packed_blocks.size_in_bytes());
 
 	enc_out.m_image_block_info.resize(0, 0);
-	enc_out.m_image_block_info.resize(num_blocks_x, num_blocks_y);
-			
+	// try_resize: a valid but very large image can exceed the address space (32-bit) - fail cleanly instead of aborting.
+	if (!enc_out.m_image_block_info.try_resize(num_blocks_x, num_blocks_y))
+	{
+		fmt_error_printf("ldr_astc_block_encode_image_astcg: out of memory allocating the per-block info ({}x{} blocks)\n", num_blocks_x, num_blocks_y);
+		return false;
+	}
+
+	astcg::encode_params ep;
+	ep.init(block_width, block_height, (uint32_t)clamp<int>(global_cfg.m_effort_level, (int)astcg::MIN_EFFORT, (int)astcg::MAX_EFFORT));
+	ep.m_decode_mode = enc_cfg.m_cem_enc_params.m_decode_mode_srgb ? astc_helpers::cDecodeModeSRGB8 : astc_helpers::cDecodeModeLDR8;
+	for (uint32_t c = 0; c < 4; c++)
+		ep.m_chan_weights[c] = enc_cfg.m_cem_enc_params.m_comp_weights[c];
+	ep.m_xuastc_ldr_subset_only = true;
+	ep.m_xuastc_rate_friendly = true;
+	ep.m_allow_multi_partition = !global_cfg.m_force_disable_subsets;
+	ep.m_max_partitions = global_cfg.m_force_disable_subsets ? 1u : 3u;
+	ep.m_allow_rgb_dual_plane = !global_cfg.m_force_disable_rgb_dual_plane;
+	ep.m_allow_non_deterministic = global_cfg.m_allow_non_deterministic;
+	ep.m_max_candidates = req_max_cands;
+	ep.m_candidate_dedup_mode = astcg::cCandDedupMode;
+
+	if (!ep.validate())
+	{
+		fmt_error_printf("ldr_astc_block_encode_image_astcg: invalid astcg::encode_params!\n");
+		return false;
+	}
+
+	astcg::global_init();
+
+	const bool watchdog_enabled = global_cfg.m_astcg_astcf_watchdog;
+	const bool tier2_enabled = watchdog_enabled && !global_cfg.m_use_astcf;
+	const bool tier2b_enabled = tier2_enabled && (ep.m_effort > 0u) && !global_cfg.m_force_disable_subsets;
+
+	astc_ldrf::subset_enc_context astcf_ctx;
+	bool astcf_use_subsets = false;
+	uint32_t astcf_num_cands = 1;
+	bool astcf_weight_polishing = false;
+	if (watchdog_enabled)
+	{
+		if (!init_astcf_enc_context(astcf_ctx, block_width, block_height, has_alpha, (int)ep.m_effort,
+			enc_cfg, global_cfg, pPart_data_p2, pPart_data_p3,
+			astcf_use_subsets, astcf_num_cands, astcf_weight_polishing))
+		{
+			fmt_error_printf("ldr_astc_block_encode_image_astcg: failed initializing astcf watchdog context!\n");
+			return false;
+		}
+	}
+
+	const uint64_t cw_rgb = (uint64_t)enc_cfg.m_cem_enc_params.m_comp_weights[0] +
+		enc_cfg.m_cem_enc_params.m_comp_weights[1] +
+		enc_cfg.m_cem_enc_params.m_comp_weights[2];
+	const uint64_t cw_all_sum = cw_rgb + (uint64_t)enc_cfg.m_cem_enc_params.m_comp_weights[3];
+	const double max_wsse_bound = (double)total_block_pixels * (double)cw_all_sum * 65025.0 * 1.01 + 1.0;
+
+	auto make_wsse_thresh = [total_block_pixels](uint64_t min_wse, uint64_t cw) -> uint64_t
+	{
+		const uint64_t per_w = min_wse * (uint64_t)total_block_pixels;
+		if ((cw == 0ULL) || (cw > (UINT64_MAX / per_w)))
+			return UINT64_MAX;
+		return per_w * cw;
+	};
+
+	const uint64_t tier2b_min_wse = (total_block_pixels <= 36u) ? 144ULL : 256ULL;
+	const uint64_t tier2b_wsse_rgb = make_wsse_thresh(tier2b_min_wse, cw_rgb);
+	const uint64_t tier2b_wsse_rgba = make_wsse_thresh(tier2b_min_wse, cw_all_sum);
+	const double tier2b_alpha = (total_block_pixels <= 36u) ? 0.85 : 0.93;
+
+	// Tier 2C: ~9.0 dB weighted PSNR absolute floor (255^2 / 10^0.9 = 8186.2 -> 8186 per active weighted channel-pixel).
+	const uint64_t tier2c_min_wse = 8186ULL;
+	const uint64_t tier2c_wsse_rgb = make_wsse_thresh(tier2c_min_wse, cw_rgb);
+	const uint64_t tier2c_wsse_rgba = make_wsse_thresh(tier2c_min_wse, cw_all_sum);
+
 	basist::astc_ldr_t::grid_weight_dct grid_coder;
 	if (enc_cfg.m_use_dct)
 		grid_coder.init(block_width, block_height);
 
-	basist::astc_ldr_t::fvec dct_temp;
+	assert(enc_cfg.m_pJob_pool);
+	job_pool& job_pool = *enc_cfg.m_pJob_pool;
+	const uint32_t num_threads = maximum<uint32_t>(1u, (uint32_t)job_pool.get_total_threads());
 
-	uint32_t total_suboptimal_cem_encodings = 0;
-	
-	uint32_t min_candidates = UINT32_MAX, max_candidates = 0, total_candidates = 0;
+	if (enc_cfg.m_debug_output)
+		fmt_debug_printf("Compressing with astcg (effort {}, SIMD ISA: {}, {} threads, watchdog: {})\n",
+			ep.m_effort, astcg::get_simd_isa_name(astcg::resolve_simd_isa(ep.m_simd_isa, ep.m_allow_non_deterministic)), num_threads, watchdog_enabled);
 
-	uint32_t total_bad_candidates = 0;
-		
-	for (uint32_t by = 0; by < num_blocks_y; by++)
+	interval_timer itm;
+	itm.start();
+
+	std::atomic<uint32_t> cur_row;
+	cur_row.store(0);
+
+	std::atomic<bool> encoder_failed_flag;
+	encoder_failed_flag.store(false);
+
+	std::atomic<uint32_t> watchdog_tier1_blocks(0);
+	std::atomic<uint32_t> watchdog_tier2_probes(0);
+	std::atomic<uint32_t> watchdog_tier2a_blocks(0);
+	std::atomic<uint32_t> watchdog_tier2c_blocks(0);
+	std::atomic<uint32_t> watchdog_tier2_wins(0);
+	std::atomic<uint64_t> watchdog_first_xy(UINT64_MAX);
+
+	for (uint32_t job_index = 0; job_index < num_threads; job_index++)
 	{
-		for (uint32_t bx = 0; bx < num_blocks_x; bx++)
-		{
-			color_rgba block_pixels[astc_ldr::ASTC_LDR_MAX_BLOCK_PIXELS];
-			orig_img.extract_block_clamped(block_pixels, bx * block_width, by * block_height, block_width, block_height);
-
-			const std::vector<astcenc_physblk>& cand_blocks = block_candidates[bx + by * num_blocks_x];
-			
-			if (!cand_blocks.size())
+		job_pool.add_job([num_blocks_x, num_blocks_y, block_width, block_height, block_dim_index, total_block_pixels, req_max_cands, max_candidate_limit,
+			watchdog_enabled, tier2_enabled, tier2b_enabled, astcf_use_subsets, max_wsse_bound,
+			tier2b_wsse_rgb, tier2b_wsse_rgba, tier2b_alpha, tier2c_wsse_rgb, tier2c_wsse_rgba,
+			pPart_data_p2, pPart_data_p3,
+			&cur_row, &encoder_failed_flag, &watchdog_tier1_blocks, &watchdog_tier2_probes, &watchdog_tier2a_blocks, &watchdog_tier2c_blocks, &watchdog_tier2_wins, &watchdog_first_xy,
+			&ep, &astcf_ctx, &orig_img, &enc_cfg, &encoder_trial_modes, &grid_coder, &enc_out]
 			{
-				assert(0);
-				fmt_error_printf("astcenc gave us no candidates for a block.\n");
-				return false;
-			}
+				if (encoder_failed_flag)
+					return;
 
-			min_candidates = minimum<uint32_t>((uint32_t)cand_blocks.size(), min_candidates);
-			max_candidates = maximum<uint32_t>((uint32_t)cand_blocks.size(), max_candidates);
-			total_candidates += (uint32_t)cand_blocks.size();
-						
-			uint64_t best_sse = UINT64_MAX;
-			uint32_t best_cand_index = 0;
-
-			ldr_astc_block_encode_image_output::block_info& blk_info = enc_out.m_image_block_info(bx, by);
-						
-			for (uint32_t cand_index = 0; cand_index < cand_blocks.size(); cand_index++)
-			{
-				astc_helpers::astc_block* pOrig_packed_block = (astc_helpers::astc_block * )cand_blocks[cand_index].m_bytes;
-								
-				const uint32_t cur_out_block_index = blk_info.m_out_blocks.size_u32();
-
-				encode_block_output* pEnc_block_output = blk_info.m_out_blocks.enlarge(1);
-				pEnc_block_output->clear();
-
-				pEnc_block_output->m_blur_id = BLUR_ID_ASTCENC;
-
-				astc_helpers::log_astc_block& log_blk = pEnc_block_output->m_log_blk;
-
-				if (!astc_helpers::unpack_block(pOrig_packed_block, log_blk, block_width, block_height, true))
+				astcg::block_encode_scratch thread_scratch;
+				if (!thread_scratch.is_valid())
 				{
-					fmt_error_printf("astcenc produced an invalid physical ASTC block!\n");
-
-					assert(0);
-					return false;
-				}
-								
-				if (!astc_helpers::is_block_xuastc_ldr(log_blk))
-				{
-					// Ideally this doesn't happen if we've modified astcenc correctly to ignore non-XUASTC configs.
-					if (!total_bad_candidates)
-						fmt_printf("WARNING: astcenc produced a non-XUASTC LDR compliant candidate! (1). Ignoring it.\n");
-					
-					blk_info.m_out_blocks.pop_back();
-
-					total_bad_candidates++;
-					continue;
+					fmt_error_printf("ldr_astc_block_encode_image_astcg: out of memory allocating worker scratch!\n");
+					encoder_failed_flag.store(true);
+					return;
 				}
 
-				// We can slam this to disabled because if its otherwise valid XUASTC LDR it doesn't matter. (astcenc does use them, but most of the time they don't change the BISE endpoint/weight levels.)
-				// Because we map to valid XUASTC LDR trial mode configs, if slamming this disabled results in an invalid non-suboptimal CEM config, we'll not be able to find the config.
-				if (log_blk.m_uses_suboptimal_cem_encoding)
+				basisu::vector<astcg::block_candidate> block_cands;
+				uint_vec sorted_indices;
+				basisu::vector<encode_block_output> work_out_blocks;
+				if (!block_cands.try_reserve(req_max_cands) ||
+					!sorted_indices.try_reserve(req_max_cands + 1u) ||
+					(enc_cfg.m_use_dct && !work_out_blocks.try_resize(req_max_cands + 1u)))
 				{
-					total_suboptimal_cem_encodings++;
-					log_blk.m_uses_suboptimal_cem_encoding = false;
+					fmt_error_printf("ldr_astc_block_encode_image_astcg: out of memory allocating worker candidate buffers!\n");
+					encoder_failed_flag.store(true);
+					return;
 				}
 
-				if (log_blk.m_solid_color_flag_ldr)
+				basist::astc_ldr_t::fvec dct_temp;
+				astc_ldrf::subset_enc_thread_context astcf_thread_ctx;
+				astc_ldrf::astc_lblock_vec astcf_cands;
+
+				auto record_first_xy = [&watchdog_first_xy](uint32_t bx, uint32_t by)
 				{
-					pEnc_block_output->m_trial_mode_index = -1;
-				}
-				else
+					const uint64_t key = ((uint64_t)by << 32) | (uint64_t)bx;
+					uint64_t prev = watchdog_first_xy.load(std::memory_order_relaxed);
+					while (key < prev && !watchdog_first_xy.compare_exchange_weak(prev, key, std::memory_order_relaxed))
+						;
+				};
+
+				for (; ; )
 				{
-					uint32_t cem_to_find = log_blk.m_color_endpoint_modes[0];
-					if (cem_to_find == astc_helpers::CEM_LDR_RGB_BASE_PLUS_OFFSET)
-						cem_to_find = astc_helpers::CEM_LDR_RGB_DIRECT;
-					else if (cem_to_find == astc_helpers::CEM_LDR_RGBA_BASE_PLUS_OFFSET)
-						cem_to_find = astc_helpers::CEM_LDR_RGBA_DIRECT;
+					if (encoder_failed_flag)
+						return;
 
-					const int ccs_to_find = log_blk.m_dual_plane ? log_blk.m_color_component_selector : -1;
-					BASISU_NOTE_UNUSED(ccs_to_find);
+					const uint32_t by = cur_row.fetch_add(1);
+					if (by >= num_blocks_y)
+						break;
 
-					const basisu::uint_vec& tms = basist::astc_ldr_t::get_tm_candidates(
-						basist::astc_ldr_t::g_grouped_encoder_trial_modes[block_size_index],
-						cem_to_find, log_blk.m_num_partitions - 1, log_blk.m_dual_plane ? log_blk.m_color_component_selector + 1 : 0,
-						basist::astc_ldr_t::calc_grid_size_val(log_blk.m_grid_width, log_blk.m_grid_height, block_width, block_height),
-						basist::astc_ldr_t::calc_grid_aniso_val(log_blk.m_grid_width, log_blk.m_grid_height, block_width, block_height));
-
-					uint32_t tm_index = 0, tms_index = 0;
-					for (tms_index = 0; tms_index < tms.size(); tms_index++)
+					for (uint32_t bx = 0; bx < num_blocks_x; bx++)
 					{
-						tm_index = tms[tms_index];
+						if (encoder_failed_flag)
+							return;
 
-						const auto& tm = basist::astc_ldr_t::g_encoder_trial_modes[block_size_index][tm_index];
+						ldr_astc_block_encode_image_output::block_info& blk_info = enc_out.m_image_block_info(bx, by);
 
-						assert(tm.m_cem == cem_to_find);
-						assert(tm.m_num_parts == log_blk.m_num_partitions);
-						assert(tm.m_ccs_index == ccs_to_find);
+						color_rgba block_pixels[astc_helpers::MAX_BLOCK_PIXELS];
+						orig_img.extract_block_clamped(block_pixels, bx * block_width, by * block_height, block_width, block_height);
 
-						if ((tm.m_endpoint_ise_range == log_blk.m_endpoint_ise_range) && (tm.m_weight_ise_range == log_blk.m_weight_ise_range))
+						// Compute rounded-mean solid color & exact solid WSSE (reused by watchdog and DCT solid floor).
+						uint32_t solid_r = 0, solid_g = 0, solid_b = 0, solid_a = 0;
+						uint8_t min_a = 255, max_a = 0;
+						uint64_t solid_err = 0;
+						if (watchdog_enabled || enc_cfg.m_use_dct)
 						{
-							if ((tm.m_grid_width == log_blk.m_grid_width) && (tm.m_grid_height == log_blk.m_grid_height))
-							{
-								break;
-							}
-						}
-					} // tms_index
-
-					if (tms_index == tms.size())
-					{
-						// Shouldn't happen if we've properly modified astcenc correctly to use the XUASTC LDR compliant configs.
-						if (!total_bad_candidates)
-							fmt_printf("WARNING: astcenc produced a non-XUASTC LDR compliant candidate - but we couldn't find this block's config! (2) Ignoring it.\n");
-						
-						blk_info.m_out_blocks.pop_back();
-
-						total_bad_candidates++;
-						continue;
-					}
-
-					pEnc_block_output->m_trial_mode_index = basisu::safe_cast_int16(tm_index);
-
-					if (enc_cfg.m_use_dct)
-					{
-						//const basist::astc_ldr_t::astc_block_grid_data* pGrid_data = basist::astc_ldr_t::find_astc_block_grid_data(block_width, block_height, new_log_block.m_grid_width, new_log_block.m_grid_height);
-
-						const uint32_t num_planes = (log_blk.m_dual_plane ? 2 : 1);
-
-						uint32_t total_empty_planes = 0;
-
-						for (uint32_t plane_index = 0; plane_index < num_planes; plane_index++)
-						{
-							basist::astc_ldr_t::dct_syms& syms = pEnc_block_output->m_packed_dct_plane_data[plane_index];
-
-							code_block_weights(grid_coder, enc_cfg.m_base_q, plane_index, log_blk, syms, dct_temp);
-
-							// ensure existing weights get blown away 
-							for (uint32_t i = 0; i < (uint32_t)(log_blk.m_grid_width * log_blk.m_grid_height); i++)
-								log_blk.m_weights[i * num_planes + plane_index] = 0;
-
-							bool dec_status = grid_coder.decode_block_weights(enc_cfg.m_base_q, plane_index, log_blk, nullptr, nullptr, dct_temp, &syms);
-
-							assert(dec_status);
-							if (!dec_status)
-							{
-								error_printf("grid_coder.decode_block_weights() failed!\n");
-								return false;
-							}
-
-							// check for all-zero AC's
-							if (syms.m_coeffs.size() == 1)
-							{
-								if ((1 + syms.m_coeffs[0].m_num_zeros) == (log_blk.m_grid_width * log_blk.m_grid_height))
-								{
-									total_empty_planes++;
-								}
-							}
-						}
-
-						if ((log_blk.m_num_partitions == 1) && (total_empty_planes == num_planes))
-						{
-							// entire block post-quantization is DC only (no non-zero AC), switch to void-extent
 							uint32_t sum_r = 0, sum_g = 0, sum_b = 0, sum_a = 0;
 							for (uint32_t i = 0; i < total_block_pixels; i++)
 							{
@@ -10403,101 +10705,552 @@ static bool ldr_astc_block_encode_image_astcenc(
 								sum_g += block_pixels[i].g;
 								sum_b += block_pixels[i].b;
 								sum_a += block_pixels[i].a;
+								min_a = minimum(min_a, block_pixels[i].a);
+								max_a = maximum(max_a, block_pixels[i].a);
+							}
+							const uint32_t half_px = total_block_pixels >> 1;
+							solid_r = (sum_r + half_px) / total_block_pixels;
+							solid_g = (sum_g + half_px) / total_block_pixels;
+							solid_b = (sum_b + half_px) / total_block_pixels;
+							solid_a = (sum_a + half_px) / total_block_pixels;
+							const color_rgba solid_rgba((uint8_t)solid_r, (uint8_t)solid_g, (uint8_t)solid_b, (uint8_t)solid_a);
+							for (uint32_t i = 0; i < total_block_pixels; i++)
+								solid_err += weighted_color_error(solid_rgba, block_pixels[i], enc_cfg.m_cem_enc_params);
+						}
+
+						astcg::block_encode_result res;
+						bool astcg_ok = astcg::compress_block(ep, block_pixels, res, &block_cands, &thread_scratch) && !block_cands.empty();
+
+						const uint32_t num_raw_cands = astcg_ok ? block_cands.size_u32() : 0u;
+						if (astcg_ok && watchdog_enabled && (num_raw_cands > req_max_cands))
+							astcg_ok = false;
+
+						const uint32_t num_eval_cands = astcg_ok
+							? (enc_cfg.m_use_dct ? num_raw_cands : minimum<uint32_t>(num_raw_cands, max_candidate_limit))
+							: 0u;
+
+						// Tier 1 pre-validation: validate all evaluated astcg candidates read-only before touching blk_info/DCT/decode.
+						uint64_t pre_dct_best_err = UINT64_MAX;
+						uint32_t pre_dct_best_idx = 0;
+						if (astcg_ok && watchdog_enabled)
+						{
+							for (uint32_t ci = 0; ci < num_eval_cands; ci++)
+							{
+								const bool check_dec = !enc_cfg.m_use_dct || (ci == 0u);
+								uint64_t cand_wsse = 0;
+								if (!is_valid_astcg_candidate(block_cands[ci], block_pixels,
+									block_width, block_height, total_block_pixels, enc_cfg, ep.m_decode_mode,
+									pPart_data_p2, pPart_data_p3, encoder_trial_modes,
+									max_wsse_bound, check_dec, cand_wsse))
+								{
+									astcg_ok = false;
+									break;
+								}
+								if (cand_wsse < pre_dct_best_err)
+								{
+									pre_dct_best_err = cand_wsse;
+									pre_dct_best_idx = ci;
+								}
+							}
+							// Under DCT, if an unsorted secondary candidate claimed lower WSSE than cand 0, decode-verify it too.
+							if (astcg_ok && enc_cfg.m_use_dct && (pre_dct_best_idx != 0u))
+							{
+								uint64_t verified_wsse = 0;
+								if (!is_valid_astcg_candidate(block_cands[pre_dct_best_idx], block_pixels,
+									block_width, block_height, total_block_pixels, enc_cfg, ep.m_decode_mode,
+									pPart_data_p2, pPart_data_p3, encoder_trial_modes,
+									max_wsse_bound, true, verified_wsse))
+								{
+									astcg_ok = false;
+								}
+								else
+								{
+									pre_dct_best_err = verified_wsse;
+								}
+							}
+						}
+
+						if (!astcg_ok && !watchdog_enabled)
+						{
+							fmt_error_printf("ldr_astc_block_encode_image_astcg: astcg::compress_block() failed at block {}x{}!\n", bx, by);
+							encoder_failed_flag.store(true);
+							return;
+						}
+
+						bool used_astcf = false;
+						bool write_from_work_buf = enc_cfg.m_use_dct;
+						uint32_t num_work_cands = 0;
+						uint64_t best_cand_err = UINT64_MAX;
+						uint32_t best_cand_index = 0;
+						astc_helpers::astc_block dct_best_phys;
+						clear_obj(dct_best_phys);
+						uint32_t dct_best_phys_src_idx = UINT32_MAX;
+
+						if (astcg_ok)
+						{
+							encode_block_output* pCand_buf = nullptr;
+							if (enc_cfg.m_use_dct)
+							{
+								if (work_out_blocks.size() < (size_t)num_raw_cands + 1u)
+								{
+									if (!work_out_blocks.try_resize((size_t)num_raw_cands + 1u))
+									{
+										fmt_error_printf("ldr_astc_block_encode_image_astcg: out of memory resizing DCT scratch at {}x{}!\n", bx, by);
+										encoder_failed_flag.store(true);
+										return;
+									}
+								}
+								pCand_buf = work_out_blocks.data();
+							}
+							else
+							{
+								if (!blk_info.m_out_blocks.try_resize(num_eval_cands))
+								{
+									fmt_error_printf("ldr_astc_block_encode_image_astcg: out of memory allocating block candidates at {}x{}!\n", bx, by);
+									encoder_failed_flag.store(true);
+									return;
+								}
+								pCand_buf = blk_info.m_out_blocks.data();
 							}
 
-							sum_r = (sum_r + (total_block_pixels >> 1)) / total_block_pixels;
-							sum_g = (sum_g + (total_block_pixels >> 1)) / total_block_pixels;
-							sum_b = (sum_b + (total_block_pixels >> 1)) / total_block_pixels;
-							sum_a = (sum_a + (total_block_pixels >> 1)) / total_block_pixels;
+							bool has_solid_cand = false;
 
-							astc_helpers::set_ldr_solid_block(log_blk, sum_r, sum_g, sum_b, sum_a);
+							for (uint32_t cand_index = 0; cand_index < num_eval_cands; cand_index++)
+							{
+								const astcg::block_candidate& bc = block_cands[cand_index];
 
-							pEnc_block_output->m_trial_mode_index = -1;
+								encode_block_output* pEnc_block_output = &pCand_buf[cand_index];
+								pEnc_block_output->clear();
+								pEnc_block_output->m_packed_dct_plane_data[0].clear();
+								pEnc_block_output->m_packed_dct_plane_data[1].clear();
+								pEnc_block_output->m_blur_id = BLUR_ID_ASTCG;
+
+								astc_helpers::log_astc_block& log_blk = pEnc_block_output->m_log_blk;
+								log_blk = bc.m_log_block;
+
+								int tm_index = bc.m_xuastc_tm_index;
+								assert(tm_index >= -1);
+								if (tm_index < -1)
+								{
+									if (watchdog_enabled) { astcg_ok = false; break; }
+									fmt_error_printf("ldr_astc_block_encode_image_astcg: invalid XUASTC trial mode index {} at {}x{}!\n", tm_index, bx, by);
+									encoder_failed_flag.store(true);
+									return;
+								}
+
+								if (tm_index == -1)
+									has_solid_cand = true;
+
+								if ((tm_index >= 0) && (enc_cfg.m_use_dct))
+								{
+									const uint32_t num_planes = (log_blk.m_dual_plane ? 2 : 1);
+									uint32_t total_empty_planes = 0;
+
+									for (uint32_t plane_index = 0; plane_index < num_planes; plane_index++)
+									{
+										basist::astc_ldr_t::dct_syms& syms = pEnc_block_output->m_packed_dct_plane_data[plane_index];
+
+										code_block_weights(grid_coder, enc_cfg.m_base_q, plane_index, log_blk, syms, dct_temp);
+
+										for (uint32_t i = 0; i < (uint32_t)(log_blk.m_grid_width * log_blk.m_grid_height); i++)
+											log_blk.m_weights[i * num_planes + plane_index] = 0;
+
+										bool dec_status = grid_coder.decode_block_weights(enc_cfg.m_base_q, plane_index, log_blk, dct_temp, syms);
+										if (!dec_status)
+										{
+											if (watchdog_enabled) { astcg_ok = false; break; }
+											assert(0);
+											error_printf("grid_coder.decode_block_weights() failed!\n");
+											encoder_failed_flag.store(true);
+											return;
+										}
+
+										if ((syms.m_coeffs.size() == 1) && ((1 + syms.m_coeffs[0].m_num_zeros) == (log_blk.m_grid_width * log_blk.m_grid_height)))
+											total_empty_planes++;
+									}
+									if (!astcg_ok)
+										break;
+
+									if ((log_blk.m_num_partitions == 1) && (total_empty_planes == num_planes))
+									{
+										astc_helpers::set_ldr_solid_block(log_blk, solid_r, solid_g, solid_b, solid_a);
+										pEnc_block_output->m_packed_dct_plane_data[0].clear();
+										pEnc_block_output->m_packed_dct_plane_data[1].clear();
+										tm_index = -1;
+										has_solid_cand = true;
+									}
+								} // if (enc_cfg.m_use_dct)
+
+								pEnc_block_output->m_trial_mode_index = basisu::safe_cast_int16(tm_index);
+
+								uint64_t total_err = 0;
+								if (enc_cfg.m_use_dct)
+								{
+									color_rgba dec_block_pixels[astc_helpers::MAX_BLOCK_PIXELS];
+									bool dec_status = astc_helpers::decode_block_xuastc_ldr(log_blk, dec_block_pixels, block_width, block_height, ep.m_decode_mode);
+									if (!dec_status)
+									{
+										if (watchdog_enabled) { astcg_ok = false; break; }
+										assert(0);
+										error_printf("decode_block_xuastc_ldr() failed!\n");
+										encoder_failed_flag.store(true);
+										return;
+									}
+
+									for (uint32_t i = 0; i < total_block_pixels; i++)
+										total_err += weighted_color_error(dec_block_pixels[i], block_pixels[i], enc_cfg.m_cem_enc_params);
+								}
+								else
+								{
+									assert(bc.m_wsse >= 0.0);
+									total_err = (uint64_t)std::llround(bc.m_wsse);
+#if BASISU_DEBUG_CHECKS
+									if (!watchdog_enabled)
+									{
+										color_rgba dec_block_pixels[astc_helpers::MAX_BLOCK_PIXELS];
+										bool dec_status = astc_helpers::decode_block_xuastc_ldr(log_blk, dec_block_pixels, block_width, block_height, ep.m_decode_mode);
+										assert(dec_status);
+										BASISU_NOTE_UNUSED(dec_status);
+										uint64_t check_err = 0;
+										for (uint32_t i = 0; i < total_block_pixels; i++)
+											check_err += weighted_color_error(dec_block_pixels[i], block_pixels[i], enc_cfg.m_cem_enc_params);
+										assert(check_err == total_err);
+										BASISU_NOTE_UNUSED(check_err);
+									}
+#endif
+								}
+
+								pEnc_block_output->m_sse = total_err;
+
+								if (total_err < best_cand_err)
+								{
+									best_cand_err = total_err;
+									best_cand_index = cand_index;
+								}
+							} // cand_index
+
+							num_work_cands = num_eval_cands;
+
+							// Under DCT, evaluate a rounded-mean void-extent solid candidate (if not already present)
+							// so heavily-quantized ringing blocks cannot lose to a solid color.
+							if (astcg_ok && enc_cfg.m_use_dct && (!has_solid_cand))
+							{
+								encode_block_output& solid_out = pCand_buf[num_work_cands];
+								solid_out.clear();
+								solid_out.m_packed_dct_plane_data[0].clear();
+								solid_out.m_packed_dct_plane_data[1].clear();
+								solid_out.m_blur_id = BLUR_ID_ASTCG;
+								astc_helpers::set_ldr_solid_block(solid_out.m_log_blk, solid_r, solid_g, solid_b, solid_a);
+								solid_out.m_trial_mode_index = -1;
+								solid_out.m_sse = solid_err;
+
+								if (solid_err <= best_cand_err)
+								{
+									const uint32_t solid_idx = num_work_cands++;
+									best_cand_err = solid_err;
+									best_cand_index = solid_idx;
+								}
+							}
+
+							// Under DCT, verify & cache the packed post-DCT winner AFTER the solid floor; punt to Tier 1 on failure.
+							if (astcg_ok && enc_cfg.m_use_dct && watchdog_enabled)
+							{
+								if (!astc_helpers::pack_astc_block(dct_best_phys, work_out_blocks[best_cand_index].m_log_blk))
+									astcg_ok = false;
+								else
+									dct_best_phys_src_idx = best_cand_index;
+							}
+						} // if (astcg_ok)
+
+						// Tier 1 fallback: astcg failed or produced an invalid block -> assert in Debug so tests catch astcg bugs,
+						// and replace with single-block astcf in Release.
+						if (!astcg_ok)
+						{
+							BASISU_ASSERT(0);
+							watchdog_tier1_blocks.fetch_add(1, std::memory_order_relaxed);
+							record_first_xy(bx, by);
+
+							num_work_cands = 0;
+							best_cand_err = UINT64_MAX;
+							best_cand_index = 0;
+							if (!append_astcf_block_candidates(astcf_ctx, astcf_thread_ctx, astcf_use_subsets, astcf_cands,
+								block_pixels, block_width, block_height, (uint32_t)block_dim_index, total_block_pixels,
+								solid_r, solid_g, solid_b, solid_a, enc_cfg, ep.m_decode_mode, grid_coder, dct_temp,
+								false, work_out_blocks, num_work_cands, best_cand_err, best_cand_index))
+							{
+								fmt_error_printf("ldr_astc_block_encode_image_astcg: astcf Tier-1 fallback failed at block {}x{}!\n", bx, by);
+								encoder_failed_flag.store(true);
+								return;
+							}
+							write_from_work_buf = true;
+							used_astcf = true;
 						}
-					}
-				}
+						// Tier 2 soft quality watchdog: valid astcg block, check if suspiciously poor -> merge astcf candidates.
+						else if (tier2_enabled)
+						{
+							const bool trip_2a = (pre_dct_best_err > solid_err);
+							bool trip_2b = false;
+							bool trip_2c = false;
+							if (!trip_2a && (pre_dct_best_err > 0ULL))
+							{
+								const bool vary_a = (min_a != max_a);
+								if (pre_dct_best_err >= (vary_a ? tier2c_wsse_rgba : tier2c_wsse_rgb))
+								{
+									trip_2c = true;
+								}
+								else if (tier2b_enabled &&
+									(pre_dct_best_err >= (vary_a ? tier2b_wsse_rgba : tier2b_wsse_rgb)) &&
+									((double)pre_dct_best_err > tier2b_alpha * (double)solid_err))
+								{
+									trip_2b = true;
+								}
+							}
 
-				uint64_t total_err = 0;
+							if (trip_2a || trip_2b || trip_2c)
+							{
+								const uint32_t saved_num_cands = num_work_cands;
+								const uint64_t saved_best_err = best_cand_err;
+								const uint32_t saved_best_idx = best_cand_index;
 
-				{
-					color_rgba dec_block_pixels[astc_ldr::ASTC_LDR_MAX_BLOCK_PIXELS];
+								// In non-DCT mode, stage astcg's valid candidates into work_out_blocks before appending astcf.
+								bool tier2_ok = true;
+								if (!write_from_work_buf)
+								{
+									if (work_out_blocks.size() < saved_num_cands)
+										tier2_ok = work_out_blocks.try_resize(saved_num_cands);
+									for (uint32_t i = 0; tier2_ok && (i < saved_num_cands); i++)
+										tier2_ok = try_copy_encode_block_output(work_out_blocks[i], blk_info.m_out_blocks[i]);
+								}
 
-					bool dec_status = astc_helpers::decode_block_xuastc_ldr(log_blk, dec_block_pixels, block_width, block_height,
-						enc_cfg.m_cem_enc_params.m_decode_mode_srgb ? astc_helpers::cDecodeModeSRGB8 : astc_helpers::cDecodeModeLDR8);
+								if (tier2_ok)
+								{
+									tier2_ok = append_astcf_block_candidates(astcf_ctx, astcf_thread_ctx, astcf_use_subsets, astcf_cands,
+										block_pixels, block_width, block_height, (uint32_t)block_dim_index, total_block_pixels,
+										solid_r, solid_g, solid_b, solid_a, enc_cfg, ep.m_decode_mode, grid_coder, dct_temp,
+										true, work_out_blocks, num_work_cands, best_cand_err, best_cand_index);
+								}
 
-					if (!dec_status)
-					{
-						// Shouldn't ever happen
-						assert(0);
-						return false;
-					}
-										
-					for (uint32_t i = 0; i < total_block_pixels; i++)
-						total_err += weighted_color_error(dec_block_pixels[i], block_pixels[i], enc_cfg.m_cem_enc_params);
+								if (tier2_ok && (max_candidate_limit > 1u) &&
+									(sorted_indices.capacity() < num_work_cands) && !sorted_indices.try_reserve(num_work_cands))
+									tier2_ok = false;
 
-					pEnc_block_output->m_sse = total_err;
-				}
+								if (tier2_ok)
+								{
+									watchdog_tier2_probes.fetch_add(1, std::memory_order_relaxed);
+									if (trip_2a)
+										watchdog_tier2a_blocks.fetch_add(1, std::memory_order_relaxed);
+									else if (trip_2c)
+										watchdog_tier2c_blocks.fetch_add(1, std::memory_order_relaxed);
+									record_first_xy(bx, by);
+									write_from_work_buf = true;
+									used_astcf = true;
+									if (best_cand_err < saved_best_err)
+										watchdog_tier2_wins.fetch_add(1, std::memory_order_relaxed);
+								}
+								else
+								{
+									// Gracefully keep astcg's already-validated candidates on Tier-2 OOM/failure.
+									num_work_cands = saved_num_cands;
+									best_cand_err = saved_best_err;
+									best_cand_index = saved_best_idx;
+								}
+							}
+						}
 
-				if (total_err < best_sse)
-				{
-					best_sse = total_err;
-					best_cand_index = cur_out_block_index;
-				}
-												
-			} // cand_index
+						uint32_t final_winner_src_idx = best_cand_index;
+						if (write_from_work_buf)
+						{
+							const encode_block_output* pSrc = work_out_blocks.data();
+							assert(num_work_cands >= 1u);
 
-			if (!blk_info.m_out_blocks.size())
-			{
-				//assert(0);
-				error_printf("Couldn't find any compliant astcenc candidates at block {}x{}\n", bx, by);
-				return false;
-			}
+							if ((max_candidate_limit == 1u) || (num_work_cands == 1u))
+							{
+								if (!blk_info.m_out_blocks.try_resize(1u))
+								{
+									fmt_error_printf("ldr_astc_block_encode_image_astcg: out of memory allocating output candidates at {}x{}!\n", bx, by);
+									encoder_failed_flag.store(true);
+									return;
+								}
 
-			astc_helpers::astc_block* pFinal_packed_block = &enc_out.m_packed_phys_blocks(bx, by);
+								// Prefer a tied solid void-extent block (matches the multi-candidate sort comparator).
+								if ((num_work_cands > 1u) && (pSrc[best_cand_index].m_trial_mode_index >= 0))
+								{
+									for (uint32_t i = 0; i < num_work_cands; i++)
+									{
+										if ((pSrc[i].m_sse == best_cand_err) && (pSrc[i].m_trial_mode_index < 0))
+										{
+											best_cand_index = i;
+											break;
+										}
+									}
+								}
+								final_winner_src_idx = best_cand_index;
+								if (!try_copy_encode_block_output(blk_info.m_out_blocks[0], pSrc[best_cand_index]))
+								{
+									fmt_error_printf("ldr_astc_block_encode_image_astcg: out of memory copying output candidate at {}x{}!\n", bx, by);
+									encoder_failed_flag.store(true);
+									return;
+								}
+								best_cand_index = 0;
+							}
+							else
+							{
+								const uint64_t check_wsse = pSrc[best_cand_index].m_sse;
+								BASISU_NOTE_UNUSED(check_wsse);
 
-			bool pack_status = astc_helpers::pack_astc_block(*pFinal_packed_block, blk_info.m_out_blocks[best_cand_index].m_log_blk);
-			if (!pack_status)
-			{
-				//assert(0);
-				error_printf("Failed packing final physical ASTC block at {}x{}\n", bx, by);
-				return false;
-			}
+								if (!sorted_indices.try_resize(num_work_cands))
+								{
+									fmt_error_printf("ldr_astc_block_encode_image_astcg: out of memory resizing sort indices at {}x{}!\n", bx, by);
+									encoder_failed_flag.store(true);
+									return;
+								}
+								for (uint32_t i = 0; i < num_work_cands; i++)
+									sorted_indices[i] = i;
 
-			blk_info.m_packed_out_block_index = best_cand_index;
+								basisu::sort(sorted_indices.begin(), sorted_indices.end(),
+									[pSrc](const uint32_t a, const uint32_t b)
+									{
+										const uint64_t ea = pSrc[a].m_sse;
+										const uint64_t eb = pSrc[b].m_sse;
+										if (ea != eb)
+											return ea < eb;
+										const bool sa = (pSrc[a].m_trial_mode_index < 0);
+										const bool sb = (pSrc[b].m_trial_mode_index < 0);
+										if (sa != sb)
+											return sa;
+										return a < b;
+									}
+								);
 
-			const uint64_t check_wsse = blk_info.m_out_blocks[best_cand_index].m_sse;
-			BASISU_NOTE_UNUSED(check_wsse);
+								// Deduplicate in-place in sorted order so we keep up to max_candidate_limit
+								// distinct lowest-m_sse candidates without extra heap allocations.
+								uint32_t unique_count = 0;
+								for (uint32_t i = 0; (i < num_work_cands) && (unique_count < max_candidate_limit); i++)
+								{
+									const uint32_t idx = sorted_indices[i];
+									bool is_dup = false;
+									for (uint32_t j = 0; j < unique_count; j++)
+									{
+										if (encode_block_outputs_equal(pSrc[idx], pSrc[sorted_indices[j]]))
+										{
+											is_dup = true;
+											break;
+										}
+									}
+									if (!is_dup)
+										sorted_indices[unique_count++] = idx;
+								}
+								assert(unique_count >= 1u);
 
-			enforce_max_candidate_limit(blk_info, max_candidate_limit);
-			
-			best_cand_index = blk_info.m_packed_out_block_index; // may have changed
+								if (!blk_info.m_out_blocks.try_resize(unique_count))
+								{
+									fmt_error_printf("ldr_astc_block_encode_image_astcg: out of memory allocating output candidates at {}x{}!\n", bx, by);
+									encoder_failed_flag.store(true);
+									return;
+								}
 
-			assert(check_wsse == blk_info.m_out_blocks[best_cand_index].m_sse);
-						
-		} // bx
+								final_winner_src_idx = sorted_indices[0];
+								for (uint32_t i = 0; i < unique_count; i++)
+								{
+									if (!try_copy_encode_block_output(blk_info.m_out_blocks[i], pSrc[sorted_indices[i]]))
+									{
+										fmt_error_printf("ldr_astc_block_encode_image_astcg: out of memory copying output candidate at {}x{}!\n", bx, by);
+										encoder_failed_flag.store(true);
+										return;
+									}
+								}
+								best_cand_index = 0;
+								assert(check_wsse == blk_info.m_out_blocks[best_cand_index].m_sse);
+							}
+						}
 
-	} // by
+						blk_info.m_packed_out_block_index = best_cand_index;
+#if BASISU_DEBUG_CHECKS
+						debug_verify_block_candidates(blk_info, max_candidate_limit);
+#endif
 
-	if (total_bad_candidates)
-		fmt_printf("WARNING: ldr_astc_block_encode_image_astcenc ignored {} invalid (non-XUASTC) candidates.\n", total_bad_candidates);
+						if (!write_from_work_buf)
+						{
+							enc_out.m_packed_phys_blocks(bx, by) = block_cands[best_cand_index].m_phys_block;
+						}
+						else if (enc_cfg.m_use_dct && !used_astcf && (final_winner_src_idx == dct_best_phys_src_idx))
+						{
+							enc_out.m_packed_phys_blocks(bx, by) = dct_best_phys;
+						}
+						else
+						{
+							const astc_helpers::log_astc_block& best_log_blk = blk_info.m_out_blocks[best_cand_index].m_log_blk;
+							bool pack_status = astc_helpers::pack_astc_block(enc_out.m_packed_phys_blocks(bx, by), best_log_blk);
+							if (!pack_status)
+							{
+								assert(0);
+								fmt_error_printf("Failed packing final physical ASTC block at {}x{}\n", bx, by);
+								encoder_failed_flag.store(true);
+								return;
+							}
+						}
+					} // bx
+				} // for ( ; ; )
+			} // lambda function
+		);
+	} // job_index
+
+	job_pool.wait_for_all();
+
+	const uint32_t total_blks = num_blocks_x * num_blocks_y;
+	const uint32_t num_t1 = watchdog_tier1_blocks.load();
+	const uint32_t num_t2p = watchdog_tier2_probes.load();
+	if (num_t1 || (num_t2p && global_cfg.m_status_output))
+	{
+		const uint32_t num_t2a = watchdog_tier2a_blocks.load();
+		const uint32_t num_t2c = watchdog_tier2c_blocks.load();
+		const uint32_t num_t2w = watchdog_tier2_wins.load();
+		const uint64_t first_xy = watchdog_first_xy.load();
+		const uint32_t fbx = (uint32_t)(first_xy & 0xFFFFFFFFULL);
+		const uint32_t fby = (uint32_t)(first_xy >> 32);
+		if (num_t1)
+		{
+			fmt_warning_printf(
+				"[astcg-watchdog] astcf invoked on {}/{} blocks ({}x{}, effort={}, dct={}): "
+				"tier1_invalid={}, tier2_probes={} (worse_than_solid={}, low_psnr={}, astcf_wins={}), first=({},{})\n",
+				num_t1 + num_t2p, total_blks, block_width, block_height, ep.m_effort, (uint32_t)enc_cfg.m_use_dct,
+				num_t1, num_t2p, num_t2a, num_t2c, num_t2w, fbx, fby);
+		}
+		else
+		{
+			fmt_printf(
+				"Note: [astcg-watchdog] astcf invoked on {}/{} blocks ({}x{}, effort={}, dct={}): "
+				"tier1_invalid={}, tier2_probes={} (worse_than_solid={}, low_psnr={}, astcf_wins={}), first=({},{})\n",
+				num_t1 + num_t2p, total_blks, block_width, block_height, ep.m_effort, (uint32_t)enc_cfg.m_use_dct,
+				num_t1, num_t2p, num_t2a, num_t2c, num_t2w, fbx, fby);
+		}
+	}
+#if 0
+	else if (!num_t2p && watchdog_enabled && global_cfg.m_status_output)
+	{
+		fmt_printf(
+			"[astcg-watchdog] OK: 0/{} blocks tripped ({}x{}, effort={}, dct={})\n",
+			total_blks, block_width, block_height, ep.m_effort, (uint32_t)enc_cfg.m_use_dct);
+	}
+#endif
+
+	if (enc_cfg.m_debug_output)
+		fmt_debug_printf("Total astcg time: {} seconds\n", itm.get_elapsed_secs());
+
+	if (encoder_failed_flag)
+	{
+		fmt_error_printf("ldr_astc_block_encode_image_astcg: Main compressor block loop failed!\n");
+		return false;
+	}
 
 	if (enc_cfg.m_debug_output)
 	{
 		display_candidate_statistics(enc_out);
-
-		fmt_debug_printf("Total candidates: {}, Avg candidates per block: {}, Min candidates: {}, Max candidates: {}\n",
-			total_candidates, (float)total_candidates / (float)total_blocks, min_candidates, max_candidates);
-
-		if (total_suboptimal_cem_encodings)
-			fmt_debug_printf("Total blocks using suboptimal CEM encodings: {}\n", total_suboptimal_cem_encodings);
-
-		if (enc_cfg.m_debug_output)
-			fmt_debug_printf("ldr_astc_block_encode_image_astcenc: done\n");
+		fmt_debug_printf("ldr_astc_block_encode_image_astcg: OK\n");
 	}
 
 	return true;
 }
-#endif // BASISU_SUPPORT_ASTCENC
 
 // -1 for solid, -2 for error, >= 0 if found
 static int find_tm_index(uint32_t block_width, uint32_t block_height, uint32_t block_size_index, const astc_helpers::log_astc_block &log_blk)
@@ -10564,6 +11317,8 @@ static bool ldr_astc_block_encode_image_astcf(
 	if (enc_cfg.m_debug_output)
 		fmt_debug_printf("ldr_astc_block_encode_image_astcf:\n");
 
+	max_candidate_limit = maximum<uint32_t>(1u, max_candidate_limit);
+
 	const uint32_t block_width = enc_cfg.m_block_width, block_height = enc_cfg.m_block_height;
 
 	const int block_dim_index = astc_helpers::find_astc_block_size_index(block_width, block_height);
@@ -10607,68 +11362,17 @@ static bool ldr_astc_block_encode_image_astcf(
 	memset(packed_blocks.get_ptr(), 0, packed_blocks.size_in_bytes());
 
 	enc_out.m_image_block_info.resize(0, 0);
-	enc_out.m_image_block_info.resize(num_blocks_x, num_blocks_y);
+	// try_resize: a valid but very large image can exceed the address space (32-bit) - fail cleanly instead of aborting.
+	if (!enc_out.m_image_block_info.try_resize(num_blocks_x, num_blocks_y))
+	{
+		fmt_error_printf("ldr_astc_block_encode_image_astcf: out of memory allocating the per-block info ({}x{} blocks)\n", num_blocks_x, num_blocks_y);
+		return false;
+	}
 		
-	uint32_t max_subsets = 1;
 	bool use_subsets = false;
-	float var_thresh_2subsets = squaref(6.0f);
-	float var_thresh_3subsets = squaref(6.0f);
-	uint32_t num_subset_carriers = 1, num_subset_pats = 1;
-	uint32_t dot_thresh_fract_index_2subsets = 0;
-		
-	bool weight_polishing = (global_cfg.m_effort_level >= 2);
 	uint32_t num_candidates = 1;
+	bool weight_polishing = false;
 
-	const float feffort_level = global_cfg.m_effort_level * (1.0f / 10.0f);
-
-#if 0
-	if (block_width * block_height <= 25)
-	{ 
-		// tiny blocks make the DCT related candidate eval quite slow
-		if (has_alpha)
-			num_candidates = clamp<int>((int)std::round(lerp(8.0f, 24.0f, feffort_level)), 1, 64);
-		else
-			num_candidates = clamp<int>((int)std::round(lerp(1.0f, 16.0f, feffort_level)), 1, 64);
-	}
-	else
-#endif
-	{
-		if (has_alpha)
-			num_candidates = clamp<int>((int)std::round(lerp(16.0f, 48.0f, feffort_level)), 1, 64);
-		else
-			num_candidates = clamp<int>((int)std::round(lerp(1.0f, 48.0f, feffort_level)), 1, 64);
-	}
-
-	if (global_cfg.m_effort_level)
-	{
-		if (block_width * block_height <= 25)
-		{
-			num_subset_carriers = clamp<int>((int)std::round(lerp(1.0f, 2.0f, feffort_level)), 1, 3);
-			num_subset_pats = clamp<int>((int)std::round(lerp(1.0f, 6.0f, feffort_level)), 1, 16);
-		}
-		else
-		{
-			num_subset_carriers = clamp<int>((int)std::round(lerp(1.0f, 3.0f, feffort_level)), 1, 3);
-			num_subset_pats = clamp<int>((int)std::round(lerp(1.0f, 16.0f, feffort_level)), 1, 16);
-		}
-		
-		if (global_cfg.m_effort_level == 8)
-			dot_thresh_fract_index_2subsets = 1;
-		else if (global_cfg.m_effort_level == 9)
-			dot_thresh_fract_index_2subsets = 2;
-		else if (global_cfg.m_effort_level == 10)
-			dot_thresh_fract_index_2subsets = 3;
-
-		use_subsets = (num_subset_carriers > 0) && (num_subset_pats > 0);
-		if (use_subsets)
-		{
-			max_subsets = (global_cfg.m_effort_level > 1) ? 3 : 2;
-		}
-	}
-
-	if (global_cfg.m_force_disable_subsets)
-		use_subsets = false;
-				
 	basist::astc_ldr_t::grid_weight_dct grid_coder;
 	if (enc_cfg.m_use_dct)
 		grid_coder.init(block_width, block_height);
@@ -10682,37 +11386,11 @@ static bool ldr_astc_block_encode_image_astcf(
 
 	std::atomic<bool> encoder_failed_flag;
 	encoder_failed_flag.store(false);
-		
+
 	astc_ldrf::subset_enc_context ctx;
-	
-	bool status = astc_ldrf::init_single_subset_context(
-		ctx,
-		block_width, block_height,
-		enc_cfg.m_cem_enc_params.m_decode_mode_srgb ? astc_helpers::decode_mode::cDecodeModeSRGB8 : astc_helpers::decode_mode::cDecodeModeLDR8,
-		enc_cfg.m_cem_enc_params.m_comp_weights,
-		num_candidates, 2, global_cfg.m_force_disable_rgb_dual_plane, has_alpha, weight_polishing);
-
-	if (global_cfg.m_effort_level <= 2)
-	{
-		// faster/weaker subset encoding
-		ctx.m_use_method2 = false;
-	}
-
-	if (global_cfg.m_effort_level <= 6)
-	{
-		// both very rarely worth the effort
-		ctx.m_higher_effort_bc = false;
-		ctx.m_try_base_ofs = false;
-	}
-
-	if ((status) && (use_subsets))
-	{
-		status = astc_ldrf::init_multi_subset_context(ctx, max_subsets, num_subset_carriers, num_subset_pats, 
-			var_thresh_2subsets, dot_thresh_fract_index_2subsets, var_thresh_3subsets, 
-			pPart_data_p2, pPart_data_p3);
-	}
-
-	if (!status)
+	if (!init_astcf_enc_context(ctx, block_width, block_height, has_alpha, global_cfg.m_effort_level,
+		enc_cfg, global_cfg, pPart_data_p2, pPart_data_p3,
+		use_subsets, num_candidates, weight_polishing))
 	{
 		fmt_error_printf("astc_ldrf::init_single_subset_context() failed!\n");
 		return false;
@@ -10721,8 +11399,8 @@ static bool ldr_astc_block_encode_image_astcf(
 	if (enc_cfg.m_debug_output)
 	{
 		fmt_debug_printf("num_candidates: {}, use subsets: {}, num_2subset_carriers: {}, num_2subset_pats: {}, 2 subsets threshold var: {}, dot_thresh_fract_index: {}, 3 subsets threshold var: {}, use subsets method1: {}, use subsets method2: {}, higher effort BC: {}, try base ofs: {}, max subsets: {}:\n",
-			num_candidates, use_subsets, num_subset_carriers, num_subset_pats, 
-			var_thresh_2subsets, dot_thresh_fract_index_2subsets, var_thresh_3subsets,
+			num_candidates, use_subsets, ctx.m_num_carrier_candidates, ctx.m_num_pattern_candidates,
+			ctx.m_two_subset_var_thresh, ctx.m_two_subset_dot_thresh_fract_index, ctx.m_three_subset_var_thresh,
 			ctx.m_use_method1, ctx.m_use_method2, ctx.m_higher_effort_bc, ctx.m_try_base_ofs, ctx.m_max_subsets);
 	}
 					
@@ -10814,7 +11492,7 @@ static bool ldr_astc_block_encode_image_astcf(
 								encoder_failed_flag.store(true);
 								return;
 							}
-														
+
 							if ((tm_index >= 0) && (enc_cfg.m_use_dct))
 							{
 								const uint32_t num_planes = (log_blk.m_dual_plane ? 2 : 1);
@@ -10831,7 +11509,7 @@ static bool ldr_astc_block_encode_image_astcf(
 									for (uint32_t i = 0; i < (uint32_t)(log_blk.m_grid_width * log_blk.m_grid_height); i++)
 										log_blk.m_weights[i * num_planes + plane_index] = 0;
 
-									bool dec_status = grid_coder.decode_block_weights(enc_cfg.m_base_q, plane_index, log_blk, nullptr, nullptr, dct_temp, &syms);
+									bool dec_status = grid_coder.decode_block_weights(enc_cfg.m_base_q, plane_index, log_blk, dct_temp, syms);
 
 									assert(dec_status);
 									if (!dec_status)
@@ -10870,6 +11548,8 @@ static bool ldr_astc_block_encode_image_astcf(
 									sum_a = (sum_a + round) / total_block_pixels;
 
 									astc_helpers::set_ldr_solid_block(log_blk, sum_r, sum_g, sum_b, sum_a);
+									pEnc_block_output->m_packed_dct_plane_data[0].clear();
+									pEnc_block_output->m_packed_dct_plane_data[1].clear();
 
 									tm_index = -1;
 								}
@@ -10912,37 +11592,16 @@ static bool ldr_astc_block_encode_image_astcf(
 														
 						} // cand_index
 
-						if (blk_info.m_out_blocks.size() > max_candidate_limit)
 						{
 							const uint64_t check_wsse = blk_info.m_out_blocks[best_cand_index].m_sse;
 							BASISU_NOTE_UNUSED(check_wsse);
 
-							// There were just too many candidates returned - we'll risk running out of RAM in WASM. So sort them and just keep the top X.
-							sorted_indices.resize(blk_info.m_out_blocks.size_u32());
+							enforce_max_candidate_limit(blk_info, max_candidate_limit, &sorted_indices);
+							best_cand_index = blk_info.m_packed_out_block_index;
 
-							for (uint32_t i = 0; i < sorted_indices.size(); i++)
-								sorted_indices[i] = i;
-
-							std::sort(sorted_indices.begin(), sorted_indices.end(),
-								[&blk_info](const uint32_t a, const uint32_t b) 
-								{
-									if (blk_info.m_out_blocks[a].m_sse < blk_info.m_out_blocks[b].m_sse)
-										return true;
-									return false;
-								}
-							);
-
-							basisu::vector<encode_block_output> shrunk_out_blocks(max_candidate_limit);
-							for (uint32_t i = 0; i < max_candidate_limit; i++)
-								shrunk_out_blocks[i] = blk_info.m_out_blocks[sorted_indices[i]];
-
-							blk_info.m_out_blocks.swap(shrunk_out_blocks);
-							best_cand_index = 0;
-																												
+							assert(best_cand_index == 0);
 							assert(check_wsse == blk_info.m_out_blocks[best_cand_index].m_sse);
 						}
-
-						blk_info.m_packed_out_block_index = best_cand_index;
 
 						const astc_helpers::log_astc_block& best_log_blk = blk_info.m_out_blocks[best_cand_index].m_log_blk;
 
@@ -11707,8 +12366,531 @@ static void configure_encoder_effort_level(int level, ldr_astc_block_encode_imag
 	}
 }
 
+// Debug output: xuastc_ldr_self_validate()'s success line.
+static void xuastc_ldr_print_self_validate_ok(uint32_t num_blocks, double ms)
+{
+	fmt_debug_printf("XUASTC LDR self-validation: decode round-trip OK ({} blocks, {3.3} ms)\n", num_blocks, ms);
+}
+
+// Self-validation (astc_ldr_encode_config::m_self_validate, ON by default like XUBC7; cheap, ~0.25-1.3% of encode time, about twice that for striped levels): decode block rows
+// [first_block_row, first_block_row + num_block_rows) of the XUASTC LDR data we just produced through the transcoder's row-range decoder, and verify the level
+// header round-trips (dimensions, sRGB, has_alpha, DCT q) and EVERY decoded block is the block the encoder coded (coded_blocks).
+// (0, UINT32_MAX) decodes the whole level through the transcoder's public entry xuastc_ldr_decompress_image() instead, the one that also accepts a
+// striped container. The init callback must be called exactly once.
+// Blocks are compared packed, as 16-byte physical ASTC blocks, not as raw log_astc_block bytes: packing reads only the fields the format carries (the full
+// ZStd decoder only partly clears its logical blocks, and a solid block only uses m_solid_color), and it also validates each logical block.
+// Decoded blocks must arrive exactly once each, in raster order. The callbacks' stripe params are checked too: every callback must get the expected
+// num_stripes, and a row range's blocks the expected stripe_index (a whole striped level's blocks only need stripe_index < num_stripes).
+// pStripe_side (a stripe of a striped hybrid or full ZStd level, stripe_syntax 4 or 5): pComp_data is the stripe's primary section (hybrid: the bare arith
+// section, full ZStd: the raw_bits section) and pStripe_side its 9 or 19 raw side streams (exactly what the transcoder's stripe sees after decompressing the
+// level's side sections); it's decoded through xuastc_ldr_decompress_hybrid_stripe_rows() or xuastc_ldr_decompress_zstd_stripe_rows().
+// Mirrors XUBC7's self-validation (xbc7::pack_options::m_self_validate): a failure fails the encode. Nothing is modified.
+static bool xuastc_ldr_self_validate(
+	const uint8_t* pComp_data, size_t comp_data_size,
+	uint32_t width, uint32_t height,
+	bool srgb_decode_profile, bool has_alpha, int int_q, // the level header the encoder wrote (int_q = 0 if DCT is off)
+	const vector2D<astc_helpers::log_astc_block>& coded_blocks,
+	uint32_t first_block_row, uint32_t num_block_rows,
+	uint32_t stripe_index, uint32_t num_stripes, // a row range: its stripe; a whole level: 0 and the level's number of stripes (1 = not striped, or a 1-stripe container)
+	uint32_t stripe_flags, // a row range: its container's flags (XUASTC_LDR_STRIPES_FLAG_*, 0 for a legacy blob); a whole level: 0 (a container carries its own)
+	const astc_ldr_encode_config& global_cfg,
+	const uint8_vec* pStripe_side = nullptr, // a striped hybrid or full ZStd level's stripe: its raw side streams, in container side section order (see above)
+	uint32_t stripe_syntax = basist::astc_ldr_t::XUASTC_LDR_STRIPED_HYBRID_SYNTAX, // with pStripe_side: its container's syntax (4: 9 side streams, 5: 19)
+	double* pOK_ms = nullptr) // non-null: on success don't print the OK line, store its time here (the caller prints it, see xuastc_ldr_print_self_validate_ok())
+{
+	interval_timer tm;
+	tm.start();
+
+	const uint32_t num_blocks_x = coded_blocks.get_width(), num_blocks_y = coded_blocks.get_height();
+
+	if ((!comp_data_size) || (first_block_row >= num_blocks_y) || (!num_block_rows))
+	{
+		fmt_error_printf("XUASTC LDR self-validation: SELF-VALIDATION FAILED -- invalid arguments\n");
+		return false;
+	}
+
+	const uint32_t end_block_row = (num_block_rows >= (num_blocks_y - first_block_row)) ? num_blocks_y : (first_block_row + num_block_rows);
+
+	struct verify_ctx
+	{
+		const vector2D<astc_helpers::log_astc_block>* m_pRef;
+		uint32_t m_expected_nbx, m_expected_nby, m_expected_bw, m_expected_bh;
+		bool m_expected_srgb, m_expected_has_alpha;
+		float m_expected_dct_q;
+		uint32_t m_next_block_index, m_end_block_index; // raster order
+		bool m_dims_ok, m_header_ok;
+		bool m_blocks_ok;
+		bool m_out_of_order, m_coded_pack_failed, m_decoded_pack_failed; // why m_blocks_ok is false (else: the packed blocks differ)
+		uint32_t m_bad_bx, m_bad_by;
+		uint32_t m_init_calls;
+		uint32_t m_expected_stripe_index, m_expected_num_stripes;
+		bool m_whole_level; // only range check the blocks' stripe_index
+		bool m_stripes_ok;
+	} vctx;
+	vctx.m_pRef = &coded_blocks;
+	vctx.m_expected_nbx = num_blocks_x;
+	vctx.m_expected_nby = num_blocks_y;
+	vctx.m_expected_bw = global_cfg.m_astc_block_width;
+	vctx.m_expected_bh = global_cfg.m_astc_block_height;
+	vctx.m_expected_srgb = srgb_decode_profile;
+	vctx.m_expected_has_alpha = has_alpha;
+	vctx.m_expected_dct_q = (float)int_q / 2.0f; // same expression as the decoders (exact: int_q is an integer in [0,200])
+	vctx.m_next_block_index = first_block_row * num_blocks_x;
+	vctx.m_end_block_index = end_block_row * num_blocks_x;
+	vctx.m_dims_ok = true;
+	vctx.m_header_ok = true;
+	vctx.m_blocks_ok = true;
+	vctx.m_out_of_order = false;
+	vctx.m_coded_pack_failed = false;
+	vctx.m_decoded_pack_failed = false;
+	vctx.m_bad_bx = 0;
+	vctx.m_bad_by = 0;
+	vctx.m_init_calls = 0;
+	vctx.m_expected_stripe_index = stripe_index;
+	vctx.m_expected_num_stripes = num_stripes;
+	vctx.m_whole_level = false; // set below
+	vctx.m_stripes_ok = true;
+
+	auto verify_init_cb = [](uint32_t nbx, uint32_t nby, uint32_t bw, uint32_t bh, bool srgb, float dct_q, bool alpha, uint32_t total_stripes, void* pData) -> bool
+	{
+		verify_ctx& c = *(verify_ctx*)pData;
+		c.m_init_calls++;
+		if (total_stripes != c.m_expected_num_stripes)
+		{
+			c.m_stripes_ok = false;
+			return false; // abort decode: the stripe count disagrees with what we encoded
+		}
+		if ((nbx != c.m_expected_nbx) || (nby != c.m_expected_nby) || (bw != c.m_expected_bw) || (bh != c.m_expected_bh))
+		{
+			c.m_dims_ok = false;
+			return false; // abort decode: dimensions disagree with what we encoded
+		}
+		if ((srgb != c.m_expected_srgb) || (alpha != c.m_expected_has_alpha) || (dct_q != c.m_expected_dct_q))
+		{
+			c.m_header_ok = false;
+			return false; // abort decode: the level header disagrees with what we encoded
+		}
+		return true;
+	};
+
+	auto verify_block_cb = [](uint32_t bx, uint32_t by, const astc_helpers::log_astc_block& decoded_blk, uint32_t blk_stripe_index, uint32_t total_stripes, void* pData) -> bool
+	{
+		verify_ctx& c = *(verify_ctx*)pData;
+
+		if ((total_stripes != c.m_expected_num_stripes) || (blk_stripe_index >= total_stripes) || ((!c.m_whole_level) && (blk_stripe_index != c.m_expected_stripe_index)))
+		{
+			c.m_stripes_ok = false;
+			c.m_bad_bx = bx;
+			c.m_bad_by = by;
+			return false; // abort decode: wrong stripe params
+		}
+
+		// Must be the next block in raster order (this also bounds bx/by before coded_blocks is read)
+		if ((c.m_next_block_index >= c.m_end_block_index) || (bx != (c.m_next_block_index % c.m_expected_nbx)) || (by != (c.m_next_block_index / c.m_expected_nbx)))
+		{
+			c.m_blocks_ok = false;
+			c.m_out_of_order = true;
+			c.m_bad_bx = bx;
+			c.m_bad_by = by;
+			return false; // abort decode: unexpected block
+		}
+
+		// All built-in block encoders (basisu, astcf, astcg) emit canonical partition IDs, so packed blocks round-trip identically.
+		astc_helpers::astc_block coded_phys_blk, decoded_phys_blk;
+		const bool coded_pack_status = astc_helpers::pack_astc_block(coded_phys_blk, (*c.m_pRef)(bx, by));
+		const bool decoded_pack_status = astc_helpers::pack_astc_block(decoded_phys_blk, decoded_blk);
+
+		if ((!coded_pack_status) || (!decoded_pack_status) || (memcmp(&coded_phys_blk, &decoded_phys_blk, sizeof(astc_helpers::astc_block)) != 0))
+		{
+			c.m_blocks_ok = false;
+			c.m_coded_pack_failed = !coded_pack_status;
+			c.m_decoded_pack_failed = !decoded_pack_status;
+			c.m_bad_bx = bx;
+			c.m_bad_by = by;
+			return false; // abort decode: a block did not round-trip
+		}
+
+		c.m_next_block_index++;
+		return true;
+	};
+
+	uint32_t dec_block_width = 0, dec_block_height = 0, dec_width = 0, dec_height = 0;
+	bool dec_has_alpha = false, dec_srgb = false;
+
+	// The whole level goes through the public entry (legacy blob or striped container), a row range through the row-range decoder (a striped hybrid or
+	// full ZStd level's stripe through the hybrid or full ZStd stripe entry).
+	const bool whole_level = (!first_block_row) && (num_block_rows == UINT32_MAX) && (!pStripe_side);
+	vctx.m_whole_level = whole_level;
+
+	const bool zstd_stripe = (pStripe_side != nullptr) && (stripe_syntax == basist::astc_ldr_t::XUASTC_LDR_STRIPED_ZSTD_SYNTAX);
+	const uint32_t num_side = pStripe_side ? (zstd_stripe ? basist::astc_ldr_t::XUASTC_LDR_FULL_ZSTD_NUM_SIDE_SECTIONS : basist::astc_ldr_t::XUASTC_LDR_HYBRID_NUM_SIDE_SECTIONS) : 0;
+	const uint8_t* side_data[basist::astc_ldr_t::XUASTC_LDR_STRIPED_MAX_SIDE_SECTIONS];
+	size_t side_len[basist::astc_ldr_t::XUASTC_LDR_STRIPED_MAX_SIDE_SECTIONS];
+	for (uint32_t k = 0; k < basist::astc_ldr_t::XUASTC_LDR_STRIPED_MAX_SIDE_SECTIONS; k++)
+	{
+		side_data[k] = (k < num_side) ? pStripe_side[k].get_ptr() : nullptr;
+		side_len[k] = (k < num_side) ? pStripe_side[k].size() : 0;
+	}
+
+	const bool decode_ok = zstd_stripe ?
+		basist::astc_ldr_t::xuastc_ldr_decompress_zstd_stripe_rows(
+			pComp_data, comp_data_size,
+			side_data, side_len,
+			dec_block_width, dec_block_height, dec_width, dec_height, dec_has_alpha, dec_srgb,
+			false,
+			verify_init_cb, &vctx,
+			verify_block_cb, &vctx,
+			first_block_row, num_block_rows,
+			stripe_index, num_stripes) :
+		pStripe_side ?
+		basist::astc_ldr_t::xuastc_ldr_decompress_hybrid_stripe_rows(
+			pComp_data, comp_data_size,
+			side_data, side_len,
+			dec_block_width, dec_block_height, dec_width, dec_height, dec_has_alpha, dec_srgb,
+			false,
+			verify_init_cb, &vctx,
+			verify_block_cb, &vctx,
+			first_block_row, num_block_rows,
+			stripe_index, num_stripes,
+			stripe_flags) :
+		whole_level ?
+		basist::astc_ldr_t::xuastc_ldr_decompress_image(
+			pComp_data, comp_data_size,
+			dec_block_width, dec_block_height, dec_width, dec_height, dec_has_alpha, dec_srgb,
+			false,
+			verify_init_cb, &vctx,
+			verify_block_cb, &vctx) :
+		basist::astc_ldr_t::xuastc_ldr_decompress_image_block_rows(
+			pComp_data, comp_data_size,
+			dec_block_width, dec_block_height, dec_width, dec_height, dec_has_alpha, dec_srgb,
+			false,
+			verify_init_cb, &vctx,
+			verify_block_cb, &vctx,
+			first_block_row, num_block_rows,
+			stripe_index, num_stripes,
+			stripe_flags);
+
+	const bool dims_ok = vctx.m_dims_ok && (dec_width == width) && (dec_height == height);
+	const bool header_ok = vctx.m_header_ok && (dec_srgb == srgb_decode_profile) && (dec_has_alpha == has_alpha);
+	const bool count_ok = (vctx.m_next_block_index == vctx.m_end_block_index);
+	const bool init_ok = (vctx.m_init_calls == 1);
+
+	if ((!decode_ok) || (!dims_ok) || (!header_ok) || (!vctx.m_blocks_ok) || (!count_ok) || (!init_ok) || (!vctx.m_stripes_ok))
+	{
+		fmt_error_printf("XUASTC LDR self-validation: SELF-VALIDATION FAILED -- the encoded data did not decode back to the coded level (decode_ok={}, dims_ok={}, header_ok={}, blocks_ok={}, count_ok={}, init calls={}, stripes_ok={})\n",
+			decode_ok, dims_ok, header_ok, vctx.m_blocks_ok, count_ok, vctx.m_init_calls, vctx.m_stripes_ok);
+		fmt_error_printf("XUASTC LDR self-validation: level {}x{}, block size {}x{}, {}x{} blocks, syntax {}, block rows [{},{}), {} of {} blocks decoded and matched\n",
+			width, height, global_cfg.m_astc_block_width, global_cfg.m_astc_block_height, num_blocks_x, num_blocks_y, (uint32_t)pComp_data[0],
+			first_block_row, end_block_row, vctx.m_next_block_index - first_block_row * num_blocks_x, (end_block_row - first_block_row) * num_blocks_x);
+		if (!header_ok)
+			fmt_error_printf("XUASTC LDR self-validation: expected header sRGB={}, has_alpha={}, DCT q={}; decoded sRGB={}, has_alpha={}\n",
+				srgb_decode_profile, has_alpha, vctx.m_expected_dct_q, dec_srgb, dec_has_alpha);
+		if (!vctx.m_blocks_ok)
+			fmt_error_printf("XUASTC LDR self-validation: first bad block: x={}, y={} ({})\n", vctx.m_bad_bx, vctx.m_bad_by,
+				vctx.m_out_of_order ? "decoded out of raster order or outside the row range" :
+				(vctx.m_coded_pack_failed ? "pack_astc_block() rejected the coded block" :
+				(vctx.m_decoded_pack_failed ? "pack_astc_block() rejected the decoded block" : "the packed physical blocks differ")));
+		return false;
+	}
+
+	if (pOK_ms)
+		*pOK_ms = tm.get_elapsed_ms();
+	else if (global_cfg.m_debug_output)
+		xuastc_ldr_print_self_validate_ok((end_block_row - first_block_row) * num_blocks_x, tm.get_elapsed_ms());
+
+	return true;
+}
+
+// Debug-checked view of a full-image block array: only rows [m_first_row, m_end_row) may be accessed.
+template<typename T> struct stripe_rows_view
+{
+	vector2D<T>& m_arr;
+	uint32_t m_first_row, m_end_row;
+	T& operator()(uint32_t x, uint32_t y) const
+	{
+		assert((y >= m_first_row) && (y < m_end_row));
+		return m_arr(x, y);
+	}
+};
+
+// Const variant of stripe_rows_view.
+template<typename T> struct const_stripe_rows_view
+{
+	const vector2D<T>& m_arr;
+	uint32_t m_first_row, m_end_row;
+	const T& operator()(uint32_t x, uint32_t y) const
+	{
+		assert((y >= m_first_row) && (y < m_end_row));
+		return m_arr(x, y);
+	}
+};
+
+#if BASISU_SUPPORT_XUASTC_LDR_LRDO
+namespace lrdo { struct level_data; } // XUASTC LDR lossy RDO supercompressor (basisu_astc_ldr_lrdo.inl)
+#endif
+
+// Statistics of one coding pass (xuastc_ldr_code_block_rows() or xuastc_ldr_code_zstd_rows()), for the debug output only. Each call fills its own copy
+// (xuastc_ldr_coded_rows::m_stats), so the row coders only read the level's shared state; their callers sum them (add()) in stripe order.
+struct xuastc_ldr_row_stats
+{
+	double m_total_header_bits = 0.0f, m_total_weight_bits = 0.0f, m_total_endpoint_bits = 0.0f;
+	uint32_t m_total_solid_blocks = 0, m_total_used_dct = 0, m_total_used_weight_dpcm = 0;
+	uint32_t m_total_used_endpoint_dpcm = 0, m_total_used_endpoint_raw = 0;
+	uint32_t m_total_reuse_full_cfg_emitted = 0, m_total_full_cfg_emitted = 0;
+	uint32_t m_total_full_reuse_commands = 0;
+	uint32_t m_total_raw_commands = 0;
+	uint32_t m_total_runs = 0, m_total_run_blocks = 0;
+	uint32_t m_total_nonrun_blocks = 0;
+	uint32_t m_num_part_hash_probes = 0, m_num_part_hash_hits = 0;
+	uint32_t m_total_dct_syms = 0, m_total_dpcm_syms = 0;
+	uint32_t m_num_tm_hash_probes = 0, m_num_tm_hash_hits = 0; // full ZStd only
+
+	void add(const xuastc_ldr_row_stats& s)
+	{
+		m_total_header_bits += s.m_total_header_bits; m_total_weight_bits += s.m_total_weight_bits; m_total_endpoint_bits += s.m_total_endpoint_bits;
+		m_total_solid_blocks += s.m_total_solid_blocks; m_total_used_dct += s.m_total_used_dct; m_total_used_weight_dpcm += s.m_total_used_weight_dpcm;
+		m_total_used_endpoint_dpcm += s.m_total_used_endpoint_dpcm; m_total_used_endpoint_raw += s.m_total_used_endpoint_raw;
+		m_total_reuse_full_cfg_emitted += s.m_total_reuse_full_cfg_emitted; m_total_full_cfg_emitted += s.m_total_full_cfg_emitted;
+		m_total_full_reuse_commands += s.m_total_full_reuse_commands;
+		m_total_raw_commands += s.m_total_raw_commands;
+		m_total_runs += s.m_total_runs; m_total_run_blocks += s.m_total_run_blocks;
+		m_total_nonrun_blocks += s.m_total_nonrun_blocks;
+		m_num_part_hash_probes += s.m_num_part_hash_probes; m_num_part_hash_hits += s.m_num_part_hash_hits;
+		m_total_dct_syms += s.m_total_dct_syms; m_total_dpcm_syms += s.m_total_dpcm_syms;
+		m_num_tm_hash_probes += s.m_num_tm_hash_probes; m_num_tm_hash_hits += s.m_num_tm_hash_hits;
+	}
+};
+
+// Per-level state of the XUASTC LDR coding pass (arith/hybrid: xuastc_ldr_code_block_rows(), full ZStd: xuastc_ldr_code_zstd_rows()), shared by every block
+// row range (stripe) of the level.
+struct xuastc_ldr_level_ctx
+{
+	// Read-only per-level inputs
+	const astc_ldr_encode_config& m_global_cfg;
+	const ldr_astc_block_encode_image_high_level_config& m_enc_cfg;
+	const ldr_astc_block_encode_image_output& m_enc_out;
+
+	uint32_t m_width = 0, m_height = 0;
+	uint32_t m_block_width = 0, m_block_height = 0, m_total_block_pixels = 0;
+	uint32_t m_num_blocks_x = 0, m_num_blocks_y = 0;
+	bool m_has_alpha = false;
+	int m_int_q = 0;
+	bool m_use_faster_format = false;
+	bool m_primed_models = false; // the level is coded into a primed striped container (XUASTC_LDR_STRIPES_FLAG_PRIMED_MODELS): every stripe primes its models
+	const image* m_pOrig_img = nullptr; // the image the encoders fitted (sharpened if sharpening is on): the DPCM weight refit reads it (all three profiles)
+#if BASISU_SUPPORT_XUASTC_LDR_LRDO
+	const lrdo::level_data* m_pRdo = nullptr; // LRDO: the per-level RDO data (nullptr unless the level is coded with astc_ldr_encode_config::m_rdo_level > 0)
+#endif
+
+	// Full-image arrays (absolute block coordinates)
+	vector2D<astc_helpers::log_astc_block>& m_coded_blocks;
+	vector2D<basist::astc_ldr_t::prev_block_state>& m_prev_block_states; // arith/hybrid levels (empty for full ZStd levels)
+	vector2D<basist::astc_ldr_t::prev_block_state_full_zstd>* m_pZstd_prev_block_states = nullptr; // full ZStd levels only
+	vector2D<astc_helpers::log_astc_block>& m_input_blocks; // empty unless m_debug_images
+	image& m_vis_img; // debug images only
+
+	// Statistics of the level's coding passes, summed by the row coders' callers (the row coders take the ctx const)
+	xuastc_ldr_row_stats m_stats;
+
+	xuastc_ldr_level_ctx(const astc_ldr_encode_config& global_cfg, const ldr_astc_block_encode_image_high_level_config& enc_cfg, const ldr_astc_block_encode_image_output& enc_out,
+		vector2D<astc_helpers::log_astc_block>& coded_blocks, vector2D<basist::astc_ldr_t::prev_block_state>& prev_block_states, vector2D<astc_helpers::log_astc_block>& input_blocks, image& vis_img) :
+		m_global_cfg(global_cfg), m_enc_cfg(enc_cfg), m_enc_out(enc_out),
+		m_coded_blocks(coded_blocks), m_prev_block_states(prev_block_states), m_input_blocks(input_blocks), m_vis_img(vis_img)
+	{
+	}
+};
+
+// The full ZStd profile's streams after raw_bits, in the order of their sections in a legacy full ZStd blob (sections 1..19 of
+// basist::astc_ldr_t::xuastc_ldr_full_zstd_header; raw_bits is section 0).
+enum xuastc_ldr_full_zstd_side_stream
+{
+	cXUASTC_LDR_FULL_ZSTD_SIDE_MODE,		// block mode and run command bytes
+	cXUASTC_LDR_FULL_ZSTD_SIDE_SOLID,		// solid color DPCM bytes
+	cXUASTC_LDR_FULL_ZSTD_SIDE_EP_REUSE,	// endpoint DPCM reuse indices, bytes
+	cXUASTC_LDR_FULL_ZSTD_SIDE_USE_BC,		// endpoint blue contraction flags, 1 bit each
+	cXUASTC_LDR_FULL_ZSTD_SIDE_EP3,			// endpoint DPCM residuals, <= 8 levels, 4 bits each
+	cXUASTC_LDR_FULL_ZSTD_SIDE_EP4,			// endpoint DPCM residuals, <= 16 levels, 4 bits each
+	cXUASTC_LDR_FULL_ZSTD_SIDE_EP5,			// endpoint DPCM residuals, <= 32 levels, 1 byte each
+	cXUASTC_LDR_FULL_ZSTD_SIDE_EP6,			// endpoint DPCM residuals, <= 64 levels, 1 byte each
+	cXUASTC_LDR_FULL_ZSTD_SIDE_EP7,			// endpoint DPCM residuals, <= 128 levels, 1 byte each
+	cXUASTC_LDR_FULL_ZSTD_SIDE_EP8,			// endpoint DPCM residuals, <= 256 levels, 1 byte each
+	cXUASTC_LDR_FULL_ZSTD_SIDE_MEAN0,		// DCT DC (mean) codes, 4 bits each
+	cXUASTC_LDR_FULL_ZSTD_SIDE_MEAN1,		// DCT DC (mean) codes, 1 byte each
+	cXUASTC_LDR_FULL_ZSTD_SIDE_RUN,			// DCT run lengths, bytes
+	cXUASTC_LDR_FULL_ZSTD_SIDE_COEFF,		// DCT coefficient magnitudes, bytes
+	cXUASTC_LDR_FULL_ZSTD_SIDE_SIGN,		// DCT coefficient signs, 1 bit each (stored raw, not Zstd compressed)
+	cXUASTC_LDR_FULL_ZSTD_SIDE_WEIGHT2,		// DPCM weight residuals, 2 bits each
+	cXUASTC_LDR_FULL_ZSTD_SIDE_WEIGHT3,		// DPCM weight residuals, 4 bits each
+	cXUASTC_LDR_FULL_ZSTD_SIDE_WEIGHT4,		// DPCM weight residuals, 4 bits each
+	cXUASTC_LDR_FULL_ZSTD_SIDE_WEIGHT8,		// DPCM weight residuals, 1 byte each
+	cXUASTC_LDR_FULL_ZSTD_NUM_SIDE_STREAMS
+};
+
+// The most side streams one coding pass produces (hybrid: 9, full ZStd: 19).
+const uint32_t XUASTC_LDR_MAX_CODED_SIDE_STREAMS = cXUASTC_LDR_FULL_ZSTD_NUM_SIDE_STREAMS;
+
+// The output of one coding pass (one stripe or a whole level), raw (not Zstd compressed); every bit stream is flushed (padded to a whole byte at its end).
+// Arith/hybrid (xuastc_ldr_code_block_rows()): m_primary = the bare arith section, m_side[] = the 9 hybrid side streams (xuastc_ldr_hybrid_side_stream order;
+// all empty for full arith levels). Full ZStd (xuastc_ldr_code_zstd_rows()): m_primary = the raw_bits section, m_side[] = the 19 other streams
+// (xuastc_ldr_full_zstd_side_stream order). The caller decides how to assemble them (xuastc_ldr_assemble_legacy_blob(), xuastc_ldr_assemble_legacy_zstd_blob()).
+struct xuastc_ldr_coded_rows
+{
+	uint8_vec m_primary;									// arith: header marker, level header, blocks, final sync marker (no syntax byte); full ZStd: raw_bits (likewise)
+	uint8_vec m_side[XUASTC_LDR_MAX_CODED_SIDE_STREAMS];	// unused slots stay empty
+
+	// Set by a successful coding pass (clear() leaves them alone): its statistics, and (xuastc_ldr_code_block_rows() only) its timings for the debug output
+	xuastc_ldr_row_stats m_stats;
+	double m_init_secs = 0.0f, m_code_secs = 0.0f;
+
+	// Empties every section and frees its memory.
+	void clear()
+	{
+		m_primary.clear();
+		for (uint32_t i = 0; i < XUASTC_LDR_MAX_CODED_SIDE_STREAMS; i++)
+			m_side[i].clear();
+	}
+};
+
+// Runs fn(job_index, pStop) -> bool for every job_index in [0, num_jobs) (in pOrder[] order if pOrder isn't null). allow_parallel, more than one job and
+// more than one thread: every job is a job on jpool (submitted in reverse, as job_pool::add_job() is LIFO, so the first one starts first), else they run
+// one after another on the calling thread, stopping at the first failure (fn returns false; pStop is null). Parallel: a failing job sets a shared flag
+// (pStop), the jobs that haven't started yet are skipped and the running ones may poll it, and wait_for_all() is always reached. fn may only write its own
+// job's state and must never call jpool (no nested wait_for_all()); everything the jobs need must be allocated before this call. The caller detects
+// failures from its own per-job results. Returns true if the jobs ran in parallel.
+template<typename F>
+static bool xuastc_ldr_run_jobs(job_pool& jpool, uint32_t num_jobs, const uint32_t* pOrder, bool allow_parallel, F&& fn)
+{
+	const bool parallel = (allow_parallel) && (num_jobs > 1) && (jpool.get_total_threads() > 1);
+	if (parallel)
+	{
+		std::atomic<bool> failed_flag;
+		failed_flag.store(false);
+
+		for (uint32_t i = 0; i < num_jobs; i++)
+		{
+			const uint32_t job_index = pOrder ? pOrder[num_jobs - 1 - i] : (num_jobs - 1 - i);
+			jpool.add_job([&fn, &failed_flag, job_index]
+			{
+				if (failed_flag.load())
+					return;
+
+				if (!fn(job_index, &failed_flag))
+					failed_flag.store(true);
+			});
+		}
+
+		jpool.wait_for_all();
+	}
+	else
+	{
+		for (uint32_t i = 0; i < num_jobs; i++)
+		{
+			if (!fn(pOrder ? pOrder[i] : i, (const std::atomic<bool>*)nullptr))
+				break;
+		}
+	}
+
+	return parallel;
+}
+
+// The hybrid and full ZStd row coders' fixed DCT/DPCM rule: a block with more DCT coefficient entries (EOB included) than this in a plane is coded with DPCM.
+// (Also used by LRDO's weight pricing for these profiles, which must make the same decision. Not inside the BASISD_SUPPORT_KTX2_ZSTD region: used without it.)
+static inline uint32_t xuastc_ldr_hybrid_max_dct_coeff_entries(uint32_t grid_width, uint32_t grid_height)
+{
+	// TODO - tune this threshold
+	//return (grid_width * grid_height * 102 + 64) >> 7;
+	return (grid_width * grid_height * 45 + 64) >> 7;
+}
+
+// True if the row coders refit the weights of their DPCM-coded blocks (see astc_ldr_encode_config::m_dpcm_weight_refit): the hybrid and full ZStd
+// coders the blocks their fixed DCT/DPCM rule sends to DPCM, the arith coder its DPCM candidates before it prices the DPCM option. Weight DCT on (the
+// encoders' weights are the DCT round-trip weights), no LRDO (it does its own refits).
+static inline bool xuastc_ldr_dpcm_weight_refit_enabled(const xuastc_ldr_level_ctx& ctx)
+{
+#if BASISU_SUPPORT_XUASTC_LDR_LRDO
+	if (ctx.m_pRdo)
+		return false;
+#endif
+	return ctx.m_global_cfg.m_dpcm_weight_refit && ctx.m_enc_cfg.m_use_dct && (ctx.m_pOrig_img != nullptr);
+}
+
+// The row coders' DPCM weight refit: blk (the coded block at bx, by, about to be DPCM-coded or, arith, priced as DPCM; its config and endpoints are
+// kept) still has the weight DCT round-trip weights, but no DCT is sent for it, so polish its weights against the block's pixels and keep the
+// result only if the block's weighted error drops. Reads only this block's pixels: independent of stripes, threads and coding order.
+static bool xuastc_ldr_refit_dpcm_weights(const xuastc_ldr_level_ctx& ctx, uint32_t bx, uint32_t by, astc_helpers::log_astc_block& blk)
+{
+	// Callers: only weight-coded blocks reach the DPCM path (solid blocks are coded earlier), so blk is never solid
+	assert(!blk.m_solid_color_flag_ldr);
+	assert(ctx.m_pOrig_img);
+
+	const uint32_t bw = ctx.m_block_width, bh = ctx.m_block_height;
+	const astc_ldr::cem_encode_params& params = ctx.m_enc_cfg.m_cem_enc_params;
+
+	// The block's pixel statistics, computed as the encoders (and LRDO's select_block()) do
+	color_rgba block_pixels[astc_ldr::ASTC_LDR_MAX_BLOCK_PIXELS];
+	ctx.m_pOrig_img->extract_block_clamped(block_pixels, bx * bw, by * bh, bw, bh);
+	astc_ldr::pixel_stats_t pixel_stats;
+	pixel_stats.clear();
+	pixel_stats.init(bw * bh, block_pixels);
+
+	const astc_ldr::partition_pattern_vec* pPat = nullptr;
+	if (blk.m_num_partitions > 1)
+	{
+		const astc_ldr::partitions_data& part_data = (blk.m_num_partitions == 2) ? ctx.m_enc_out.m_part_data_p2 : ctx.m_enc_out.m_part_data_p3;
+		pPat = &part_data.m_partition_pats[part_data.m_part_seed_to_unique_index[blk.m_partition_id]];
+	}
+
+	// polish_block_weights() changes only the weights, and only if the block's weighted error strictly drops (else blk is left untouched)
+	bool improved = false;
+	if (!polish_block_weights(bw, bh, pixel_stats, blk, params, pPat, improved,
+		ctx.m_enc_cfg.m_gradient_descent_flag, ctx.m_enc_cfg.m_polish_weights_flag, ctx.m_enc_cfg.m_qcd_enabled_flag))
+	{
+		fmt_error_printf("xuastc_ldr_refit_dpcm_weights: polish_block_weights() failed\n");
+		return false;
+	}
+
+	return true;
+}
+
+// The row coders' RUN check with the DPCM weight refit on: the block at bx, by (sel_blk, as selected) equals its left/upper neighbour as selected, so a
+// RUN would repeat the neighbour's coded block (coded_prev), whose weights may have been refit to the neighbour's pixels. Returns true if the RUN may be
+// taken: coded_prev is sel_blk, or its weighted error on this block's pixels is no higher than sel_blk's. Otherwise the caller codes the block normally.
+// Reads only this block's pixels: independent of stripes, threads and coding order.
+static bool xuastc_ldr_refit_run_ok(const xuastc_ldr_level_ctx& ctx, uint32_t bx, uint32_t by,
+	const astc_helpers::log_astc_block& coded_prev, const astc_helpers::log_astc_block& sel_blk)
+{
+	// The neighbour wasn't refit (or the refit didn't change it): the RUN repeats sel_blk exactly
+	if (compare_log_blocks_for_equality(sel_blk, coded_prev))
+		return true;
+
+	assert(ctx.m_pOrig_img);
+
+	const uint32_t bw = ctx.m_block_width, bh = ctx.m_block_height;
+	const astc_ldr::cem_encode_params& params = ctx.m_enc_cfg.m_cem_enc_params;
+
+	// The block's pixel statistics, computed as xuastc_ldr_refit_dpcm_weights() does
+	color_rgba block_pixels[astc_ldr::ASTC_LDR_MAX_BLOCK_PIXELS];
+	ctx.m_pOrig_img->extract_block_clamped(block_pixels, bx * bw, by * bh, bw, bh);
+	astc_ldr::pixel_stats_t pixel_stats;
+	pixel_stats.clear();
+	pixel_stats.init(bw * bh, block_pixels);
+
+	const uint64_t run_err = eval_error(bw, bh, coded_prev, pixel_stats, params);
+	const uint64_t sel_err = eval_error(bw, bh, sel_blk, pixel_stats, params);
+
+	return run_err <= sel_err;
+}
+
 #if BASISD_SUPPORT_KTX2_ZSTD
-static bool zstd_compress(const uint8_t* pData, size_t data_len, uint8_vec& comp_data, int zstd_level)
+// The Zstd minimum match length (ZSTD_c_minMatch) of the XUASTC LDR Zstd streams (hybrid side streams, full ZStd profile streams) when
+// astc_ldr_encode_config::m_tuned_zstd is true (the default). These streams hold residuals and packed bits, where a 3-5 byte match costs more than
+// the literals it replaces; leaving such matches out makes the frames smaller (about 1.4-2.2% at level 9, 0.45% at level 19) and compression faster.
+// It only changes which matches the encoder emits: the frames are standard Zstd frames, so the decoder (any version) and the decoded data are unchanged.
+const int XUASTC_LDR_TUNED_ZSTD_MIN_MATCH = 6;
+
+// tuned_zstd: false compresses with ZSTD_compress() at zstd_level (the output of earlier encoders); true uses zstd_level with
+// ZSTD_c_minMatch = XUASTC_LDR_TUNED_ZSTD_MIN_MATCH (stable zstd API: ZSTD_CCtx_setParameter() + ZSTD_compress2()).
+static bool zstd_compress(const uint8_t* pData, size_t data_len, uint8_vec& comp_data, int zstd_level, bool tuned_zstd)
 {
 	if (!data_len)
 	{
@@ -11720,7 +12902,29 @@ static bool zstd_compress(const uint8_t* pData, size_t data_len, uint8_vec& comp
 
 	comp_data.resize(ZSTD_compressBound(data_len));
 
-	size_t result = ZSTD_compress(comp_data.data(), comp_data.size(), pData, data_len, zstd_level);
+	size_t result;
+	if (tuned_zstd)
+	{
+		// One context per call, as ZSTD_compress() does internally; nothing is shared between threads.
+		ZSTD_CCtx* pCCtx = ZSTD_createCCtx();
+		if (!pCCtx)
+		{
+			comp_data.resize(0);
+			return false;
+		}
+
+		result = ZSTD_CCtx_setParameter(pCCtx, ZSTD_c_compressionLevel, zstd_level);
+		if (!ZSTD_isError(result))
+			result = ZSTD_CCtx_setParameter(pCCtx, ZSTD_c_minMatch, XUASTC_LDR_TUNED_ZSTD_MIN_MATCH);
+		if (!ZSTD_isError(result))
+			result = ZSTD_compress2(pCCtx, comp_data.data(), comp_data.size(), pData, data_len);
+
+		ZSTD_freeCCtx(pCCtx);
+	}
+	else
+	{
+		result = ZSTD_compress(comp_data.data(), comp_data.size(), pData, data_len, zstd_level);
+	}
 
 	if (ZSTD_isError(result))
 	{
@@ -11738,14 +12942,73 @@ static bool zstd_compress(const uint8_t* pData, size_t data_len, uint8_vec& comp
 	return true;
 }
 
-static bool zstd_compress(const bitwise_coder& coder, uint8_vec& comp_data, int zstd_level)
+static bool zstd_compress(const uint8_vec& vec, uint8_vec& comp_data, int zstd_level, bool tuned_zstd)
 {
-	return zstd_compress(coder.get_bytes().data(), coder.get_bytes().size(), comp_data, zstd_level);
+	return zstd_compress(vec.data(), vec.size(), comp_data, zstd_level, tuned_zstd);
 }
 
-static bool zstd_compress(const uint8_vec& vec, uint8_vec& comp_data, int zstd_level)
+// Full ZStd profile: compresses every stream src[k] (k < num_streams) whose bit is set in zstd_mask into dst[k], ONE Zstd frame each (zstd_compress(); empty
+// if src[k] is empty); the other dst[] are left alone. With more than one non-empty stream and more than one thread (and allow_parallel:
+// astc_ldr_encode_config::m_parallel_stripes), every non-empty stream is a job on job_pool (xuastc_ldr_run_jobs()), the largest first, else they're compressed
+// one after another here. Each frame is compressed by its own single-threaded ZSTD_CCtx exactly as serially (integer only, no shared state), and only its own
+// dst[k] is written, so the frames are byte-identical whatever the thread count or the order. No memory cap: one CCtx per running job (about 16x its stream
+// size; see FT-ZSTD-FRAMES-MEM-CAP-1 [todo: memory cap]). debug_output: prints one line.
+static bool xuastc_ldr_zstd_compress_streams(uint32_t num_streams, const uint8_vec src[], uint8_vec dst[], uint32_t zstd_mask, int zstd_level, bool tuned_zstd,
+	job_pool& job_pool, bool allow_parallel, bool debug_output)
 {
-	return zstd_compress(vec.data(), vec.size(), comp_data, zstd_level);
+	assert(num_streams <= XUASTC_LDR_MAX_CODED_SIDE_STREAMS);
+	if (num_streams > XUASTC_LDR_MAX_CODED_SIDE_STREAMS)
+		return false;
+
+	interval_timer frames_tm;
+	frames_tm.start();
+
+	// The non-empty streams, the largest first (ties: stream order). This only decides when each frame is compressed, not its bytes.
+	uint32_t order[XUASTC_LDR_MAX_CODED_SIDE_STREAMS];
+	uint32_t num_frames = 0;
+	for (uint32_t k = 0; k < num_streams; k++)
+	{
+		if (!((zstd_mask >> k) & 1))
+			continue;
+
+		if (src[k].empty())
+		{
+			dst[k].resize(0);
+			continue;
+		}
+
+		uint32_t i = num_frames++;
+		while ((i) && (src[order[i - 1]].size() < src[k].size()))
+		{
+			order[i] = order[i - 1];
+			i--;
+		}
+		order[i] = k;
+	}
+
+	bool frame_ok[XUASTC_LDR_MAX_CODED_SIDE_STREAMS];
+	for (uint32_t k = 0; k < XUASTC_LDR_MAX_CODED_SIDE_STREAMS; k++)
+		frame_ok[k] = false;
+
+	const bool parallel_frames = xuastc_ldr_run_jobs(job_pool, num_frames, order, allow_parallel,
+		[src, dst, &frame_ok, zstd_level, tuned_zstd](uint32_t k, const std::atomic<bool>* pStop) -> bool
+		{
+			BASISU_NOTE_UNUSED(pStop);
+			frame_ok[k] = zstd_compress(src[k], dst[k], zstd_level, tuned_zstd);
+			return frame_ok[k];
+		});
+
+	for (uint32_t i = 0; i < num_frames; i++)
+	{
+		if (!frame_ok[order[i]])
+			return false;
+	}
+
+	if ((debug_output) && (num_frames))
+		fmt_debug_printf("XUASTC LDR Zstd frames: {} compressed {} ({} threads), {} secs\n", num_frames, parallel_frames ? "in parallel" : "serially",
+			parallel_frames ? minimum<uint32_t>(num_frames, (uint32_t)job_pool.get_total_threads()) : 1, frames_tm.get_elapsed_secs());
+
+	return true;
 }
 
 static uint32_t encode_values(bitwise_coder& coder, uint32_t total_values, const uint8_t* pVals, uint32_t endpoint_range)
@@ -11840,25 +13103,84 @@ static uint32_t encode_values(bitwise_coder& coder, uint32_t total_values, const
 	return total_bits_output;
 }
 
-static bool compress_image_full_zstd(
-	const image& orig_img, uint8_vec& comp_data, vector2D<astc_helpers::log_astc_block>& coded_blocks,
-	const astc_ldr_encode_config& global_cfg,
-	job_pool& job_pool,
-	ldr_astc_block_encode_image_high_level_config& enc_cfg,	const ldr_astc_block_encode_image_output& enc_out)
+// The Zstd level of the full ZStd profile's 18 Zstd compressed streams (with ZSTD_c_minMatch XUASTC_LDR_TUNED_ZSTD_MIN_MATCH if
+// astc_ldr_encode_config::m_tuned_zstd, see zstd_compress()).
+static uint32_t xuastc_ldr_full_zstd_level(const astc_ldr_encode_config& global_cfg)
 {
-	BASISU_NOTE_UNUSED(job_pool);
+	// TODO: Make this configurable
+	return (global_cfg.m_effort_level >= 3) ? 19 : 9;
+}
 
-	const uint32_t width = orig_img.get_width(), height = orig_img.get_height();
+#if BASISU_SUPPORT_XUASTC_LDR_LRDO
+// LRDO for the full ZStd profile: what xuastc_ldr_code_zstd_rows() and compress_image_full_zstd() call. Defined in basisu_astc_ldr_lrdo_zstd.inl (included
+// by basisu_astc_ldr_lrdo.inl, further down: it needs declarations that follow this code).
+namespace lrdo
+{
+	static level_data* zstd_new_level(const xuastc_ldr_level_ctx& ctx, const image& orig_img, const astc_ldr_encode_config& cfg, const ldr_astc_block_encode_image_high_level_config& enc_cfg,
+		const ldr_astc_block_encode_image_output& enc_out, uint32_t num_blocks_x, uint32_t num_blocks_y, job_pool& jp);
+	static void zstd_delete_level(level_data* pLd);
+	static void zstd_finish_level(const level_data& ld, const astc_ldr_encode_config& cfg);
+	struct zstd_stripe;
+	static zstd_stripe* zstd_new_stripe(const xuastc_ldr_level_ctx& ctx, uint32_t stripe_first_row, uint32_t stripe_end_row, const uint8_vec* const pStreams[],
+		const int* pTm_hash, const int* pPart2_hash, const int* pPart3_hash);
+	static void zstd_delete_stripe(zstd_stripe* pS);
+	static bool zstd_select_block(zstd_stripe& s, uint32_t bx, uint32_t by, uint32_t cur_run_len, const ldr_astc_block_encode_image_output::block_info& blk_info, encode_block_output& sel);
+}
+#endif
 
-	const uint32_t block_width = global_cfg.m_astc_block_width;
-	const uint32_t block_height = global_cfg.m_astc_block_height;
-	const uint32_t total_block_pixels = block_width * block_height;
+// Codes block rows [stripe_first_row, stripe_end_row) of a full ZStd level into coded: m_primary = the raw_bits section (the level header, the blocks' raw
+// bits, the final sync marker), m_side[] = the 19 other streams (xuastc_ldr_full_zstd_side_stream order), raw (not Zstd compressed), every bit stream
+// flushed to a whole byte at its end. The first row is coded like row 0 of an image, exactly as the decoder gates it (first_block_row of
+// basist::astc_ldr_t::xuastc_ldr_decompress_image_full_zstd()): nothing above stripe_first_row is referenced (no upper/diagonal neighbor state, no run at
+// bx 0, no config reuse candidate, no solid color predictor and no endpoint reuse from a row above stripe_first_row; checked in Debug
+// builds by the stripe views below). The hashes, the run state and the streams are fresh per call. (0, num_blocks_y) codes the whole level.
+// pStop (optional): checked before every block row; once set, the call stops and returns false (another stripe of the level failed).
+static bool xuastc_ldr_code_zstd_rows(const xuastc_ldr_level_ctx& ctx, uint32_t stripe_first_row, uint32_t stripe_end_row, xuastc_ldr_coded_rows& coded,
+	const std::atomic<bool>* pStop = nullptr)
+{
+	const astc_ldr_encode_config& global_cfg = ctx.m_global_cfg;
+	const ldr_astc_block_encode_image_high_level_config& enc_cfg = ctx.m_enc_cfg;
+	const ldr_astc_block_encode_image_output& enc_out = ctx.m_enc_out;
 
-	const uint32_t total_pixels = width * height;
-	const uint32_t num_blocks_x = (width + block_width - 1) / block_width;
-	const uint32_t num_blocks_y = (height + block_height - 1) / block_height;
-	const uint32_t total_blocks = num_blocks_x * num_blocks_y;
-	const bool has_alpha = orig_img.has_alpha();
+	const uint32_t width = ctx.m_width, height = ctx.m_height;
+	const uint32_t block_width = ctx.m_block_width, block_height = ctx.m_block_height;
+	const uint32_t num_blocks_x = ctx.m_num_blocks_x, num_blocks_y = ctx.m_num_blocks_y;
+	const bool has_alpha = ctx.m_has_alpha;
+
+	assert((stripe_first_row < stripe_end_row) && (stripe_end_row <= num_blocks_y));
+	if (!ctx.m_pZstd_prev_block_states)
+	{
+		assert(0);
+		return false;
+	}
+
+	// Nothing of a previous call's output is needed: free it before coding.
+	coded.clear();
+
+	// Full-image arrays: only rows [stripe_first_row, stripe_end_row) may be accessed (Debug-checked).
+	const const_stripe_rows_view<ldr_astc_block_encode_image_output::block_info> image_block_info = { enc_out.m_image_block_info, stripe_first_row, stripe_end_row };
+	const stripe_rows_view<astc_helpers::log_astc_block> coded_blocks = { ctx.m_coded_blocks, stripe_first_row, stripe_end_row };
+	const stripe_rows_view<basist::astc_ldr_t::prev_block_state_full_zstd> prev_block_states = { *ctx.m_pZstd_prev_block_states, stripe_first_row, stripe_end_row };
+	const stripe_rows_view<astc_helpers::log_astc_block> input_blocks = { ctx.m_input_blocks, stripe_first_row, stripe_end_row }; // empty unless m_debug_images
+
+	// Statistics (this call's, handed to the caller in coded.m_stats)
+	xuastc_ldr_row_stats stats;
+	uint32_t& total_runs = stats.m_total_runs;
+	uint32_t& total_run_blocks = stats.m_total_run_blocks;
+	uint32_t& total_nonrun_blocks = stats.m_total_nonrun_blocks;
+	uint32_t& total_solid_blocks = stats.m_total_solid_blocks;
+	uint32_t& total_full_reuse_commands = stats.m_total_full_reuse_commands;
+	uint32_t& total_raw_commands = stats.m_total_raw_commands;
+	uint32_t& total_reuse_full_cfg_emitted = stats.m_total_reuse_full_cfg_emitted;
+	uint32_t& total_full_cfg_emitted = stats.m_total_full_cfg_emitted;
+	uint32_t& num_part_hash_probes = stats.m_num_part_hash_probes;
+	uint32_t& num_part_hash_hits = stats.m_num_part_hash_hits;
+	uint32_t& total_used_endpoint_dpcm = stats.m_total_used_endpoint_dpcm;
+	uint32_t& total_used_endpoint_raw = stats.m_total_used_endpoint_raw;
+	uint32_t& total_used_dct = stats.m_total_used_dct;
+	uint32_t& total_used_weight_dpcm = stats.m_total_used_weight_dpcm;
+	uint32_t& num_tm_hash_hits = stats.m_num_tm_hash_hits;
+	uint32_t& num_tm_hash_probes = stats.m_num_tm_hash_probes;
 
 	// Mode
 	uint8_vec mode_bytes;
@@ -11916,31 +13238,6 @@ static bool compress_image_full_zstd(
 	weight4_bits.init(1024);
 	weight8_bits.reserve(8192);
 
-	const float replacement_min_psnr = has_alpha ? global_cfg.m_replacement_min_psnr_alpha : global_cfg.m_replacement_min_psnr;
-	const float psnr_trial_diff_thresh = has_alpha ? global_cfg.m_psnr_trial_diff_thresh_alpha : global_cfg.m_psnr_trial_diff_thresh;
-	const float psnr_trial_diff_thresh_edge = has_alpha ? global_cfg.m_psnr_trial_diff_thresh_edge_alpha : global_cfg.m_psnr_trial_diff_thresh_edge;
-	const float total_comp_weights = enc_cfg.m_cem_enc_params.get_total_comp_weights();
-
-	basist::astc_ldr_t::grid_weight_dct grid_dct;
-	grid_dct.init(block_width, block_height);
-
-	coded_blocks.resize(num_blocks_x, num_blocks_y);
-	for (uint32_t y = 0; y < num_blocks_y; y++)
-		for (uint32_t x = 0; x < num_blocks_x; x++)
-			coded_blocks(x, y).clear();
-
-	vector2D<astc_helpers::log_astc_block> input_blocks;
-	if (global_cfg.m_debug_images)
-	{
-		input_blocks.resize(num_blocks_x, num_blocks_y);
-
-		for (uint32_t y = 0; y < num_blocks_y; y++)
-			for (uint32_t x = 0; x < num_blocks_x; x++)
-				input_blocks(x, y).clear();
-	}
-	
-	vector2D<basist::astc_ldr_t::prev_block_state_full_zstd> prev_block_states(num_blocks_x, num_blocks_y);
-
 	int part2_hash[basist::astc_ldr_t::PART_HASH_SIZE];
 	std::fill(part2_hash, part2_hash + basist::astc_ldr_t::PART_HASH_SIZE, -1);
 
@@ -11955,26 +13252,30 @@ static bool compress_image_full_zstd(
 
 	uint32_t cur_run_len = 0;
 
-	uint32_t total_runs = 0, total_run_blocks = 0, total_nonrun_blocks = 0;
-	uint32_t total_lossy_replacements = 0;
-	uint32_t total_solid_blocks = 0;
-	uint32_t total_full_reuse_commands = 0;
-	uint32_t total_raw_commands = 0;
-	uint32_t total_reuse_full_cfg_emitted = 0;
-	uint32_t total_full_cfg_emitted = 0;
-	uint32_t num_part_hash_probes = 0;
-	uint32_t num_part_hash_hits = 0;
-	uint32_t total_used_endpoint_dpcm = 0;
-	uint32_t total_used_endpoint_raw = 0;
-	uint32_t total_used_dct = 0;
-	uint32_t total_used_weight_dpcm = 0;
-	uint32_t num_tm_hash_hits = 0, num_tm_hash_probes = 0;
+#if BASISU_SUPPORT_XUASTC_LDR_LRDO
+	// LRDO (ctx.m_pRdo): this stripe's selection state (its reconstruction, and the rate models of the 19 streams, which it feeds from the stream buffers
+	// below: xuastc_ldr_full_zstd_side_stream order)
+	std::unique_ptr<lrdo::zstd_stripe, void (*)(lrdo::zstd_stripe*)> pLrdo_stripe(nullptr, lrdo::zstd_delete_stripe);
+	if (ctx.m_pRdo)
+	{
+		const uint8_vec* const lrdo_streams[] = { &mode_bytes, &solid_dpcm_bytes, &endpoint_dpcm_reuse_indices, &use_bc_bits.get_bytes(),
+			&endpoint_dpcm_3bit.get_bytes(), &endpoint_dpcm_4bit.get_bytes(), &endpoint_dpcm_5bit, &endpoint_dpcm_6bit, &endpoint_dpcm_7bit, &endpoint_dpcm_8bit,
+			&mean0_bits.get_bytes(), &mean1_bytes, &run_bytes, &coeff_bytes, &sign_bits.get_bytes(), &weight2_bits.get_bytes(), &weight3_bits.get_bytes(), &weight4_bits.get_bytes(), &weight8_bits };
+		static_assert(BASISU_ARRAY_SIZE(lrdo_streams) == cXUASTC_LDR_FULL_ZSTD_NUM_SIDE_STREAMS, "one buffer per full ZStd side stream");
+		pLrdo_stripe.reset(lrdo::zstd_new_stripe(ctx, stripe_first_row, stripe_end_row, lrdo_streams, tm_hash, part2_hash, part3_hash));
+		if (!pLrdo_stripe)
+		{
+			fmt_error_printf("XUASTC LDR RDO: out of memory\n");
+			return false;
+		}
+	}
+#endif
 
 	raw_bits.put_bits(basist::astc_ldr_t::FULL_ZSTD_HEADER_MARKER, basist::astc_ldr_t::FULL_ZSTD_HEADER_MARKER_BITS);
-	
+
 	const int block_dim_index = astc_helpers::find_astc_block_size_index(block_width, block_height);
 	assert((block_dim_index >= 0) && (block_dim_index < (int)astc_helpers::NUM_ASTC_BLOCK_SIZES));
-		
+
 	raw_bits.put_bits(block_dim_index, 4);
 
 	raw_bits.put_bits(enc_cfg.m_cem_enc_params.m_decode_mode_srgb, 1);
@@ -11986,15 +13287,25 @@ static bool compress_image_full_zstd(
 
 	raw_bits.put_bits(enc_cfg.m_use_dct, 1);
 	if (enc_cfg.m_use_dct)
-	{
-		const int int_q = clamp<int>((int)std::round(global_cfg.m_dct_quality * 2.0f), 0, 200);
-		raw_bits.put_bits(int_q, 8);
-	}
+		raw_bits.put_bits(ctx.m_int_q, 8);
 
 	const uint32_t FULL_ZSTD_MAX_RUN_LEN = 64;
 
-	for (uint32_t by = 0; by < num_blocks_y; by++)
+	// DPCM weight refit (xuastc_ldr_refit_dpcm_weights()): RUN detection compares a block with its left/upper neighbour as selected, before any
+	// refit (the coded neighbour may have refit weights; the RUN then repeats them, as the decoder does). The RUN is taken only if the coded
+	// neighbour's error on this block's pixels is no higher than the block's own (xuastc_ldr_refit_run_ok()), else the block is coded normally.
+	// orig_left: the block at (bx - 1, by); orig_row0: the block at (0, by - 1), as selected.
+	const bool dpcm_weight_refit = xuastc_ldr_dpcm_weight_refit_enabled(ctx);
+	astc_helpers::log_astc_block orig_left, orig_row0;
+	orig_left.clear();
+	orig_row0.clear();
+
+	for (uint32_t by = stripe_first_row; by < stripe_end_row; by++)
 	{
+		// Another stripe of the level failed (parallel stripes): stop, the level fails anyway
+		if ((pStop) && (pStop->load(std::memory_order_relaxed)))
+			return false;
+
 		//const uint32_t base_y = by * block_height;
 
 		for (uint32_t bx = 0; bx < num_blocks_x; bx++)
@@ -12005,22 +13316,42 @@ static bool compress_image_full_zstd(
 			basist::astc_ldr_t::prev_block_state_full_zstd& prev_state = prev_block_states(bx, by);
 			
 			const basist::astc_ldr_t::prev_block_state_full_zstd* pLeft_state = bx ? &prev_block_states(bx - 1, by) : nullptr;
-			const basist::astc_ldr_t::prev_block_state_full_zstd* pUpper_state = by ? &prev_block_states(bx, by - 1) : nullptr;
-			const basist::astc_ldr_t::prev_block_state_full_zstd* pDiag_state = (bx && by) ? &prev_block_states(bx - 1, by - 1) : nullptr;
+			const basist::astc_ldr_t::prev_block_state_full_zstd* pUpper_state = (by > stripe_first_row) ? &prev_block_states(bx, by - 1) : nullptr;
+			const basist::astc_ldr_t::prev_block_state_full_zstd* pDiag_state = (bx && (by > stripe_first_row)) ? &prev_block_states(bx - 1, by - 1) : nullptr;
 			
-			const ldr_astc_block_encode_image_output::block_info& blk_info = enc_out.m_image_block_info(bx, by);
+			const ldr_astc_block_encode_image_output::block_info& blk_info = image_block_info(bx, by);
 
-			uint32_t best_packed_out_block_index = blk_info.m_packed_out_block_index;
+			const uint32_t best_packed_out_block_index = blk_info.m_packed_out_block_index;
+
+			// The block to code if not blk_info.m_out_blocks[best_packed_out_block_index] (set by LRDO's selection)
+			const encode_block_output* pSel_blk_out = nullptr;
+
+#if BASISU_SUPPORT_XUASTC_LDR_LRDO
+			// LRDO: RD selection among the block's candidates (and candidates derived from them and from the coded neighbours), priced with the stream rate
+			// models. The chosen block then goes through the unchanged coding path below (RUN / REUSE / RAW detection included).
+			encode_block_output lrdo_sel;
+			if (pLrdo_stripe)
+			{
+				if (!lrdo::zstd_select_block(*pLrdo_stripe, bx, by, cur_run_len, blk_info, lrdo_sel))
+				{
+					fmt_error_printf("XUASTC LDR RDO: select_block() failed\n");
+					return false;
+				}
+
+				pSel_blk_out = &lrdo_sel;
+			}
+#endif
 
 			if (global_cfg.m_debug_images)
 			{
-				input_blocks(bx, by) = blk_info.m_out_blocks[best_packed_out_block_index].m_log_blk;
+				// (with LRDO: its selection)
+				input_blocks(bx, by) = pSel_blk_out ? pSel_blk_out->m_log_blk : blk_info.m_out_blocks[best_packed_out_block_index].m_log_blk;
 			}
 
 			// check for run 
-			if ((use_run_commands_global_enable) && (bx || by))
+			if ((use_run_commands_global_enable) && (bx || (by > stripe_first_row)))
 			{
-				const encode_block_output& blk_out = blk_info.m_out_blocks[best_packed_out_block_index];
+				const encode_block_output& blk_out = pSel_blk_out ? *pSel_blk_out : blk_info.m_out_blocks[best_packed_out_block_index];
 				const astc_helpers::log_astc_block& cur_log_blk = blk_out.m_log_blk;
 
 				const astc_helpers::log_astc_block& prev_log_blk = bx ? coded_blocks(bx - 1, by) : coded_blocks(0, by - 1);
@@ -12028,8 +13359,16 @@ static bool compress_image_full_zstd(
 
 				assert(pPrev_block_state);
 
-				if (compare_log_blocks_for_equality(cur_log_blk, prev_log_blk))
+				if ((compare_log_blocks_for_equality(cur_log_blk, dpcm_weight_refit ? (bx ? orig_left : orig_row0) : prev_log_blk)) &&
+					((!dpcm_weight_refit) || (xuastc_ldr_refit_run_ok(ctx, bx, by, prev_log_blk, cur_log_blk))))
 				{
+					if (dpcm_weight_refit)
+					{
+						orig_left = cur_log_blk;
+						if (!bx)
+							orig_row0 = cur_log_blk;
+					}
+
 					// Left or upper is exactly the same logical block, so expand the run.
 					cur_run_len++;
 
@@ -12065,104 +13404,18 @@ static bool compress_image_full_zstd(
 
 			total_nonrun_blocks++;
 
-			// TODO: Move this to a prepass that's shared between arith/zstd
-			const float ref_wmse = (float)blk_info.m_out_blocks[best_packed_out_block_index].m_sse / (total_comp_weights * (float)total_block_pixels);
-			const float ref_wpsnr = (ref_wmse > 1e-5f) ? 20.0f * log10f(255.0f / sqrtf(ref_wmse)) : 10000.0f;
-						
-			if ((global_cfg.m_lossy_supercompression) && (ref_wpsnr >= replacement_min_psnr) &&
-				(!blk_info.m_out_blocks[blk_info.m_packed_out_block_index].m_log_blk.m_solid_color_flag_ldr))
-			{
-				const float psnr_thresh = blk_info.m_strong_edges ? psnr_trial_diff_thresh_edge : psnr_trial_diff_thresh;
-
-				float best_alt_wpsnr = 0.0f;
-				bool found_alternative = false;
-
-				// Pass: 0 consider full config+part ID endpoint reuse
-				// Pass: 1 fall back to just full config+part ID reuse (no endpoints)
-				for (uint32_t pass = 0; pass < 2; pass++)
-				{
-					// Iterate through all available alternative candidates
-					for (uint32_t out_block_iter = 0; out_block_iter < blk_info.m_out_blocks.size(); out_block_iter++)
-					{
-						if (out_block_iter == blk_info.m_packed_out_block_index)
-							continue;
-
-						const float trial_wmse = (float)blk_info.m_out_blocks[out_block_iter].m_sse / (total_comp_weights * (float)total_block_pixels);
-						const float trial_wpsnr = (trial_wmse > 1e-5f) ? 20.0f * log10f(255.0f / sqrtf(trial_wmse)) : 10000.0f;
-
-						// Reject if PSNR too low
-						if (trial_wpsnr < (ref_wpsnr - psnr_thresh))
-							continue;
-
-						// Reject if inferior than best found so far
-						if (trial_wpsnr < best_alt_wpsnr)
-							continue;
-
-						const astc_helpers::log_astc_block& trial_log_blk = blk_info.m_out_blocks[out_block_iter].m_log_blk;
-
-						if (trial_log_blk.m_solid_color_flag_ldr)
-							continue;
-
-						// Examine nearby neighbors
-						for (uint32_t i = 0; i < basist::astc_ldr_t::cMaxConfigReuseNeighbors; i++)
-						{
-							int dx = 0, dy = 0;
-							switch (i)
-							{
-							case 0: dx = -1; break;
-							case 1: dy = -1; break;
-							case 2: dx = -1; dy = -1; break;
-							default: assert(0); break;
-							}
-
-							const int n_bx = bx + dx, n_by = by + dy;
-							if ((n_bx < 0) || (n_by < 0))
-								continue;
-
-							astc_helpers::log_astc_block& neighbor_log_blk = coded_blocks(n_bx, n_by);
-
-							if (neighbor_log_blk.m_solid_color_flag_ldr)
-								continue;
-
-							bool accept_flag = false;
-							if (pass == 0)
-							{
-								// prefer full config+endpoint equality first
-								accept_flag = compare_log_block_configs_and_endpoints(trial_log_blk, neighbor_log_blk);
-							}
-							else
-							{
-								// next check for just config equality
-								accept_flag = compare_log_block_configs(trial_log_blk, neighbor_log_blk);
-							}
-
-							if (accept_flag)
-							{
-								best_alt_wpsnr = trial_wpsnr;
-								best_packed_out_block_index = out_block_iter;
-								found_alternative = true;
-								break;
-							}
-
-						} // i
-
-					} // out_block_iter
-
-					if (found_alternative)
-						break;
-
-				} // pass
-
-				if (best_packed_out_block_index != blk_info.m_packed_out_block_index)
-					total_lossy_replacements++;
-
-			} // global_cfg.m_lossy_supercompression
-
-			const encode_block_output& blk_out = blk_info.m_out_blocks[best_packed_out_block_index];
+			const encode_block_output& blk_out = pSel_blk_out ? *pSel_blk_out : blk_info.m_out_blocks[best_packed_out_block_index];
 
 			astc_helpers::log_astc_block& cur_log_blk = coded_blocks(bx, by);
 
 			cur_log_blk = blk_out.m_log_blk;
+
+			if (dpcm_weight_refit)
+			{
+				orig_left = cur_log_blk;
+				if (!bx)
+					orig_row0 = cur_log_blk;
+			}
 
 			// Solid color/void extent
 			if (blk_out.m_trial_mode_index < 0)
@@ -12181,7 +13434,7 @@ static bool compress_image_full_zstd(
 
 				const uint32_t num_comps = has_alpha ? 4 : 3;
 
-				astc_helpers::log_astc_block* pPrev_log_blk = bx ? &coded_blocks(bx - 1, by) : (by ? &coded_blocks(bx, by - 1) : nullptr);
+				astc_helpers::log_astc_block* pPrev_log_blk = bx ? &coded_blocks(bx - 1, by) : ((by > stripe_first_row) ? &coded_blocks(bx, by - 1) : nullptr);
 				if (pPrev_log_blk)
 				{
 					if (pPrev_log_blk->m_solid_color_flag_ldr)
@@ -12233,7 +13486,7 @@ static bool compress_image_full_zstd(
 				}
 
 				const int n_bx = bx + dx, n_by = by + dy;
-				if ((n_bx < 0) || (n_by < 0))
+				if ((n_bx < 0) || (n_by < (int)stripe_first_row))
 					continue;
 
 				astc_helpers::log_astc_block& neighbor_log_blk = coded_blocks(n_bx, n_by);
@@ -12321,7 +13574,7 @@ static bool compress_image_full_zstd(
 						continue;
 
 					const int n_bx = bx + dx, n_by = by + dy;
-					assert((n_bx >= 0) && (n_by >= 0));
+					assert((n_bx >= 0) && (n_by >= (int)stripe_first_row));
 
 					astc_helpers::log_astc_block& neighbor_log_blk = coded_blocks(n_bx, n_by);
 
@@ -12435,7 +13688,7 @@ static bool compress_image_full_zstd(
 
 						if (pPart_hash[h] != (int)unique_pat_index)
 						{
-#if defined(_DEBUG) || defined(DEBUG)
+#if BASISU_DEBUG_CHECKS
 							// sanity
 							for (uint32_t i = 0; i < basist::astc_ldr_t::PART_HASH_SIZE; i++)
 							{
@@ -12490,7 +13743,7 @@ static bool compress_image_full_zstd(
 					{
 						const int rx = (int)bx + basist::astc_6x6_hdr::g_reuse_xy_deltas[reuse_index].m_x;
 						const int ry = (int)by + basist::astc_6x6_hdr::g_reuse_xy_deltas[reuse_index].m_y;
-						if ((rx < 0) || (ry < 0) || (rx >= (int)num_blocks_x) || (ry >= (int)num_blocks_y))
+						if ((rx < 0) || (ry < (int)stripe_first_row) || (rx >= (int)num_blocks_x) || (ry >= (int)num_blocks_y))
 							continue;
 
 						const astc_helpers::log_astc_block* pTrial_log_blk = &coded_blocks(rx, ry);
@@ -12535,12 +13788,14 @@ static bool compress_image_full_zstd(
 
 						} // part_iter
 														
+						// TODO(perf): bits_per_sym is monotonically non-decreasing in trial_endpoint_delta2 with constant N and no per-neighbor index cost.
+						// Guarding det_log2f with `if (trial_endpoint_delta2 < best_trial_delta2)` avoids ~8-15x redundant det_log2f calls with 0-ULP bit-exact output.
 						const float mse = (float)trial_endpoint_delta2 / N;
 
 						// Gaussian entropy estimate - precomputed 0.5 * log2(2*pi*e) = ~2.0470956f
 						const float k_const = 2.0470956f;
 
-						float bits_per_sym = 0.5f * log2f(basisu::maximum(mse, 1e-9f)) + k_const;
+						float bits_per_sym = 0.5f * basisu::det_log2f(basisu::maximum(mse, 1e-9f)) + k_const;
 
 						bits_per_sym = clamp(bits_per_sym, 0.05f, 8.0f);
 
@@ -12667,8 +13922,7 @@ static bool compress_image_full_zstd(
 
 			bool use_dct = enc_cfg.m_use_dct;
 
-			// TODO - tune this threshold
-			const uint32_t SWITCH_TO_DPCM_NUM_COEFF_THRESH = (cur_log_blk.m_grid_width * cur_log_blk.m_grid_height * 45 + 64) >> 7;
+			const uint32_t SWITCH_TO_DPCM_NUM_COEFF_THRESH = xuastc_ldr_hybrid_max_dct_coeff_entries(cur_log_blk.m_grid_width, cur_log_blk.m_grid_height);
 
 			if (use_dct)
 			{
@@ -12676,9 +13930,18 @@ static bool compress_image_full_zstd(
 				{
 					const basist::astc_ldr_t::dct_syms& syms = blk_out.m_packed_dct_plane_data[plane_iter];
 
+					// No DCT symbols. Only LRDO's candidates lack them (the encoder's own blocks always have them): when LRDO is selecting the blocks (ctx.m_pRdo)
+					// such a block has no weight DCT and is coded with DPCM (as the hybrid coder does, see xuastc_ldr_code_block_rows()). Otherwise it's an internal error.
 					if (!syms.m_coeffs.size())
 					{
-						fmt_error_printf("compress_image_full_zstd: internal error - no DCT coeffs\n");
+#if BASISU_SUPPORT_XUASTC_LDR_LRDO
+						if (ctx.m_pRdo)
+						{
+							use_dct = false;
+							break;
+						}
+#endif
+						fmt_error_printf("xuastc_ldr_code_zstd_rows: internal error - no DCT coeffs\n");
 						return false;
 					}
 
@@ -12694,6 +13957,13 @@ static bool compress_image_full_zstd(
 						break;
 					}
 				}
+			}
+
+			// A block the rule sends to DPCM: its weights are the weight DCT round-trip weights, refit them (no DCT is sent for this block)
+			if ((!use_dct) && (dpcm_weight_refit))
+			{
+				if (!xuastc_ldr_refit_dpcm_weights(ctx, bx, by, cur_log_blk))
+					return false;
 			}
 
 			// MSB of mode byte=use DCT
@@ -12793,134 +14063,321 @@ static bool compress_image_full_zstd(
 	} // by
 
 	raw_bits.put_bits(basist::astc_ldr_t::FINAL_SYNC_MARKER, basist::astc_ldr_t::FINAL_SYNC_MARKER_BITS);
-			
+
 	raw_bits.flush();
 	endpoint_dpcm_3bit.flush();
 	endpoint_dpcm_4bit.flush();
 	use_bc_bits.flush();
-		
+
 	mean0_bits.flush();
 	sign_bits.flush();
 	weight2_bits.flush();
 	weight3_bits.flush();
 	weight4_bits.flush();
 
-	// TODO: Make this configurable
-	const uint32_t zstd_level = (global_cfg.m_effort_level >= 3) ? 19 : 9;
-	
-	uint8_vec comp_mode, comp_solid_dpcm, comp_endpoint_dpcm_reuse_indices;
-	uint8_vec comp_use_bc_bits, comp_endpoint_dpcm_3bit, comp_endpoint_dpcm_4bit, comp_endpoint_dpcm_5bit, comp_endpoint_dpcm_6bit, comp_endpoint_dpcm_7bit, comp_endpoint_dpcm_8bit;
+	// Hand the streams to the caller without copying them.
+	coded.m_primary.swap(raw_bits.get_bytes());
+	coded.m_side[cXUASTC_LDR_FULL_ZSTD_SIDE_MODE].swap(mode_bytes);
+	coded.m_side[cXUASTC_LDR_FULL_ZSTD_SIDE_SOLID].swap(solid_dpcm_bytes);
+	coded.m_side[cXUASTC_LDR_FULL_ZSTD_SIDE_EP_REUSE].swap(endpoint_dpcm_reuse_indices);
+	coded.m_side[cXUASTC_LDR_FULL_ZSTD_SIDE_USE_BC].swap(use_bc_bits.get_bytes());
+	coded.m_side[cXUASTC_LDR_FULL_ZSTD_SIDE_EP3].swap(endpoint_dpcm_3bit.get_bytes());
+	coded.m_side[cXUASTC_LDR_FULL_ZSTD_SIDE_EP4].swap(endpoint_dpcm_4bit.get_bytes());
+	coded.m_side[cXUASTC_LDR_FULL_ZSTD_SIDE_EP5].swap(endpoint_dpcm_5bit);
+	coded.m_side[cXUASTC_LDR_FULL_ZSTD_SIDE_EP6].swap(endpoint_dpcm_6bit);
+	coded.m_side[cXUASTC_LDR_FULL_ZSTD_SIDE_EP7].swap(endpoint_dpcm_7bit);
+	coded.m_side[cXUASTC_LDR_FULL_ZSTD_SIDE_EP8].swap(endpoint_dpcm_8bit);
+	coded.m_side[cXUASTC_LDR_FULL_ZSTD_SIDE_MEAN0].swap(mean0_bits.get_bytes());
+	coded.m_side[cXUASTC_LDR_FULL_ZSTD_SIDE_MEAN1].swap(mean1_bytes);
+	coded.m_side[cXUASTC_LDR_FULL_ZSTD_SIDE_RUN].swap(run_bytes);
+	coded.m_side[cXUASTC_LDR_FULL_ZSTD_SIDE_COEFF].swap(coeff_bytes);
+	coded.m_side[cXUASTC_LDR_FULL_ZSTD_SIDE_SIGN].swap(sign_bits.get_bytes());
+	coded.m_side[cXUASTC_LDR_FULL_ZSTD_SIDE_WEIGHT2].swap(weight2_bits.get_bytes());
+	coded.m_side[cXUASTC_LDR_FULL_ZSTD_SIDE_WEIGHT3].swap(weight3_bits.get_bytes());
+	coded.m_side[cXUASTC_LDR_FULL_ZSTD_SIDE_WEIGHT4].swap(weight4_bits.get_bytes());
+	coded.m_side[cXUASTC_LDR_FULL_ZSTD_SIDE_WEIGHT8].swap(weight8_bits);
 
-	// Mode
-	if (!zstd_compress(mode_bytes, comp_mode, zstd_level)) return false;
-	if (!zstd_compress(solid_dpcm_bytes, comp_solid_dpcm, zstd_level)) return false;
-	
-	// Endpoints
-	if (!zstd_compress(endpoint_dpcm_reuse_indices, comp_endpoint_dpcm_reuse_indices, zstd_level)) return false;
-	if (!zstd_compress(use_bc_bits, comp_use_bc_bits, zstd_level)) return false;
-	if (!zstd_compress(endpoint_dpcm_3bit, comp_endpoint_dpcm_3bit, zstd_level)) return false;
-	if (!zstd_compress(endpoint_dpcm_4bit, comp_endpoint_dpcm_4bit, zstd_level)) return false;
-	if (!zstd_compress(endpoint_dpcm_5bit, comp_endpoint_dpcm_5bit, zstd_level)) return false;
-	if (!zstd_compress(endpoint_dpcm_6bit, comp_endpoint_dpcm_6bit, zstd_level)) return false;
-	if (!zstd_compress(endpoint_dpcm_7bit, comp_endpoint_dpcm_7bit, zstd_level)) return false;
-	if (!zstd_compress(endpoint_dpcm_8bit, comp_endpoint_dpcm_8bit, zstd_level)) return false;
+	coded.m_stats = stats;
 
-	// Weights
-	uint8_vec comp_mean0, comp_mean1, comp_run, comp_coeff, comp_weight2, comp_weight3, comp_weight4, comp_weight8;
-		
-	if (!zstd_compress(mean0_bits, comp_mean0, zstd_level)) return false;
-	if (!zstd_compress(mean1_bytes, comp_mean1, zstd_level)) return false;
-	if (!zstd_compress(run_bytes, comp_run, zstd_level)) return false;
-	if (!zstd_compress(coeff_bytes, comp_coeff, zstd_level)) return false;
-	if (!zstd_compress(weight2_bits, comp_weight2, zstd_level)) return false;
-	if (!zstd_compress(weight3_bits, comp_weight3, zstd_level)) return false;
-	if (!zstd_compress(weight4_bits, comp_weight4, zstd_level)) return false;
-	if (!zstd_compress(weight8_bits, comp_weight8, zstd_level)) return false;
+	return true;
+}
+
+// Assembles a complete legacy full ZStd blob from the output of one coding pass (xuastc_ldr_code_zstd_rows()): an xuastc_ldr_full_zstd_header (syntax
+// cFullZStd and the 20 section lengths), the raw_bits section, then the 19 other sections in xuastc_ldr_full_zstd_side_stream order: each one Zstd frame
+// (zstd_level, see xuastc_ldr_full_zstd_level(); empty if the stream is empty), except the sign bits, which are stored raw.
+// tuned_zstd: astc_ldr_encode_config::m_tuned_zstd (see zstd_compress()). job_pool, parallel_frames, debug_output: see xuastc_ldr_zstd_compress_streams().
+// pSection_sizes (optional): receives the 20 sections' stored sizes, in blob order.
+static bool xuastc_ldr_assemble_legacy_zstd_blob(const xuastc_ldr_coded_rows& coded, uint32_t zstd_level, bool tuned_zstd,
+	job_pool& job_pool, bool parallel_frames, bool debug_output, uint8_vec& blob, uint64_t* pSection_sizes = nullptr)
+{
+	// The sections after raw_bits, in order: every stream Zstd compressed, except the sign bits (raw).
+	uint8_vec comp_side[cXUASTC_LDR_FULL_ZSTD_NUM_SIDE_STREAMS];
+	const uint32_t zstd_mask = ((1u << cXUASTC_LDR_FULL_ZSTD_NUM_SIDE_STREAMS) - 1u) & ~(1u << cXUASTC_LDR_FULL_ZSTD_SIDE_SIGN);
+	if (!xuastc_ldr_zstd_compress_streams(cXUASTC_LDR_FULL_ZSTD_NUM_SIDE_STREAMS, coded.m_side, comp_side, zstd_mask, zstd_level, tuned_zstd,
+		job_pool, parallel_frames, debug_output))
+		return false;
+
+	const uint8_vec* pSections[cXUASTC_LDR_FULL_ZSTD_NUM_SIDE_STREAMS];
+	for (uint32_t i = 0; i < cXUASTC_LDR_FULL_ZSTD_NUM_SIDE_STREAMS; i++)
+		pSections[i] = (i == cXUASTC_LDR_FULL_ZSTD_SIDE_SIGN) ? &coded.m_side[i] : &comp_side[i];
 
 	basist::astc_ldr_t::xuastc_ldr_full_zstd_header hdr;
 	clear_obj(hdr);
 
 	hdr.m_flags = (uint8_t)basist::astc_ldr_t::xuastc_ldr_syntax::cFullZStd;
 
-	hdr.m_raw_bits_len = (uint32_t)raw_bits.get_bytes().size();
-	hdr.m_mode_bytes_len = (uint32_t)comp_mode.size();
-	hdr.m_solid_dpcm_bytes_len = (uint32_t)comp_solid_dpcm.size();
+	hdr.m_raw_bits_len = (uint32_t)coded.m_primary.size();
+	hdr.m_mode_bytes_len = (uint32_t)pSections[cXUASTC_LDR_FULL_ZSTD_SIDE_MODE]->size();
+	hdr.m_solid_dpcm_bytes_len = (uint32_t)pSections[cXUASTC_LDR_FULL_ZSTD_SIDE_SOLID]->size();
 
-	hdr.m_endpoint_dpcm_reuse_indices_len = (uint32_t)comp_endpoint_dpcm_reuse_indices.size();
-	hdr.m_use_bc_bits_len = (uint32_t)comp_use_bc_bits.size();
-	hdr.m_endpoint_dpcm_3bit_len = (uint32_t)comp_endpoint_dpcm_3bit.size();
-	hdr.m_endpoint_dpcm_4bit_len = (uint32_t)comp_endpoint_dpcm_4bit.size();
-	hdr.m_endpoint_dpcm_5bit_len = (uint32_t)comp_endpoint_dpcm_5bit.size();
-	hdr.m_endpoint_dpcm_6bit_len = (uint32_t)comp_endpoint_dpcm_6bit.size();
-	hdr.m_endpoint_dpcm_7bit_len = (uint32_t)comp_endpoint_dpcm_7bit.size();
-	hdr.m_endpoint_dpcm_8bit_len = (uint32_t)comp_endpoint_dpcm_8bit.size();
-		
-	hdr.m_mean0_bits_len = (uint32_t)comp_mean0.size();
-	hdr.m_mean1_bytes_len = (uint32_t)comp_mean1.size();
-	hdr.m_run_bytes_len = (uint32_t)comp_run.size();
-	hdr.m_coeff_bytes_len = (uint32_t)comp_coeff.size();
-	hdr.m_sign_bits_len = (uint32_t)sign_bits.get_bytes().size();
-	hdr.m_weight2_bits_len = (uint32_t)comp_weight2.size();
-	hdr.m_weight3_bits_len = (uint32_t)comp_weight3.size();
-	hdr.m_weight4_bits_len = (uint32_t)comp_weight4.size();
-	hdr.m_weight8_bytes_len = (uint32_t)comp_weight8.size();
+	hdr.m_endpoint_dpcm_reuse_indices_len = (uint32_t)pSections[cXUASTC_LDR_FULL_ZSTD_SIDE_EP_REUSE]->size();
+	hdr.m_use_bc_bits_len = (uint32_t)pSections[cXUASTC_LDR_FULL_ZSTD_SIDE_USE_BC]->size();
+	hdr.m_endpoint_dpcm_3bit_len = (uint32_t)pSections[cXUASTC_LDR_FULL_ZSTD_SIDE_EP3]->size();
+	hdr.m_endpoint_dpcm_4bit_len = (uint32_t)pSections[cXUASTC_LDR_FULL_ZSTD_SIDE_EP4]->size();
+	hdr.m_endpoint_dpcm_5bit_len = (uint32_t)pSections[cXUASTC_LDR_FULL_ZSTD_SIDE_EP5]->size();
+	hdr.m_endpoint_dpcm_6bit_len = (uint32_t)pSections[cXUASTC_LDR_FULL_ZSTD_SIDE_EP6]->size();
+	hdr.m_endpoint_dpcm_7bit_len = (uint32_t)pSections[cXUASTC_LDR_FULL_ZSTD_SIDE_EP7]->size();
+	hdr.m_endpoint_dpcm_8bit_len = (uint32_t)pSections[cXUASTC_LDR_FULL_ZSTD_SIDE_EP8]->size();
 
-	comp_data.reserve(8192);
-	
-	comp_data.resize(sizeof(hdr));
-	memcpy(comp_data.data(), &hdr, sizeof(hdr));
+	hdr.m_mean0_bits_len = (uint32_t)pSections[cXUASTC_LDR_FULL_ZSTD_SIDE_MEAN0]->size();
+	hdr.m_mean1_bytes_len = (uint32_t)pSections[cXUASTC_LDR_FULL_ZSTD_SIDE_MEAN1]->size();
+	hdr.m_run_bytes_len = (uint32_t)pSections[cXUASTC_LDR_FULL_ZSTD_SIDE_RUN]->size();
+	hdr.m_coeff_bytes_len = (uint32_t)pSections[cXUASTC_LDR_FULL_ZSTD_SIDE_COEFF]->size();
+	hdr.m_sign_bits_len = (uint32_t)pSections[cXUASTC_LDR_FULL_ZSTD_SIDE_SIGN]->size();
+	hdr.m_weight2_bits_len = (uint32_t)pSections[cXUASTC_LDR_FULL_ZSTD_SIDE_WEIGHT2]->size();
+	hdr.m_weight3_bits_len = (uint32_t)pSections[cXUASTC_LDR_FULL_ZSTD_SIDE_WEIGHT3]->size();
+	hdr.m_weight4_bits_len = (uint32_t)pSections[cXUASTC_LDR_FULL_ZSTD_SIDE_WEIGHT4]->size();
+	hdr.m_weight8_bytes_len = (uint32_t)pSections[cXUASTC_LDR_FULL_ZSTD_SIDE_WEIGHT8]->size();
 
-	comp_data.append(raw_bits.get_bytes());
-	comp_data.append(comp_mode);
-	comp_data.append(comp_solid_dpcm);
-	
-	comp_data.append(comp_endpoint_dpcm_reuse_indices);
-	comp_data.append(comp_use_bc_bits);
-	comp_data.append(comp_endpoint_dpcm_3bit);
-	comp_data.append(comp_endpoint_dpcm_4bit);
-	comp_data.append(comp_endpoint_dpcm_5bit);
-	comp_data.append(comp_endpoint_dpcm_6bit);
-	comp_data.append(comp_endpoint_dpcm_7bit);
-	comp_data.append(comp_endpoint_dpcm_8bit);
+	uint64_t total_size = sizeof(hdr) + (uint64_t)coded.m_primary.size();
+	for (uint32_t i = 0; i < cXUASTC_LDR_FULL_ZSTD_NUM_SIDE_STREAMS; i++)
+		total_size += pSections[i]->size();
 
-	comp_data.append(comp_mean0);
-	comp_data.append(comp_mean1);
-	comp_data.append(comp_run);
-	comp_data.append(comp_coeff);
-	comp_data.append(sign_bits.get_bytes());
-	comp_data.append(comp_weight2);
-	comp_data.append(comp_weight3);
-	comp_data.append(comp_weight4);
-	comp_data.append(comp_weight8);
-
-	if (comp_data.size() > UINT32_MAX)
+	if (total_size > UINT32_MAX)
 		return false;
 
-	if ((global_cfg.m_debug_images) || (global_cfg.m_debug_output))
+	blob.resize(0);
+	blob.reserve((size_t)total_size);
+	blob.append((const uint8_t*)&hdr, sizeof(hdr));
+
+	blob.append(coded.m_primary);
+
+	for (uint32_t i = 0; i < cXUASTC_LDR_FULL_ZSTD_NUM_SIDE_STREAMS; i++)
+		blob.append(*pSections[i]);
+
+	assert(blob.size() == total_size);
+
+	if (pSection_sizes)
 	{
-		image input_img(width, height);
-		image coded_img(width, height);
+		pSection_sizes[0] = coded.m_primary.size();
+		for (uint32_t i = 0; i < cXUASTC_LDR_FULL_ZSTD_NUM_SIDE_STREAMS; i++)
+			pSection_sizes[1 + i] = pSections[i]->size();
+	}
 
-		vector2D<astc_helpers::astc_block> phys_blocks(num_blocks_x, num_blocks_y);
+	return true;
+}
 
-		for (uint32_t by = 0; by < num_blocks_y; by++)
+static bool xuastc_ldr_write_striped_container(const basist::astc_ldr_t::xuastc_ldr_striped_syntax_desc& desc, uint32_t flags, uint32_t num_stripes,
+	const uint32_t stripe_rows[], const uint32_t stripe_len[], const uint8_vec& primaries,
+	const uint8_vec side_sections[], const uint32_t side_ofs[][XUASTC_LDR_MAX_CODED_SIDE_STREAMS],
+	uint8_vec& blob);
+
+// Codes a full ZStd level split into num_stripes (>= 2) stripes of stripe_rows[] block rows into a striped full ZStd container (syntax 5, see
+// basist::astc_ldr_t::XUASTC_LDR_STRIPED_ZSTD_SYNTAX): every stripe through xuastc_ldr_code_zstd_rows() and self-validated, each into its own result slot
+// (xuastc_ldr_run_jobs()), then merged in stripe order (its raw_bits section is its primary section, its 19 other streams are appended to the level's streams;
+// each stripe starts and ends them on a byte boundary), then each level stream becomes ONE Zstd frame, exactly like a legacy blob's
+// (xuastc_ldr_full_zstd_level(), astc_ldr_encode_config::m_tuned_zstd; the sign bits stay raw), and the container is written (no flags: never primed). The
+// caller validates the whole container. raw_sizes[]/stored_sizes[]: as compress_image_full_zstd()'s (raw: summed over the stripes; stored raw_bits: all the
+// stripes' raw_bits sections).
+static bool xuastc_ldr_code_striped_zstd_level(xuastc_ldr_level_ctx& ctx, uint32_t num_stripes, const uint32_t stripe_rows[], uint8_vec& comp_data,
+	uint64_t raw_sizes[], uint64_t stored_sizes[], job_pool& job_pool)
+{
+	const astc_ldr_encode_config& global_cfg = ctx.m_global_cfg;
+
+	const basist::astc_ldr_t::xuastc_ldr_striped_syntax_desc* pDesc = basist::astc_ldr_t::xuastc_ldr_get_striped_syntax_desc(basist::astc_ldr_t::XUASTC_LDR_STRIPED_ZSTD_SYNTAX);
+	if ((!pDesc) || (pDesc->m_num_side != cXUASTC_LDR_FULL_ZSTD_NUM_SIDE_STREAMS) || (num_stripes < 2) || (num_stripes > basist::astc_ldr_t::XUASTC_LDR_MAX_STRIPES))
+		return false;
+
+	if (global_cfg.m_debug_output)
+		fmt_debug_printf("XUASTC LDR striped level: syntax {}, {} stripes, primed models: false, {}x{} blocks\n", (uint32_t)pDesc->m_syntax, num_stripes, ctx.m_num_blocks_x, ctx.m_num_blocks_y);
+
+	uint32_t stripe_len[basist::astc_ldr_t::XUASTC_LDR_MAX_STRIPES];
+	uint8_vec primaries; // the stripes' raw_bits sections, in row order
+
+	// The level's raw side streams (every stripe's data, in stripe order) and where each stripe starts in them.
+	uint8_vec side_streams[cXUASTC_LDR_FULL_ZSTD_NUM_SIDE_STREAMS];
+	uint32_t side_ofs[basist::astc_ldr_t::XUASTC_LDR_MAX_STRIPES][XUASTC_LDR_MAX_CODED_SIDE_STREAMS];
+	clear_obj(side_ofs);
+
+	for (uint32_t i = 0; i < (1 + cXUASTC_LDR_FULL_ZSTD_NUM_SIDE_STREAMS); i++)
+		raw_sizes[i] = 0;
+
+	// Every stripe's first block row
+	uint32_t stripe_first_row[basist::astc_ldr_t::XUASTC_LDR_MAX_STRIPES];
+	uint32_t first_row = 0;
+	for (uint32_t stripe_index = 0; stripe_index < num_stripes; stripe_index++)
+	{
+		stripe_first_row[stripe_index] = first_row;
+		first_row += stripe_rows[stripe_index];
+	}
+
+	if (first_row != ctx.m_num_blocks_y)
+		return false;
+
+	// One stripe's coding pass output (freed by the merge) and its self-validation result.
+	struct zstd_stripe_result
+	{
+		xuastc_ldr_coded_rows m_coded;
+		double m_validate_ms = -1.0;	// >= 0: the stripe's self-validation passed, in this many ms (its debug line is printed by the merge)
+		bool m_ok = false;
+	};
+	zstd_stripe_result stripe_results[basist::astc_ldr_t::XUASTC_LDR_MAX_STRIPES];
+
+	// Codes stripe stripe_index into its result slot: its rows, then, if astc_ldr_encode_config::m_self_validate, it's decoded back (its raw_bits section and
+	// raw side streams: exactly what the transcoder's stripe sees) and every block is verified. It only reads the const ctx and writes its own result slot and
+	// its own block rows of ctx's full-image arrays. pStop: see xuastc_ldr_run_jobs().
+	// With more than one thread (and astc_ldr_encode_config::m_parallel_stripes), every stripe is a job on job_pool, else they're coded one after another
+	// here. The stripes are independent and the merge below runs in stripe order, so the output is byte-identical whatever the thread count or the
+	// completion order. Exception: on x87 hosts that change the calling thread's FPU control word (e.g. D3D9 without FPU_PRESERVE) the workers keep the
+	// default one, so stripes coded on them may differ from serially coded ones (the DPCM weight refit, and with an RDO level LRDO's prices, use
+	// float math; valid output either way; see FT-X87-HOST-FPU-CW-1 [todo: x87 control word check]). A failing stripe sets the shared failed
+	// flag: the others stop at their next block row.
+	const xuastc_ldr_level_ctx& const_ctx = ctx;
+	auto code_stripe = [&const_ctx, &global_cfg, &stripe_results, &stripe_first_row, stripe_rows, num_stripes](uint32_t stripe_index, const std::atomic<bool>* pStop) -> bool
+	{
+		zstd_stripe_result& res = stripe_results[stripe_index];
+		const uint32_t cur_first_row = stripe_first_row[stripe_index], num_rows = stripe_rows[stripe_index];
+
+		if (!xuastc_ldr_code_zstd_rows(const_ctx, cur_first_row, cur_first_row + num_rows, res.m_coded, pStop))
+			return false;
+
+		if (res.m_coded.m_primary.size() > UINT32_MAX)
+			return false;
+
+		if ((global_cfg.m_self_validate) && (!xuastc_ldr_self_validate(res.m_coded.m_primary.get_ptr(), res.m_coded.m_primary.size(), const_ctx.m_width, const_ctx.m_height,
+			const_ctx.m_enc_cfg.m_cem_enc_params.m_decode_mode_srgb, const_ctx.m_has_alpha, const_ctx.m_enc_cfg.m_use_dct ? const_ctx.m_int_q : 0,
+			const_ctx.m_coded_blocks, cur_first_row, num_rows, stripe_index, num_stripes, 0, global_cfg, res.m_coded.m_side, basist::astc_ldr_t::XUASTC_LDR_STRIPED_ZSTD_SYNTAX,
+			&res.m_validate_ms)))
+			return false;
+
+		res.m_ok = true;
+		return true;
+	};
+
+	interval_timer stripes_tm;
+	stripes_tm.start();
+
+	const bool parallel_stripes = xuastc_ldr_run_jobs(job_pool, num_stripes, nullptr, global_cfg.m_parallel_stripes, code_stripe);
+
+	if (global_cfg.m_debug_output)
+		fmt_debug_printf("XUASTC LDR stripes: {} coded {} ({} threads), {} secs\n", num_stripes, parallel_stripes ? "in parallel" : "serially",
+			parallel_stripes ? (uint32_t)job_pool.get_total_threads() : 1, stripes_tm.get_elapsed_secs());
+
+	// Merge the stripes in stripe order (the stats, the debug lines, the level side streams and the primary sections), freeing each one's buffers.
+	for (uint32_t stripe_index = 0; stripe_index < num_stripes; stripe_index++)
+	{
+		zstd_stripe_result& res = stripe_results[stripe_index];
+		if (!res.m_ok)
+			return false;
+
+		const xuastc_ldr_coded_rows& coded = res.m_coded;
+		const uint32_t num_rows = stripe_rows[stripe_index];
+		const uint32_t cur_first_row = stripe_first_row[stripe_index];
+
+		ctx.m_stats.add(coded.m_stats);
+		if ((global_cfg.m_debug_output) && (res.m_validate_ms >= 0.0))
+			xuastc_ldr_print_self_validate_ok(num_rows * ctx.m_num_blocks_x, res.m_validate_ms);
+
+		raw_sizes[0] += coded.m_primary.size();
+
+		// This stripe's data goes at the current end of each level side stream. The decoder rejects decompressed side streams > INT32_MAX bytes.
+		for (uint32_t k = 0; k < cXUASTC_LDR_FULL_ZSTD_NUM_SIDE_STREAMS; k++)
 		{
-			for (uint32_t bx = 0; bx < num_blocks_x; bx++)
+			side_ofs[stripe_index][k] = (uint32_t)side_streams[k].size();
+			raw_sizes[1 + k] += coded.m_side[k].size();
+			side_streams[k].append(coded.m_side[k]);
+			if (side_streams[k].size() > (size_t)INT32_MAX)
+				return false;
+		}
+
+		if (global_cfg.m_debug_output)
+			fmt_debug_printf("XUASTC LDR stripe {}: block rows [{},{}), {} bytes\n", stripe_index, cur_first_row, cur_first_row + num_rows, coded.m_primary.size_u32());
+
+		stripe_len[stripe_index] = coded.m_primary.size_u32();
+		primaries.append(coded.m_primary);
+
+		res.m_coded.clear();
+	}
+
+	// Each side stream becomes one section: ONE Zstd frame for the whole level (or empty), except the raw sign bits.
+	uint8_vec side_sections[cXUASTC_LDR_FULL_ZSTD_NUM_SIDE_STREAMS];
+	if (!xuastc_ldr_zstd_compress_streams(cXUASTC_LDR_FULL_ZSTD_NUM_SIDE_STREAMS, side_streams, side_sections, pDesc->m_zstd_side_mask,
+		xuastc_ldr_full_zstd_level(global_cfg), global_cfg.m_tuned_zstd, job_pool, global_cfg.m_parallel_stripes, global_cfg.m_debug_output))
+		return false;
+
+	for (uint32_t k = 0; k < cXUASTC_LDR_FULL_ZSTD_NUM_SIDE_STREAMS; k++)
+	{
+		if (!((pDesc->m_zstd_side_mask >> k) & 1))
+			side_sections[k].swap(side_streams[k]);
+	}
+
+	if (!xuastc_ldr_write_striped_container(*pDesc, 0, num_stripes, stripe_rows, stripe_len, primaries, side_sections, side_ofs, comp_data))
+		return false;
+
+	stored_sizes[0] = primaries.size();
+	for (uint32_t k = 0; k < cXUASTC_LDR_FULL_ZSTD_NUM_SIDE_STREAMS; k++)
+		stored_sizes[1 + k] = side_sections[k].size();
+
+	return true;
+}
+
+// -debug / -debug_images, after a level is coded: checks that every coded block decodes identically through decode_block() and
+// decode_block_xuastc_ldr() (in the file's decode profile), writes <prefix>input_img.png (input_blocks: the blocks before supercompression/LZ-RDO) and
+// <prefix>coded_img.png (-debug_images), and prints the image metrics and ASTC statistics (-debug). Shared by the full ZStd, arith/hybrid and plain ASTC
+// paths. err_tag: the first of the two "decode_block() failed (n)" numbers in the error messages.
+// Plain ASTC LZ-RDO full ASTC (astcg) candidates are requested for this encode (compress_image()): plain ASTC output, LZ-RDO (m_rdo_level > 0, LRDO
+// compiled in), the option on, astcg selected. Only then can the output hold blocks outside the XUASTC LDR subset.
+static bool plain_astc_lz_rdo_full_cands_active(const astc_ldr_encode_config& global_cfg)
+{
+	return (BASISU_SUPPORT_XUASTC_LDR_LRDO != 0) && (global_cfg.m_plain_astc_output) && (global_cfg.m_rdo_level > 0) && (global_cfg.m_lz_rdo_full_cands) &&
+		(global_cfg.m_use_astcg);
+}
+
+static bool debug_check_coded_blocks(const image& orig_img, const vector2D<astc_helpers::log_astc_block>& coded_blocks, const vector2D<astc_helpers::log_astc_block>& input_blocks,
+	const astc_ldr_encode_config& global_cfg, const ldr_astc_block_encode_image_high_level_config& enc_cfg, uint32_t err_tag, bool sharpen_note)
+{
+	if ((!global_cfg.m_debug_images) && (!global_cfg.m_debug_output))
+		return true;
+
+	const uint32_t width = orig_img.get_width(), height = orig_img.get_height();
+	const uint32_t block_width = global_cfg.m_astc_block_width, block_height = global_cfg.m_astc_block_height;
+	const uint32_t num_blocks_x = coded_blocks.get_width(), num_blocks_y = coded_blocks.get_height();
+	const astc_helpers::decode_mode dec_mode = enc_cfg.m_cem_enc_params.m_decode_mode_srgb ? astc_helpers::cDecodeModeSRGB8 : astc_helpers::cDecodeModeLDR8;
+
+	image input_img(width, height);
+	image coded_img(width, height);
+
+	for (uint32_t by = 0; by < num_blocks_y; by++)
+	{
+		for (uint32_t bx = 0; bx < num_blocks_x; bx++)
+		{
+			const astc_helpers::log_astc_block& log_blk = coded_blocks(bx, by);
+
+			color_rgba block_pixels[astc_ldr::ASTC_LDR_MAX_BLOCK_PIXELS];
+
+			bool status = astc_helpers::decode_block(log_blk, block_pixels, block_width, block_height, dec_mode);
+			if (!status)
 			{
-				const astc_helpers::log_astc_block& log_blk = coded_blocks(bx, by);
+				fmt_error_printf("astc_helpers::decode_block() failed ({})\n", err_tag);
+				return false;
+			}
 
-				color_rgba block_pixels[astc_ldr::ASTC_LDR_MAX_BLOCK_PIXELS];
-
-				bool status = astc_helpers::decode_block(log_blk, block_pixels, block_width, block_height, enc_cfg.m_cem_enc_params.m_decode_mode_srgb ? astc_helpers::cDecodeModeSRGB8 : astc_helpers::cDecodeModeLDR8);
-				if (!status)
-				{
-					fmt_error_printf("astc_helpers::decode_block() failed (1)\n");
-					return false;
-				}
-
-				// Be positive the logical block can be unpacked correctly as XUASTC LDR.
+			// Be positive the logical block can be unpacked correctly as XUASTC LDR (skipped only for blocks outside the subset when LZ-RDO full ASTC
+			// candidates are active: those blocks may be chosen)
+			if ((!plain_astc_lz_rdo_full_cands_active(global_cfg)) || (astcg::find_xuastc_trial_mode_index(block_width, block_height, log_blk) >= -1))
+			{
 				color_rgba block_pixels_alt[astc_ldr::ASTC_LDR_MAX_BLOCK_PIXELS];
-				bool status_alt = astc_helpers::decode_block_xuastc_ldr(log_blk, block_pixels_alt, block_width, block_height, enc_cfg.m_cem_enc_params.m_decode_mode_srgb ? astc_helpers::cDecodeModeSRGB8 : astc_helpers::cDecodeModeLDR8);
+				bool status_alt = astc_helpers::decode_block_xuastc_ldr(log_blk, block_pixels_alt, block_width, block_height, dec_mode);
 				if (!status_alt)
 				{
 					fmt_error_printf("astc_helpers::decode_block_xuastc_ldr() failed\n");
@@ -12932,85 +14389,211 @@ static bool compress_image_full_zstd(
 					fmt_error_printf("astc_helpers::decode_block_xuastc_ldr() decode pixel mismatch\n");
 					return false;
 				}
+			}
 
-				coded_img.set_block_clipped(block_pixels, bx * block_width, by * block_height, block_width, block_height);
-								
-				if (global_cfg.m_debug_images)
+			coded_img.set_block_clipped(block_pixels, bx * block_width, by * block_height, block_width, block_height);
+
+			if (global_cfg.m_debug_images)
+			{
+				// input image
+				status = astc_helpers::decode_block(input_blocks(bx, by), block_pixels, block_width, block_height, dec_mode);
+				if (!status)
 				{
-					// input image
-
-					status = astc_helpers::decode_block(input_blocks(bx, by), block_pixels, block_width, block_height, enc_cfg.m_cem_enc_params.m_decode_mode_srgb ? astc_helpers::cDecodeModeSRGB8 : astc_helpers::cDecodeModeLDR8);
-					if (!status)
-					{
-						fmt_error_printf("astc_helpers::decode_block() failed (2)\n");
-						return false;
-					}
-
-					input_img.set_block_clipped(block_pixels, bx * block_width, by * block_height, block_width, block_height);
+					fmt_error_printf("astc_helpers::decode_block() failed ({})\n", err_tag + 1);
+					return false;
 				}
 
-			} // bx
+				input_img.set_block_clipped(block_pixels, bx * block_width, by * block_height, block_width, block_height);
+			}
 
-		} //by 
+		} // bx
 
-		if (global_cfg.m_debug_images)
-		{
-			save_png(global_cfg.m_debug_file_prefix + "input_img.png", input_img);
-			debug_printf("Wrote input_img.png\n");
+	} // by
 
-			save_png(global_cfg.m_debug_file_prefix + "coded_img.png", coded_img);
-			debug_printf("Wrote coded_img.png\n");
-		}
+	if (global_cfg.m_debug_images)
+	{
+		save_png(global_cfg.m_debug_file_prefix + "input_img.png", input_img);
+		debug_printf("Wrote input_img.png\n");
 
-		if ((global_cfg.m_debug_output) && (global_cfg.m_debug_output_image_metrics))
-		{
-			debug_printf("Orig image vs. coded img:\n");
-			print_image_metrics(orig_img, coded_img);
-
-			debug_printf("display_astc_statistics:\n");
-			display_astc_statistics(coded_blocks, block_width, block_height, orig_img.get_width(), orig_img.get_height(), false);
-		}
+		save_png(global_cfg.m_debug_file_prefix + "coded_img.png", coded_img);
+		debug_printf("Wrote coded_img.png\n");
 	}
+
+	if ((global_cfg.m_debug_output) && (global_cfg.m_debug_output_image_metrics))
+	{
+		if ((sharpen_note) && (global_cfg.m_sharpen_flag) && std::isfinite(global_cfg.m_sharpen_amount) && (global_cfg.m_sharpen_amount > 0.0f) && std::isfinite(global_cfg.m_sharpen_sigma) && (global_cfg.m_sharpen_sigma > 0.0f))
+			debug_printf("Sharepened orig image vs. coded img:\n");
+		else
+			debug_printf("Orig image vs. coded img:\n");
+
+		if (!print_ldr_image_metrics_maybe_fast(orig_img, coded_img, global_cfg.m_use_fast_metrics, global_cfg.m_verify_fast_metrics) &&
+			(global_cfg.m_verify_fast_metrics || basisu_get_verify_fast_metrics()))
+			return false;
+
+		debug_printf("display_astc_statistics:\n");
+		display_astc_statistics(coded_blocks, block_width, block_height, orig_img.get_width(), orig_img.get_height(), false);
+	}
+
+	return true;
+}
+
+// Codes a full ZStd level: num_stripes <= 1: into a legacy full ZStd blob (xuastc_ldr_code_zstd_rows() for all block rows, then
+// xuastc_ldr_assemble_legacy_zstd_blob()), else into a striped full ZStd container (xuastc_ldr_code_striped_zstd_level(), stripe_rows[]: the stripes' block
+// rows), then optionally self-validates it, writes the debug images and prints the debug statistics.
+static bool compress_image_full_zstd(
+	const image& orig_img, uint8_vec& comp_data, vector2D<astc_helpers::log_astc_block>& coded_blocks,
+	const astc_ldr_encode_config& global_cfg,
+	job_pool& job_pool,
+	ldr_astc_block_encode_image_high_level_config& enc_cfg,	const ldr_astc_block_encode_image_output& enc_out,
+	uint32_t num_stripes, const uint32_t stripe_rows[])
+{
+	const uint32_t width = orig_img.get_width(), height = orig_img.get_height();
+
+	const uint32_t block_width = global_cfg.m_astc_block_width;
+	const uint32_t block_height = global_cfg.m_astc_block_height;
+	const uint32_t total_block_pixels = block_width * block_height;
+
+	const uint32_t total_pixels = width * height;
+	const uint32_t num_blocks_x = (width + block_width - 1) / block_width;
+	const uint32_t num_blocks_y = (height + block_height - 1) / block_height;
+	const uint32_t total_blocks = num_blocks_x * num_blocks_y;
+	const bool has_alpha = orig_img.has_alpha();
+	const int int_q = clamp<int>((int)std::round(global_cfg.m_dct_quality * 2.0f), 0, 200);
+
+	coded_blocks.resize(num_blocks_x, num_blocks_y);
+	for (uint32_t y = 0; y < num_blocks_y; y++)
+		for (uint32_t x = 0; x < num_blocks_x; x++)
+			coded_blocks(x, y).clear();
+
+	vector2D<astc_helpers::log_astc_block> input_blocks;
+	if (global_cfg.m_debug_images)
+	{
+		input_blocks.resize(num_blocks_x, num_blocks_y);
+
+		for (uint32_t y = 0; y < num_blocks_y; y++)
+			for (uint32_t x = 0; x < num_blocks_x; x++)
+				input_blocks(x, y).clear();
+	}
+
+	vector2D<basist::astc_ldr_t::prev_block_state_full_zstd> prev_block_states(num_blocks_x, num_blocks_y);
+
+	// The level context's arith/hybrid-only arrays stay empty (nothing allocated).
+	vector2D<basist::astc_ldr_t::prev_block_state> unused_prev_block_states;
+	image unused_vis_img;
+
+	xuastc_ldr_level_ctx ctx(global_cfg, enc_cfg, enc_out, coded_blocks, unused_prev_block_states, input_blocks, unused_vis_img);
+	ctx.m_pZstd_prev_block_states = &prev_block_states;
+	ctx.m_width = width;
+	ctx.m_height = height;
+	ctx.m_block_width = block_width;
+	ctx.m_block_height = block_height;
+	ctx.m_total_block_pixels = total_block_pixels;
+	ctx.m_num_blocks_x = num_blocks_x;
+	ctx.m_num_blocks_y = num_blocks_y;
+	ctx.m_has_alpha = has_alpha;
+	ctx.m_int_q = int_q;
+
+#if BASISU_SUPPORT_XUASTC_LDR_LRDO
+	// LRDO (astc_ldr_encode_config::m_rdo_level > 0): the per-level data (see compress_image())
+	std::unique_ptr<lrdo::level_data, void (*)(lrdo::level_data*)> pLrdo(nullptr, lrdo::zstd_delete_level);
+	if (global_cfg.m_rdo_level)
+	{
+		pLrdo.reset(lrdo::zstd_new_level(ctx, orig_img, global_cfg, enc_cfg, enc_out, num_blocks_x, num_blocks_y, job_pool));
+		if (!pLrdo)
+		{
+			fmt_error_printf("XUASTC LDR RDO: zstd_new_level() failed (out of memory, an invalid pre-pass block or a failed RDO-0 prior pass)\n");
+			return false;
+		}
+
+		ctx.m_pRdo = pLrdo.get();
+	}
+#endif
+
+	// The DPCM weight refit's image (xuastc_ldr_refit_dpcm_weights()). Set only now, after LRDO's RDO-0 prior pass (zstd_new_level()), so that pass
+	// codes the pre-pass blocks unrefit and LRDO output stays unchanged; at RDO 0 every pass refits, with LRDO none does (ctx.m_pRdo).
+	ctx.m_pOrig_img = &orig_img;
+
+	// Not split: code all block rows into a single legacy blob (the coding pass's buffers are freed before self-validation). Split: a striped container.
+	// Section k's raw (uncompressed) and stored sizes, k in blob order (0 = raw_bits, 1 + xuastc_ldr_full_zstd_side_stream), for the debug output.
+	uint64_t raw_sizes[1 + cXUASTC_LDR_FULL_ZSTD_NUM_SIDE_STREAMS], stored_sizes[1 + cXUASTC_LDR_FULL_ZSTD_NUM_SIDE_STREAMS];
+	if (num_stripes <= 1)
+	{
+		xuastc_ldr_coded_rows coded;
+		if (!xuastc_ldr_code_zstd_rows(ctx, 0, num_blocks_y, coded))
+			return false;
+
+		ctx.m_stats.add(coded.m_stats);
+
+		raw_sizes[0] = coded.m_primary.size();
+		for (uint32_t i = 0; i < cXUASTC_LDR_FULL_ZSTD_NUM_SIDE_STREAMS; i++)
+			raw_sizes[1 + i] = coded.m_side[i].size();
+
+		if (!xuastc_ldr_assemble_legacy_zstd_blob(coded, xuastc_ldr_full_zstd_level(global_cfg), global_cfg.m_tuned_zstd,
+			job_pool, global_cfg.m_parallel_stripes, global_cfg.m_debug_output, comp_data, stored_sizes))
+			return false;
+	}
+	else if (!xuastc_ldr_code_striped_zstd_level(ctx, num_stripes, stripe_rows, comp_data, raw_sizes, stored_sizes, job_pool))
+	{
+		return false;
+	}
+
+	// Optionally decode the data back (a striped container: end to end, through the transcoder's container-aware entry, in addition to the per-stripe
+	// checks) and verify every block (see astc_ldr_encode_config::m_self_validate)
+	if ((global_cfg.m_self_validate) && (!xuastc_ldr_self_validate(comp_data.get_ptr(), comp_data.size(), width, height,
+		enc_cfg.m_cem_enc_params.m_decode_mode_srgb, has_alpha, enc_cfg.m_use_dct ? int_q : 0,
+		coded_blocks, 0, UINT32_MAX, 0, (num_stripes > 1) ? num_stripes : 1, 0, global_cfg)))
+		return false;
+
+#if BASISU_SUPPORT_XUASTC_LDR_LRDO
+	// LRDO statistics (debug output) and debug images (debug images)
+	if (pLrdo)
+		lrdo::zstd_finish_level(*pLrdo, global_cfg);
+#endif
+
+	if (!debug_check_coded_blocks(orig_img, coded_blocks, input_blocks, global_cfg, enc_cfg, 1, false))
+		return false;
 
 	if (global_cfg.m_debug_output)
 	{
+		const uint64_t* pRaw = raw_sizes + 1;
+		const uint64_t* pComp = stored_sizes + 1;
+
 		fmt_debug_printf("Zstd compressed sizes:\n");
 
-		fmt_debug_printf(" Raw bytes: {}\n", (uint64_t)raw_bits.get_bytes().size());
-		fmt_debug_printf(" Mode bytes: {}, comp size: {}\n", (uint64_t)mode_bytes.size(), (uint64_t)comp_mode.size());
-		fmt_debug_printf(" Solid DPCM bytes: {}, comp size: {}\n", (uint64_t)solid_dpcm_bytes.size(), (uint64_t)comp_solid_dpcm.size());
-		
-		fmt_debug_printf(" \n Endpoint DPCM Reuse Bytes: {}, comp size: {}\n", (uint64_t)endpoint_dpcm_reuse_indices.size(), (uint64_t)comp_endpoint_dpcm_reuse_indices.size());
-		fmt_debug_printf(" Use BC bits bytes: {}, comp_size: {}\n", (uint64_t)use_bc_bits.get_bytes().size(), (uint64_t)comp_use_bc_bits.size());
-		fmt_debug_printf(" Endpoint DPCM 3 bits: {}, comp size: {}\n", (uint64_t)endpoint_dpcm_3bit.get_bytes().size(), (uint64_t)comp_endpoint_dpcm_3bit.size());
-		fmt_debug_printf(" Endpoint DPCM 4 bits: {}, comp size: {}\n", (uint64_t)endpoint_dpcm_4bit.get_bytes().size(), (uint64_t)comp_endpoint_dpcm_4bit.size());
-		fmt_debug_printf(" Endpoint DPCM 5 bits: {}, comp size: {}\n", (uint64_t)endpoint_dpcm_5bit.size(), (uint64_t)comp_endpoint_dpcm_5bit.size());
-		fmt_debug_printf(" Endpoint DPCM 6 bits: {}, comp size: {}\n", (uint64_t)endpoint_dpcm_6bit.size(), (uint64_t)comp_endpoint_dpcm_6bit.size());
-		fmt_debug_printf(" Endpoint DPCM 7 bits: {}, comp size: {}\n", (uint64_t)endpoint_dpcm_7bit.size(), (uint64_t)comp_endpoint_dpcm_7bit.size());
-		fmt_debug_printf(" Endpoint DPCM 8 bits: {}, comp size: {}\n", (uint64_t)endpoint_dpcm_8bit.size(), (uint64_t)comp_endpoint_dpcm_8bit.size());
+		fmt_debug_printf(" Raw bytes: {}\n", raw_sizes[0]);
+		fmt_debug_printf(" Mode bytes: {}, comp size: {}\n", pRaw[cXUASTC_LDR_FULL_ZSTD_SIDE_MODE], pComp[cXUASTC_LDR_FULL_ZSTD_SIDE_MODE]);
+		fmt_debug_printf(" Solid DPCM bytes: {}, comp size: {}\n", pRaw[cXUASTC_LDR_FULL_ZSTD_SIDE_SOLID], pComp[cXUASTC_LDR_FULL_ZSTD_SIDE_SOLID]);
 
-		fmt_debug_printf(" \n Mean0 bytes: {} comp size: {}\n", (uint64_t)mean0_bits.get_bytes().size(), (uint64_t)comp_mean0.size());
-		fmt_debug_printf(" Mean1 bytes: {} comp size: {}\n", (uint64_t)mean1_bytes.size(), (uint64_t)comp_mean1.size());
-		fmt_debug_printf(" Run bytes: {} comp size: {}\n", (uint64_t)run_bytes.size(), (uint64_t)comp_run.size());
-		fmt_debug_printf(" Coeff bytes: {} comp size: {}\n", (uint64_t)coeff_bytes.size(), (uint64_t)comp_coeff.size());
-		fmt_debug_printf(" Sign bytes: {}\n", (uint64_t)sign_bits.get_bytes().size());
-		fmt_debug_printf(" Weight2 bytes: {} comp size: {}\n", (uint64_t)weight2_bits.get_bytes().size(), (uint64_t)comp_weight2.size());
-		fmt_debug_printf(" Weight3 bytes: {} comp size: {}\n", (uint64_t)weight3_bits.get_bytes().size(), (uint64_t)comp_weight3.size());
-		fmt_debug_printf(" Weight4 bytes: {} comp size: {}\n", (uint64_t)weight4_bits.get_bytes().size(), (uint64_t)comp_weight4.size());
-		fmt_debug_printf(" Weight8 bytes: {} comp size: {}\n", (uint64_t)weight8_bits.size(), (uint64_t)comp_weight8.size());
+		fmt_debug_printf(" \n Endpoint DPCM Reuse Bytes: {}, comp size: {}\n", pRaw[cXUASTC_LDR_FULL_ZSTD_SIDE_EP_REUSE], pComp[cXUASTC_LDR_FULL_ZSTD_SIDE_EP_REUSE]);
+		fmt_debug_printf(" Use BC bits bytes: {}, comp_size: {}\n", pRaw[cXUASTC_LDR_FULL_ZSTD_SIDE_USE_BC], pComp[cXUASTC_LDR_FULL_ZSTD_SIDE_USE_BC]);
+		fmt_debug_printf(" Endpoint DPCM 3 bits: {}, comp size: {}\n", pRaw[cXUASTC_LDR_FULL_ZSTD_SIDE_EP3], pComp[cXUASTC_LDR_FULL_ZSTD_SIDE_EP3]);
+		fmt_debug_printf(" Endpoint DPCM 4 bits: {}, comp size: {}\n", pRaw[cXUASTC_LDR_FULL_ZSTD_SIDE_EP4], pComp[cXUASTC_LDR_FULL_ZSTD_SIDE_EP4]);
+		fmt_debug_printf(" Endpoint DPCM 5 bits: {}, comp size: {}\n", pRaw[cXUASTC_LDR_FULL_ZSTD_SIDE_EP5], pComp[cXUASTC_LDR_FULL_ZSTD_SIDE_EP5]);
+		fmt_debug_printf(" Endpoint DPCM 6 bits: {}, comp size: {}\n", pRaw[cXUASTC_LDR_FULL_ZSTD_SIDE_EP6], pComp[cXUASTC_LDR_FULL_ZSTD_SIDE_EP6]);
+		fmt_debug_printf(" Endpoint DPCM 7 bits: {}, comp size: {}\n", pRaw[cXUASTC_LDR_FULL_ZSTD_SIDE_EP7], pComp[cXUASTC_LDR_FULL_ZSTD_SIDE_EP7]);
+		fmt_debug_printf(" Endpoint DPCM 8 bits: {}, comp size: {}\n", pRaw[cXUASTC_LDR_FULL_ZSTD_SIDE_EP8], pComp[cXUASTC_LDR_FULL_ZSTD_SIDE_EP8]);
+
+		fmt_debug_printf(" \n Mean0 bytes: {} comp size: {}\n", pRaw[cXUASTC_LDR_FULL_ZSTD_SIDE_MEAN0], pComp[cXUASTC_LDR_FULL_ZSTD_SIDE_MEAN0]);
+		fmt_debug_printf(" Mean1 bytes: {} comp size: {}\n", pRaw[cXUASTC_LDR_FULL_ZSTD_SIDE_MEAN1], pComp[cXUASTC_LDR_FULL_ZSTD_SIDE_MEAN1]);
+		fmt_debug_printf(" Run bytes: {} comp size: {}\n", pRaw[cXUASTC_LDR_FULL_ZSTD_SIDE_RUN], pComp[cXUASTC_LDR_FULL_ZSTD_SIDE_RUN]);
+		fmt_debug_printf(" Coeff bytes: {} comp size: {}\n", pRaw[cXUASTC_LDR_FULL_ZSTD_SIDE_COEFF], pComp[cXUASTC_LDR_FULL_ZSTD_SIDE_COEFF]);
+		fmt_debug_printf(" Sign bytes: {}\n", pRaw[cXUASTC_LDR_FULL_ZSTD_SIDE_SIGN]);
+		fmt_debug_printf(" Weight2 bytes: {} comp size: {}\n", pRaw[cXUASTC_LDR_FULL_ZSTD_SIDE_WEIGHT2], pComp[cXUASTC_LDR_FULL_ZSTD_SIDE_WEIGHT2]);
+		fmt_debug_printf(" Weight3 bytes: {} comp size: {}\n", pRaw[cXUASTC_LDR_FULL_ZSTD_SIDE_WEIGHT3], pComp[cXUASTC_LDR_FULL_ZSTD_SIDE_WEIGHT3]);
+		fmt_debug_printf(" Weight4 bytes: {} comp size: {}\n", pRaw[cXUASTC_LDR_FULL_ZSTD_SIDE_WEIGHT4], pComp[cXUASTC_LDR_FULL_ZSTD_SIDE_WEIGHT4]);
+		fmt_debug_printf(" Weight8 bytes: {} comp size: {}\n", pRaw[cXUASTC_LDR_FULL_ZSTD_SIDE_WEIGHT8], pComp[cXUASTC_LDR_FULL_ZSTD_SIDE_WEIGHT8]);
 
 		fmt_debug_printf("\nTotal blocks: {}\n", total_blocks);
-		fmt_debug_printf("Total runs: {}, run blocks: {}, non-run blocks: {}\n", total_runs, total_run_blocks, total_nonrun_blocks);
-		fmt_debug_printf("Total lossy replacements: {}\n", total_lossy_replacements);
-		fmt_debug_printf("Total solid blocks: {}\n", total_solid_blocks);
-		fmt_debug_printf("Total full reuse commands: {}\n", total_full_reuse_commands);
-		fmt_debug_printf("Total raw commands: {}\n", total_raw_commands);
-		fmt_debug_printf("Total reuse full cfg emitted: {}\n", total_reuse_full_cfg_emitted);
-		fmt_debug_printf("Total full cfg emitted: {}\n", total_full_cfg_emitted);
-		fmt_debug_printf("Num part hash probes: {}, num part hash hits: {}\n", num_part_hash_probes, num_part_hash_hits);
-		fmt_debug_printf("Total used endpoint dpcm: {}, total used endpoint raw: {}\n", total_used_endpoint_dpcm, total_used_endpoint_raw);
-		fmt_debug_printf("Total used weight DCT: {}, total used weight DPCM: {}\n", total_used_dct, total_used_weight_dpcm);
-		fmt_debug_printf("Total tm hash probes: {}, total tm hash_hits: {}\n", num_tm_hash_probes, num_tm_hash_hits);
+		fmt_debug_printf("Total runs: {}, run blocks: {}, non-run blocks: {}\n", ctx.m_stats.m_total_runs, ctx.m_stats.m_total_run_blocks, ctx.m_stats.m_total_nonrun_blocks);
+		fmt_debug_printf("Total solid blocks: {}\n", ctx.m_stats.m_total_solid_blocks);
+		fmt_debug_printf("Total full reuse commands: {}\n", ctx.m_stats.m_total_full_reuse_commands);
+		fmt_debug_printf("Total raw commands: {}\n", ctx.m_stats.m_total_raw_commands);
+		fmt_debug_printf("Total reuse full cfg emitted: {}\n", ctx.m_stats.m_total_reuse_full_cfg_emitted);
+		fmt_debug_printf("Total full cfg emitted: {}\n", ctx.m_stats.m_total_full_cfg_emitted);
+		fmt_debug_printf("Num part hash probes: {}, num part hash hits: {}\n", ctx.m_stats.m_num_part_hash_probes, ctx.m_stats.m_num_part_hash_hits);
+		fmt_debug_printf("Total used endpoint dpcm: {}, total used endpoint raw: {}\n", ctx.m_stats.m_total_used_endpoint_dpcm, ctx.m_stats.m_total_used_endpoint_raw);
+		fmt_debug_printf("Total used weight DCT: {}, total used weight DPCM: {}\n", ctx.m_stats.m_total_used_dct, ctx.m_stats.m_total_used_weight_dpcm);
+		fmt_debug_printf("Total tm hash probes: {}, total tm hash_hits: {}\n", ctx.m_stats.m_num_tm_hash_probes, ctx.m_stats.m_num_tm_hash_hits);
 
 		fmt_debug_printf("\nCompressed to {} bytes, {3.3}bpp\n\n", comp_data.size_u32(), ((float)comp_data.size() * 8.0f) / (float)total_pixels);
 	}
@@ -13737,7 +15320,7 @@ static bool mutate_candidates(
 						color_rgba orig_block[astc_helpers::MAX_BLOCK_PIXELS];
 						orig_img.extract_block_clamped(orig_block, bx * block_width, by * block_height, block_width, block_height);
 
-						const uint32_t num_rand_blocks = clamp<int>((int)std::round(block_std_dev(bx, by) * .25f), 1, max_new_blocks) + 2;
+						const uint32_t num_rand_blocks = clamp<int>((int)roundf(block_std_dev(bx, by) * .25f), 1, max_new_blocks) + 2;
 
 						for (uint32_t q = 0; q < num_rand_blocks; q++)
 						{
@@ -14029,7 +15612,7 @@ static bool mutate_candidates(
 										assert((e_ofs + c * e_stride) < (num_cem_vals * new_log_blk.m_num_partitions));
 										const int cur_rank = endpoint_tab.m_ISE_to_rank[new_log_blk.m_endpoints[e_ofs + c * e_stride]];
 
-										int new_rank = clamp<int>((int)std::round(cur_rank + rnd.gaussian(0.0f, rnd_mag)), 0, astc_helpers::get_ise_levels(log_blk.m_endpoint_ise_range) - 1);
+										int new_rank = clamp<int>((int)roundf((float)cur_rank + rnd.gaussian(0.0f, rnd_mag)), 0, astc_helpers::get_ise_levels(log_blk.m_endpoint_ise_range) - 1);
 
 										if (new_rank != cur_rank)
 											any_changed = true;
@@ -14072,7 +15655,7 @@ static bool mutate_candidates(
 										assert(e_ofs < num_cem_vals * new_log_blk.m_num_partitions);
 										const int cur_rank = endpoint_tab.m_ISE_to_rank[new_log_blk.m_endpoints[e_ofs]];
 
-										int new_rank = clamp<int>((int)std::round(cur_rank + rnd.gaussian(0.0f, rnd_mag)), 0, astc_helpers::get_ise_levels(log_blk.m_endpoint_ise_range) - 1);
+										int new_rank = clamp<int>((int)roundf((float)cur_rank + rnd.gaussian(0.0f, rnd_mag)), 0, astc_helpers::get_ise_levels(log_blk.m_endpoint_ise_range) - 1);
 
 										if (new_rank != cur_rank)
 											any_changed = true;
@@ -14108,7 +15691,7 @@ static bool mutate_candidates(
 								{
 									basist::astc_ldr_t::dct_syms& syms = new_out_block.m_packed_dct_plane_data[plane_index];
 
-									bool status = grid_coder.decode_block_weights(enc_cfg.m_base_q, plane_index, new_log_blk, nullptr, nullptr, dct_temp, &syms);
+									bool status = grid_coder.decode_block_weights(enc_cfg.m_base_q, plane_index, new_log_blk, dct_temp, syms);
 									assert(status);
 
 									if (!status)
@@ -14248,7 +15831,7 @@ static bool refine_output_for_deblocking(
 				const float std_dev = block_std_dev(bx, by);
 
 				const float STD_DEV_SCALE = 4.0f;
-				std_dev_vis.fill_box(bx * block_width, by * block_height, block_width, block_height, color_rgba((uint8_t)std::min(255.0f, std_dev * STD_DEV_SCALE), 255));
+				std_dev_vis.fill_box(bx * block_width, by * block_height, block_width, block_height, color_rgba((uint8_t)(std::min)(255.0f, std_dev * STD_DEV_SCALE), 255));
 			}
 		}
 
@@ -14277,10 +15860,14 @@ static bool refine_output_for_deblocking(
 		if ((global_cfg.m_debug_output) && (global_cfg.m_debug_output_image_metrics))
 		{
 			fmt_debug_printf("orig vs. initial candidate image:\n");
-			print_image_metrics(orig_img, candidate_img);
+			if (!print_ldr_image_metrics_maybe_fast(orig_img, candidate_img, global_cfg.m_use_fast_metrics, global_cfg.m_verify_fast_metrics) &&
+				(global_cfg.m_verify_fast_metrics || basisu_get_verify_fast_metrics()))
+				return false;
 
 			fmt_debug_printf("\norig vs. initial candidate image deblocked:\n");
-			print_image_metrics(orig_img, candidate_img_deblocked);
+			if (!print_ldr_image_metrics_maybe_fast(orig_img, candidate_img_deblocked, global_cfg.m_use_fast_metrics, global_cfg.m_verify_fast_metrics) &&
+				(global_cfg.m_verify_fast_metrics || basisu_get_verify_fast_metrics()))
+				return false;
 		}
 	}
 
@@ -14601,12 +16188,16 @@ static bool refine_output_for_deblocking(
 		if ((global_cfg.m_debug_output) && (global_cfg.m_debug_output_image_metrics))
 		{
 			fmt_debug_printf("\norig vs. final candidate image:\n");
-			print_image_metrics(orig_img, candidate_img);
+			if (!print_ldr_image_metrics_maybe_fast(orig_img, candidate_img, global_cfg.m_use_fast_metrics, global_cfg.m_verify_fast_metrics) &&
+				(global_cfg.m_verify_fast_metrics || basisu_get_verify_fast_metrics()))
+				return false;
 
 			if (final_candidate_img_deblocked.get_total_pixels())
 			{
 				fmt_debug_printf("\norig vs. final candidate image deblocked:\n");
-				print_image_metrics(orig_img, final_candidate_img_deblocked);
+				if (!print_ldr_image_metrics_maybe_fast(orig_img, final_candidate_img_deblocked, global_cfg.m_use_fast_metrics, global_cfg.m_verify_fast_metrics) &&
+					(global_cfg.m_verify_fast_metrics || basisu_get_verify_fast_metrics()))
+					return false;
 			}
 		}
 
@@ -14692,10 +16283,21 @@ static bool refine_output_for_deblocking(
 	return true;
 }
 
+#include "basisu_astc_ldr_sharpen.inl"
+
 static bool sharpen_image(const image& in, image& out, const astc_ldr_encode_config& global_cfg)
 {
 	const float amount = global_cfg.m_sharpen_amount;
+	const float sigma = global_cfg.m_sharpen_sigma;
+	const bool is_srgb = global_cfg.m_astc_decode_mode_srgb;
 
+	if (global_cfg.m_debug_output)
+		fmt_debug_printf("sharpen_image: linear-luminance unsharp mask amount {} sigma {} srgb {} (note this modifies the original image and impacts downstream PSNR's)\n", amount, sigma, is_srgb);
+
+	return sharpen_unsharp_luminance(in, out, amount, sigma, is_srgb);
+
+#if 0
+	// Legacy DoG sharpening replaced by the experimental linear-luminance unsharp mask in basisu_astc_ldr_sharpen.inl.
 	if ((in.get_width() <= 4) && (in.get_height() <= 4))
 	{
 		out = in;
@@ -14737,11 +16339,16 @@ static bool sharpen_image(const image& in, image& out, const astc_ldr_encode_con
 	} // y
 
 	return true;
+#endif
 }
 
-// merges output candidates (with no de-dup) from enc_out2 to enc_out, returns # of better blocks found in enc_out2 vs. enc_out
-static uint32_t merge_output_candidates(ldr_astc_block_encode_image_output& enc_out, const ldr_astc_block_encode_image_output& enc_out2)
+// Merges, deduplicates, and deterministically sorts output candidates from enc_out2 into enc_out
+// (ascending by m_sse, keeping enc_out on ties), capping strictly to max_merged_candidates.
+// Returns # of blocks where enc_out2 had strictly lower best m_sse than enc_out.
+static uint32_t merge_output_candidates(ldr_astc_block_encode_image_output& enc_out, const ldr_astc_block_encode_image_output& enc_out2, uint32_t max_merged_candidates)
 {
+	assert(max_merged_candidates >= 1);
+
 	uint32_t total_better_blocks = 0;
 
 	// Merge the two outputs now
@@ -14752,29 +16359,90 @@ static uint32_t merge_output_candidates(ldr_astc_block_encode_image_output& enc_
 			ldr_astc_block_encode_image_output::block_info& blk_info1 = enc_out.m_image_block_info(bx, by);
 			const ldr_astc_block_encode_image_output::block_info& blk_info2 = enc_out2.m_image_block_info(bx, by);
 
-			const uint32_t orig_out_block_size = blk_info1.m_out_blocks.size_u32();
-
-			blk_info1.m_out_blocks.append(blk_info2.m_out_blocks);
-
-#if 0
-			for (uint32_t i = 0; i < blk_info2.m_out_blocks.size(); i++)
-			{
-				blk_info1.m_out_blocks[orig_out_block_size + i].m_blur_id = 768;
-			}
+#if BASISU_DEBUG_CHECKS
+			debug_verify_block_candidates(blk_info1);
+			debug_verify_block_candidates(blk_info2);
 #endif
 
 			const uint64_t best_err1 = blk_info1.m_out_blocks[blk_info1.m_packed_out_block_index].m_sse;
 			const uint64_t best_err2 = blk_info2.m_out_blocks[blk_info2.m_packed_out_block_index].m_sse;
 
-			if (best_err2 < best_err1)
+			if (max_merged_candidates == 1)
 			{
-				total_better_blocks++;
+				if (best_err2 < best_err1)
+				{
+					total_better_blocks++;
+					if (blk_info1.m_out_blocks.size() == 1)
+					{
+						blk_info1.m_out_blocks[0] = blk_info2.m_out_blocks[blk_info2.m_packed_out_block_index];
+					}
+					else
+					{
+						basisu::vector<encode_block_output> single_blk(1);
+						single_blk[0] = blk_info2.m_out_blocks[blk_info2.m_packed_out_block_index];
+						blk_info1.m_out_blocks.swap(single_blk);
+					}
+					blk_info1.m_packed_out_block_index = 0;
+					enc_out.m_packed_phys_blocks(bx, by) = enc_out2.m_packed_phys_blocks(bx, by);
+				}
+				else if (blk_info1.m_out_blocks.size() > 1)
+				{
+					basisu::vector<encode_block_output> single_blk(1);
+					single_blk[0] = blk_info1.m_out_blocks[blk_info1.m_packed_out_block_index];
+					blk_info1.m_out_blocks.swap(single_blk);
+					blk_info1.m_packed_out_block_index = 0;
+				}
+			}
+			else
+			{
+				if (best_err2 < best_err1)
+				{
+					total_better_blocks++;
+					enc_out.m_packed_phys_blocks(bx, by) = enc_out2.m_packed_phys_blocks(bx, by);
+				}
 
-				blk_info1.m_packed_out_block_index = orig_out_block_size + blk_info2.m_packed_out_block_index;
+				const basisu::vector<encode_block_output>& blks1 = blk_info1.m_out_blocks;
+				const basisu::vector<encode_block_output>& blks2 = blk_info2.m_out_blocks;
+				const uint32_t n1 = blks1.size_u32();
+				const uint32_t n2 = blks2.size_u32();
 
-				enc_out.m_packed_phys_blocks(bx, by) = enc_out2.m_packed_phys_blocks(bx, by);
+				basisu::vector<encode_block_output> merged;
+				merged.reserve(minimum<uint32_t>(n1 + n2, max_merged_candidates));
+
+				// Both inputs are sorted ascending by m_sse; two-pointer merge with <= preserves earlier encoder on ties.
+				uint32_t i1 = 0, i2 = 0;
+				while (((i1 < n1) || (i2 < n2)) && (merged.size_u32() < max_merged_candidates))
+				{
+					const encode_block_output* pNext = nullptr;
+					if (i2 >= n2)
+						pNext = &blks1[i1++];
+					else if (i1 >= n1)
+						pNext = &blks2[i2++];
+					else if (blks1[i1].m_sse <= blks2[i2].m_sse)
+						pNext = &blks1[i1++];
+					else
+						pNext = &blks2[i2++];
+
+					bool is_dup = false;
+					for (uint32_t k = 0; k < merged.size_u32(); k++)
+					{
+						if (encode_block_outputs_equal(*pNext, merged[k]))
+						{
+							is_dup = true;
+							break;
+						}
+					}
+					if (!is_dup)
+						merged.push_back(*pNext);
+				}
+
+				blk_info1.m_out_blocks.swap(merged);
+				blk_info1.m_packed_out_block_index = 0;
 			}
 
+#if BASISU_DEBUG_CHECKS
+			debug_verify_block_candidates(blk_info1, max_merged_candidates);
+#endif
 		} // bx
 	} // by
 
@@ -14821,7 +16489,7 @@ static bool cross_check_dct(
 			{
 				const basist::astc_ldr_t::dct_syms& syms = out_blk.m_packed_dct_plane_data[plane_index];
 
-				bool status = grid_coder.decode_block_weights(enc_cfg.m_base_q, plane_index, temp_log_blk, nullptr, nullptr, dct_temp, &syms);
+				bool status = grid_coder.decode_block_weights(enc_cfg.m_base_q, plane_index, temp_log_blk, dct_temp, syms);
 				assert(status);
 
 				if (!status)
@@ -14864,343 +16532,130 @@ static bool cross_check_dct(
 	return true;
 }
 
-bool compress_image(
-	const image& actual_orig_img, uint8_vec& comp_data, vector2D<astc_helpers::log_astc_block>& coded_blocks,
-	const astc_ldr_encode_config& orig_global_cfg,
-	job_pool& job_pool)
+// The hybrid (cHybridArithZStd) side streams, in the order of their sections in a legacy hybrid blob (see basist::astc_ldr_t::xuastc_ldr_arith_header).
+enum xuastc_ldr_hybrid_side_stream
 {
-	assert(g_initialized);
+	cXUASTC_LDR_HYBRID_SIDE_MEAN0,		// DCT DC (mean) codes, 4 bits each
+	cXUASTC_LDR_HYBRID_SIDE_MEAN1,		// DCT DC (mean) codes, 1 byte each
+	cXUASTC_LDR_HYBRID_SIDE_RUN,		// DCT run lengths, bytes
+	cXUASTC_LDR_HYBRID_SIDE_COEFF,		// DCT coefficient magnitudes, bytes
+	cXUASTC_LDR_HYBRID_SIDE_SIGN,		// DCT coefficient signs, 1 bit each (stored raw, not Zstd compressed)
+	cXUASTC_LDR_HYBRID_SIDE_WEIGHT2,	// DPCM weight residuals, 2 bits each
+	cXUASTC_LDR_HYBRID_SIDE_WEIGHT3,	// DPCM weight residuals, 4 bits each
+	cXUASTC_LDR_HYBRID_SIDE_WEIGHT4,	// DPCM weight residuals, 4 bits each
+	cXUASTC_LDR_HYBRID_SIDE_WEIGHT8,	// DPCM weight residuals, 1 byte each
+	cXUASTC_LDR_HYBRID_NUM_SIDE_STREAMS
+};
+static_assert(cXUASTC_LDR_HYBRID_NUM_SIDE_STREAMS == basist::astc_ldr_t::XUASTC_LDR_HYBRID_NUM_SIDE_SECTIONS, "one container side section per hybrid side stream");
 
-	astc_ldr_encode_config global_cfg(orig_global_cfg);
+// The Zstd level of every hybrid side section (legacy blob or striped container), with ZSTD_c_minMatch XUASTC_LDR_TUNED_ZSTD_MIN_MATCH if
+// astc_ldr_encode_config::m_tuned_zstd.
+const uint32_t XUASTC_LDR_HYBRID_ZSTD_LEVEL = 9;
 
-	//global_cfg.m_debug_block_x = 17;
-	//global_cfg.m_debug_block_y = 26;
-		
-#if !BASISU_SUPPORT_ASTCENC
-	if (global_cfg.m_use_astcenc)
-	{
-		fmt_error_printf("Can't use astcenc as it hasn't been enabled at compilation time (BASISU_SUPPORT_ASTCENC is 0)\n");
-		global_cfg.m_use_astcenc = false;
-	}
-#endif
-		
-	if (global_cfg.m_scd_enabled)
-	{
-		fmt_debug_printf("Disabling lossy supercompression: SCD is incompatible with it\n");
-		global_cfg.m_lossy_supercompression = false;
-	}
+static_assert(cXUASTC_LDR_HYBRID_NUM_SIDE_STREAMS <= XUASTC_LDR_MAX_CODED_SIDE_STREAMS, "xuastc_ldr_coded_rows must hold the hybrid side streams");
 
-	if (global_cfg.m_debug_output)
-	{
-		fmt_debug_printf("\n------------------- astc_ldr::compress_image\n");
-
-		fmt_debug_printf("\nglobal_cfg:\n");
-		global_cfg.debug_print();
-		fmt_debug_printf("\n");
-	}
-
-	comp_data.resize(0);
-
-	if (!g_initialized)
-		return false;
-
-	image sharpened_img;
-	const image *pOrig_img = &actual_orig_img;
-
-	if ((global_cfg.m_sharpen_flag) && (global_cfg.m_sharpen_amount > 0.0f))
-	{
-		if (!sharpen_image(actual_orig_img, sharpened_img, global_cfg))
-			return false;
-
-		pOrig_img = &sharpened_img;
-	}
-
-	const image& orig_img = *pOrig_img;
-
-	const uint32_t width = orig_img.get_width(), height = orig_img.get_height();
-
-	if (!is_in_range(width, 1, (int)MAX_WIDTH) || !is_in_range(height, 1, (int)MAX_HEIGHT))
-		return false;
-
-	if (!astc_helpers::is_valid_block_size(global_cfg.m_astc_block_width, global_cfg.m_astc_block_height))
-		return false;
-
-	const uint32_t block_width = global_cfg.m_astc_block_width;
-	const uint32_t block_height = global_cfg.m_astc_block_height;
-	const uint32_t total_block_pixels = block_width * block_height;
-
-	const uint32_t total_pixels = width * height;
-	const uint32_t num_blocks_x = (width + block_width - 1) / block_width;
-	const uint32_t num_blocks_y = (height + block_height - 1) / block_height;
-	const uint32_t total_blocks = num_blocks_x * num_blocks_y;
-	const bool has_alpha = orig_img.has_alpha();
-
-	if (global_cfg.m_debug_output)
-	{
-		fmt_debug_printf("Alternative compressors active: astcenc: {}, astcf: {}\n", global_cfg.m_use_astcenc, global_cfg.m_use_astcf);
-		fmt_debug_printf("Encoding image dimensions {}x{}, has alpha: {}\n", orig_img.get_width(), orig_img.get_height(), has_alpha);
-	}
-
-	ldr_astc_block_encode_image_high_level_config enc_cfg;
-
-	enc_cfg.m_block_width = block_width;
-	enc_cfg.m_block_height = block_height;
-	enc_cfg.m_pJob_pool = &job_pool;
-
-	enc_cfg.m_use_dct = global_cfg.m_use_dct;
-
-	if (!is_in_range(global_cfg.m_dct_quality, 1.0f, 100.0f))
-		return false;
-
-	const int int_q = clamp<int>((int)std::round(global_cfg.m_dct_quality * 2.0f), 0, 200);
-	enc_cfg.m_base_q = (float)int_q / 2.0f;
-
-	if (global_cfg.m_debug_output)
-		fmt_debug_printf("Use DCT: {}, base q: {}, lossy supercompression: {}\n", enc_cfg.m_use_dct, enc_cfg.m_base_q, global_cfg.m_lossy_supercompression);
-
-	const float replacement_min_psnr = has_alpha ? global_cfg.m_replacement_min_psnr_alpha : global_cfg.m_replacement_min_psnr;
-	const float psnr_trial_diff_thresh = has_alpha ? global_cfg.m_psnr_trial_diff_thresh_alpha : global_cfg.m_psnr_trial_diff_thresh;
-	const float psnr_trial_diff_thresh_edge = has_alpha ? global_cfg.m_psnr_trial_diff_thresh_edge_alpha : global_cfg.m_psnr_trial_diff_thresh_edge;
-
-	enc_cfg.m_blurring_enabled_p1 = global_cfg.m_block_blurring_p1;
-	enc_cfg.m_blurring_enabled_p2 = global_cfg.m_block_blurring_p2;
-
-	enc_cfg.m_try_simplified_latent_configs = global_cfg.m_try_simplified_latent_configs;
-
-	for (uint32_t i = 0; i < 4; i++)
-	{
-		enc_cfg.m_cem_enc_params.m_comp_weights[i] = global_cfg.m_comp_weights[i];
-
-		if (!is_in_range(global_cfg.m_comp_weights[i], 1, 256))
-		{
-			fmt_error_printf("astc_ldr::compress_image: m_comp_weights[] are out of range\n");
-			return false;
-		}
-	}
-
-	int cfg_effort_level = global_cfg.m_effort_level;
-	if (global_cfg.m_debug_output)
-		fmt_debug_printf("Using cfg effort level: {}\n", cfg_effort_level);
-
-	configure_encoder_effort_level(cfg_effort_level, enc_cfg);
-
-	if (global_cfg.m_force_disable_subsets)
-	{
-		enc_cfg.m_subsets_enabled = false;
-		enc_cfg.m_second_pass_force_subsets_enabled = false;
-	}
-
-	if (global_cfg.m_force_disable_rgb_dual_plane)
-	{
-		enc_cfg.m_disable_rgb_dual_plane = true;
-		enc_cfg.m_force_all_dp_chans_p2 = false;
-	}
-
-	enc_cfg.m_cem_enc_params.m_decode_mode_srgb = global_cfg.m_astc_decode_mode_srgb;
-
-	enc_cfg.m_debug_output = global_cfg.m_debug_output;
-	enc_cfg.m_debug_output_image_metrics = global_cfg.m_debug_output_image_metrics;
-	enc_cfg.m_debug_images = global_cfg.m_debug_images;
-	enc_cfg.m_debug_file_prefix = global_cfg.m_debug_file_prefix;
-
-	//ldr_astc_block_encode_image_output enc_out;
-
-	std::unique_ptr<ldr_astc_block_encode_image_output> pEnc_out = std::make_unique<ldr_astc_block_encode_image_output>();
-	ldr_astc_block_encode_image_output& enc_out = *pEnc_out;
-
-	bool enc_status = false;
-
-	bool encoded_flag = false; // has the input been encoded yet
-
-	// Candidates are expensive memory wise, so try to place sane limits on them (especially important for WASM).
-	// This is a per-encoder limit (not total after merging).
-	uint32_t max_candidate_limit = 16;
-
-	if (global_cfg.m_scd_enabled)
-	{
-		if (total_blocks >= (512 * 512))
-		{
-			if (global_cfg.m_merge_basisu_into_output)
-				max_candidate_limit = 8;
-			else
-				max_candidate_limit = 16;
-		}
-		else if (total_blocks >= (256 * 256))
-		{
-			if (global_cfg.m_merge_basisu_into_output)
-				max_candidate_limit = 16;
-			else
-				max_candidate_limit = 32;
-		}
-		else
-		{
-			if (global_cfg.m_merge_basisu_into_output)
-				max_candidate_limit = 32;
-			else
-				max_candidate_limit = 64;
-		}
-	}
-				
-#if BASISU_SUPPORT_ASTCENC
-	if (global_cfg.m_use_astcenc)
-	{
-		// TODO: If this somehow fails, we could fall back to our encoder.
-		enc_status = ldr_astc_block_encode_image_astcenc(orig_img, enc_cfg, global_cfg, enc_out, max_candidate_limit);
-		if (!enc_status)
-		{
-			fmt_error_printf("ldr_astc_block_encode_image_astcenc() failed!\n");
-			return false;
-		}
-
-		if (global_cfg.m_use_astcf)
-		{
-			std::unique_ptr<ldr_astc_block_encode_image_output> pEnc_out_astcf = std::make_unique<ldr_astc_block_encode_image_output>();
-			
-			enc_status = ldr_astc_block_encode_image_astcf(orig_img, enc_cfg, global_cfg, *pEnc_out_astcf, max_candidate_limit);
-			if (!enc_status)
-			{
-				fmt_error_printf("ldr_astc_block_encode_image_astcf() failed!\n");
-				return false;
-			}
-
-			if (global_cfg.m_debug_output)
-				fmt_debug_printf("Merging outputs from astcenc and astcf encoders\n");
-
-			const uint32_t total_better_blocks_astcf = merge_output_candidates(enc_out, *pEnc_out_astcf);
-
-			if (global_cfg.m_debug_output)
-				fmt_debug_printf("Total astcf blocks better than astcenc's: {} {3.2}%, out of {} total blocks\n", total_better_blocks_astcf, ((float)total_better_blocks_astcf * 100.0f) / (float)total_blocks, total_blocks);
-		}
-
-		encoded_flag = true;
-	}
+#if BASISU_SUPPORT_XUASTC_LDR_LRDO
+// The XUASTC LDR lossy RDO supercompressor (LRDO): the per-block RD selection used by xuastc_ldr_code_block_rows() and xuastc_ldr_code_zstd_rows() when
+// astc_ldr_encode_config::m_rdo_level > 0
+#include "basisu_astc_ldr_lrdo.inl"
 #endif
 
-	if ((!encoded_flag) && (global_cfg.m_use_astcf))
-	{
-		enc_status = ldr_astc_block_encode_image_astcf(orig_img, enc_cfg, global_cfg, enc_out, max_candidate_limit);
-		if (!enc_status)
-		{
-			fmt_error_printf("ldr_astc_block_encode_image_astcf() failed!\n");
-			return false;
-		}
-				
-		encoded_flag = true;
-	}
+// Plain ASTC LDR output (astc_ldr_encode_config::m_plain_astc_output) and its LZ-RDO stage
+#include "basisu_astc_ldr_lzrdo.inl"
 
-	// combine the outputs now
-	if ((encoded_flag) && (global_cfg.m_merge_basisu_into_output))
-	{
-		std::unique_ptr<ldr_astc_block_encode_image_output> pEnc_out_basisu = std::make_unique<ldr_astc_block_encode_image_output>();
-
-		if ((global_cfg.m_effort_level == 0) && (global_cfg.m_astc_block_width == 4) && (global_cfg.m_astc_block_height == 4))
-			enc_status = ldr_astc_block_encode_image_fast_4x4(orig_img, enc_cfg, global_cfg, *pEnc_out_basisu, max_candidate_limit);
-		else
-			enc_status = ldr_astc_block_encode_image(orig_img, enc_cfg, *pEnc_out_basisu, max_candidate_limit);
-
-		if (global_cfg.m_debug_output)
-			fmt_debug_printf("ldr_astc_block_encode_image: {}\n", enc_status);
-
-		if (!enc_status)
-		{
-			fmt_error_printf("ldr_astc_block_encode_image_fast_4x4() or ldr_astc_block_encode_image() failed!\n");
-			return false;
-		}
-
-		if (global_cfg.m_debug_output)
-			fmt_debug_printf("Merging basisu output\n");
-
-		const uint32_t total_better_blocks_basisu = merge_output_candidates(enc_out, *pEnc_out_basisu);
-
-		if (global_cfg.m_debug_output)
-			fmt_debug_printf("Total better basisu blocks: {} {3.2}%, out of {} total blocks\n", total_better_blocks_basisu, ((float)total_better_blocks_basisu * 100.0f) / (float)total_blocks, total_blocks);
-	}
-	else if (!encoded_flag)
-	{
-		if ((global_cfg.m_effort_level == 0) && (global_cfg.m_astc_block_width == 4) && (global_cfg.m_astc_block_height == 4))
-		{
-			enc_status = ldr_astc_block_encode_image_fast_4x4(orig_img, enc_cfg, global_cfg, enc_out, max_candidate_limit);
-		}
-		else
-		{
-			enc_status = ldr_astc_block_encode_image(orig_img, enc_cfg, enc_out, max_candidate_limit);
-		}
-
-		if (global_cfg.m_debug_output)
-			fmt_debug_printf("ldr_astc_block_encode_image: {}\n", enc_status);
-
-		if (!enc_status)
-		{
-			fmt_error_printf("ldr_astc_block_encode_image_fast_4x4() or ldr_astc_block_encode_image() failed!\n");
-			return false;
-		}
-
-		encoded_flag = true;
-	}
-
-	assert(encoded_flag);
-
-	if (global_cfg.m_debug_output)
-		display_candidate_statistics(enc_out);
-
-	if (global_cfg.m_scd_enabled)
-	{
-		if (!refine_output_for_deblocking(orig_img, global_cfg, enc_cfg, enc_out))
-			return false;
-	}
-
-	// sanity check decoded weight grids
-	if (global_cfg.m_use_dct)
-	{
-		if (!cross_check_dct(block_width, block_height, num_blocks_x, num_blocks_y, enc_out, global_cfg, enc_cfg))
-			return false;
-	}
-
-	if (global_cfg.m_debug_output)
-		display_candidate_statistics(enc_out);
-
-	basist::astc_ldr_t::xuastc_ldr_syntax syntax = global_cfg.m_compressed_syntax;
-	
-	if (syntax >= basist::astc_ldr_t::xuastc_ldr_syntax::cTotal)
-	{
-		assert(0);
-		return false;
-	}
-
-	// Switch to full adaptive arithmetic coding on the smallest mipmaps to avoid ZStd overhead.
-	const uint32_t DISABLE_FASTER_FORMAT_TOTAL_BLOCKS_THRESH = 64;
-	if (total_blocks <= DISABLE_FASTER_FORMAT_TOTAL_BLOCKS_THRESH)
-		syntax = basist::astc_ldr_t::xuastc_ldr_syntax::cFullArith;
-
-	if (syntax == basist::astc_ldr_t::xuastc_ldr_syntax::cFullZStd)
-	{
-#if BASISD_SUPPORT_KTX2_ZSTD
-		// Full ZStd syntax is so different we'll move that to another function.
-		return compress_image_full_zstd(
-			orig_img, comp_data, coded_blocks,
-			global_cfg,
-			job_pool,
-			enc_cfg, enc_out);
-#else
-		fmt_error_printf("Full ZStd syntax not supported in this build (set BASISD_SUPPORT_KTX2_ZSTD to 1)\n");
-		return false;
+// The arith models (and partition hashes) of one xuastc_ldr_code_block_rows() call, in one heap block (see there). Every model is default constructed
+// (arith_bit_model: reset, arith_data_model: empty); xuastc_ldr_code_block_rows() init()s the data models (and primes them, for a primed container).
+struct xuastc_ldr_row_models
+{
+	basist::arith::arith_data_model m_mode_model;
+	basist::arith::arith_data_model m_solid_color_dpcm_model[4];
+	basist::arith::arith_data_model m_raw_endpoint_models[astc_helpers::TOTAL_ENDPOINT_ISE_RANGES];
+	basist::arith::arith_data_model m_dpcm_endpoint_models[astc_helpers::TOTAL_ENDPOINT_ISE_RANGES];
+	basist::arith::arith_data_model m_raw_weight_models[astc_helpers::TOTAL_WEIGHT_ISE_RANGES];
+	basist::arith::arith_bit_model m_is_base_ofs_model;
+	basist::arith::arith_bit_model m_use_dct_model[4];
+	basist::arith::arith_bit_model m_use_dpcm_endpoints_model;
+	basist::arith::arith_data_model m_cem_index_model[8];
+	basist::arith::arith_data_model m_subset_index_model[basist::astc_ldr_t::OTM_NUM_SUBSETS];
+	basist::arith::arith_data_model m_ccs_index_model[basist::astc_ldr_t::OTM_NUM_CCS];
+	basist::arith::arith_data_model m_grid_size_model[basist::astc_ldr_t::OTM_NUM_GRID_SIZES];
+	basist::arith::arith_data_model m_grid_aniso_model[basist::astc_ldr_t::OTM_NUM_GRID_ANISOS];
+	basist::arith::arith_data_model m_dct_run_len_model;
+	basist::arith::arith_data_model m_dct_coeff_mag;
+	basist::arith::arith_data_model m_submode_models[basist::astc_ldr_t::OTM_NUM_CEMS][basist::astc_ldr_t::OTM_NUM_SUBSETS][basist::astc_ldr_t::OTM_NUM_CCS][basist::astc_ldr_t::OTM_NUM_GRID_SIZES][basist::astc_ldr_t::OTM_NUM_GRID_ANISOS];
+	basist::arith::arith_bit_model m_endpoints_use_bc_models[4];
+	basist::arith::arith_data_model m_endpoint_reuse_delta_model;
+	basist::arith::arith_data_model m_weight_mean_models[2];
+	basist::arith::arith_data_model m_config_reuse_model[4];
+	int m_part2_hash[basist::astc_ldr_t::PART_HASH_SIZE];
+	int m_part3_hash[basist::astc_ldr_t::PART_HASH_SIZE];
+	basist::arith::arith_bit_model m_use_part_hash_model[4];
+	basist::arith::arith_data_model m_part2_hash_index_model;
+	basist::arith::arith_data_model m_part3_hash_index_model;
+	basist::arith::arith_gamma_contexts m_run_len_contexts;
+#if BASISU_SUPPORT_XUASTC_LDR_LRDO
+	lrdo::stream_model m_lrdo_hybrid_side[cXUASTC_LDR_HYBRID_NUM_SIDE_STREAMS]; // LRDO, hybrid only: the side stream rate models (encoder only, init()ed per call)
 #endif
-	}
+};
 
-	const bool use_faster_format = (syntax == basist::astc_ldr_t::xuastc_ldr_syntax::cHybridArithZStd);
+// Codes block rows [stripe_first_row, stripe_end_row) of a level into coded: the arith section and (hybrid only) the 9 raw side streams.
+// The first row is coded like row 0 of an image: nothing above stripe_first_row is referenced. Models, hashes and the coder are fresh per call (primed if
+// ctx.m_primed_models), and so are the side streams: every call starts and ends them on a byte boundary.
+// pFresh_models (optional): a default constructed (never used) model set for this call (the arith models, plus LRDO's hybrid side stream rate models
+// in builds with LRDO), else it allocates its own. pStop (optional): checked before every
+// block row; if it's set (another stripe of the level failed), the call stops and returns false.
+static bool xuastc_ldr_code_block_rows(const xuastc_ldr_level_ctx& ctx, uint32_t stripe_first_row, uint32_t stripe_end_row, xuastc_ldr_coded_rows& coded,
+	xuastc_ldr_row_models* pFresh_models = nullptr, const std::atomic<bool>* pStop = nullptr)
+{
+	const astc_ldr_encode_config& global_cfg = ctx.m_global_cfg;
+	const ldr_astc_block_encode_image_high_level_config& enc_cfg = ctx.m_enc_cfg;
 
-#if !BASISD_SUPPORT_KTX2_ZSTD
-	if (use_faster_format)
-	{
-		fmt_error_printf("Full ZStd syntax not supported in this build (set BASISD_SUPPORT_KTX2_ZSTD to 1)\n");
-		return false;
-	}
-#endif
-			
+	const uint32_t width = ctx.m_width, height = ctx.m_height;
+	const uint32_t block_width = ctx.m_block_width, block_height = ctx.m_block_height, total_block_pixels = ctx.m_total_block_pixels;
+	BASISU_NOTE_UNUSED(total_block_pixels); // only read by the disabled (#if 0) solid color predictor code below
+	const uint32_t num_blocks_x = ctx.m_num_blocks_x, num_blocks_y = ctx.m_num_blocks_y;
+	const bool has_alpha = ctx.m_has_alpha;
+	const int int_q = ctx.m_int_q;
+	const bool use_faster_format = ctx.m_use_faster_format;
+
+	assert((stripe_first_row < stripe_end_row) && (stripe_end_row <= num_blocks_y));
+
+	// Per-level tables (not indexed by block coordinates)
+	const basisu::vector<basist::astc_ldr_t::trial_mode>& encoder_trial_modes = ctx.m_enc_out.m_encoder_trial_modes;
+	const basist::astc_ldr_t::grouped_trial_modes& grouped_encoder_trial_modes = ctx.m_enc_out.m_grouped_encoder_trial_modes;
+	const astc_ldr::partitions_data& part_data_p2 = ctx.m_enc_out.m_part_data_p2;
+	const astc_ldr::partitions_data& part_data_p3 = ctx.m_enc_out.m_part_data_p3;
+
+	// Full-image arrays: only rows [stripe_first_row, stripe_end_row) may be accessed (Debug-checked).
+	const const_stripe_rows_view<ldr_astc_block_encode_image_output::block_info> image_block_info = { ctx.m_enc_out.m_image_block_info, stripe_first_row, stripe_end_row };
+	const stripe_rows_view<astc_helpers::log_astc_block> coded_blocks = { ctx.m_coded_blocks, stripe_first_row, stripe_end_row };
+	const stripe_rows_view<basist::astc_ldr_t::prev_block_state> prev_block_states = { ctx.m_prev_block_states, stripe_first_row, stripe_end_row };
+	const stripe_rows_view<astc_helpers::log_astc_block> input_blocks = { ctx.m_input_blocks, stripe_first_row, stripe_end_row }; // empty unless m_debug_images
+	image& vis_img = ctx.m_vis_img; // debug images only, current block only
+
+	// Statistics (this call's, handed to the caller in coded.m_stats)
+	xuastc_ldr_row_stats stats;
+	double& total_header_bits = stats.m_total_header_bits;
+	double& total_weight_bits = stats.m_total_weight_bits;
+	double& total_endpoint_bits = stats.m_total_endpoint_bits;
+	uint32_t& total_solid_blocks = stats.m_total_solid_blocks;
+	uint32_t& total_used_dct = stats.m_total_used_dct;
+	uint32_t& total_used_weight_dpcm = stats.m_total_used_weight_dpcm;
+	uint32_t& total_used_endpoint_dpcm = stats.m_total_used_endpoint_dpcm;
+	uint32_t& total_used_endpoint_raw = stats.m_total_used_endpoint_raw;
+	uint32_t& total_reuse_full_cfg_emitted = stats.m_total_reuse_full_cfg_emitted;
+	uint32_t& total_full_cfg_emitted = stats.m_total_full_cfg_emitted;
+	uint32_t& total_full_reuse_commands = stats.m_total_full_reuse_commands;
+	uint32_t& total_raw_commands = stats.m_total_raw_commands;
+	uint32_t& total_runs = stats.m_total_runs;
+	uint32_t& total_run_blocks = stats.m_total_run_blocks;
+	uint32_t& total_nonrun_blocks = stats.m_total_nonrun_blocks;
+	uint32_t& num_part_hash_probes = stats.m_num_part_hash_probes;
+	uint32_t& num_part_hash_hits = stats.m_num_part_hash_hits;
+	uint32_t& total_dct_syms = stats.m_total_dct_syms;
+	uint32_t& total_dpcm_syms = stats.m_total_dpcm_syms;
+
 	// Either full arithmetic, or hybrid arithmetic+ZStd for weight symbols.
-	basist::astc_ldr_t::xuastc_ldr_arith_header hdr;
-	clear_obj(hdr);
-
 	bitwise_coder mean0_bits;
 	uint8_vec mean1_bytes;
 	uint8_vec run_bytes;
@@ -15248,134 +16703,203 @@ bool compress_image(
 	if (enc_cfg.m_use_dct)
 		enc.put_bits(int_q, 8);
 
-	basist::arith::arith_data_model mode_model((uint32_t)basist::astc_ldr_t::xuastc_mode::cMODE_TOTAL);
+	// The models (most of all the 1260 submode models: ~60 KB at 64-bit) live on the heap, not on the stack: stripes may be coded on job_pool worker
+	// threads, whose stacks can be small (wasi-threads: the linked stack size, 64 KiB with a default link (basisu links 8 MiB); unguarded).
+	std::unique_ptr<xuastc_ldr_row_models> pOwned_models;
+	xuastc_ldr_row_models* pModels = pFresh_models;
+	if (!pModels)
+	{
+		pOwned_models.reset(new (std::nothrow) xuastc_ldr_row_models);
+		pModels = pOwned_models.get();
+		if (!pModels)
+		{
+			fmt_error_printf("xuastc_ldr_code_block_rows: out of memory\n");
+			return false;
+		}
+	}
 
-	basist::arith::arith_data_model solid_color_dpcm_model[4];
+	basist::arith::arith_data_model& mode_model = pModels->m_mode_model;
+	mode_model.init((uint32_t)basist::astc_ldr_t::xuastc_mode::cMODE_TOTAL);
+
+	basist::arith::arith_data_model (&solid_color_dpcm_model)[4] = pModels->m_solid_color_dpcm_model;
 	for (uint32_t i = 0; i < 4; i++)
 		solid_color_dpcm_model[i].init(256, true);
 
-	basist::arith::arith_data_model raw_endpoint_models[astc_helpers::TOTAL_ENDPOINT_ISE_RANGES];
+	basist::arith::arith_data_model (&raw_endpoint_models)[astc_helpers::TOTAL_ENDPOINT_ISE_RANGES] = pModels->m_raw_endpoint_models;
 	for (uint32_t i = 0; i < astc_helpers::TOTAL_ENDPOINT_ISE_RANGES; i++)
 		raw_endpoint_models[i].init(astc_helpers::get_ise_levels(astc_helpers::FIRST_VALID_ENDPOINT_ISE_RANGE + i));
 
-	basist::arith::arith_data_model dpcm_endpoint_models[astc_helpers::TOTAL_ENDPOINT_ISE_RANGES];
+	basist::arith::arith_data_model (&dpcm_endpoint_models)[astc_helpers::TOTAL_ENDPOINT_ISE_RANGES] = pModels->m_dpcm_endpoint_models;
 	for (uint32_t i = 0; i < astc_helpers::TOTAL_ENDPOINT_ISE_RANGES; i++)
 		dpcm_endpoint_models[i].init(astc_helpers::get_ise_levels(astc_helpers::FIRST_VALID_ENDPOINT_ISE_RANGE + i));
 
-	basist::arith::arith_data_model raw_weight_models[astc_helpers::TOTAL_WEIGHT_ISE_RANGES];
+	basist::arith::arith_data_model (&raw_weight_models)[astc_helpers::TOTAL_WEIGHT_ISE_RANGES] = pModels->m_raw_weight_models;
 	for (uint32_t i = 0; i < astc_helpers::TOTAL_WEIGHT_ISE_RANGES; i++)
 		raw_weight_models[i].init(astc_helpers::get_ise_levels(astc_helpers::FIRST_VALID_WEIGHT_ISE_RANGE + i));
 
-	basist::arith::arith_bit_model is_base_ofs_model;
-	basist::arith::arith_bit_model use_dct_model[4];
-	basist::arith::arith_bit_model use_dpcm_endpoints_model;
+	basist::arith::arith_bit_model& is_base_ofs_model = pModels->m_is_base_ofs_model;
+	basist::arith::arith_bit_model (&use_dct_model)[4] = pModels->m_use_dct_model;
+	basist::arith::arith_bit_model& use_dpcm_endpoints_model = pModels->m_use_dpcm_endpoints_model;
 
-	basist::arith::arith_data_model cem_index_model[8];
+	basist::arith::arith_data_model (&cem_index_model)[8] = pModels->m_cem_index_model;
 	for (uint32_t i = 0; i < 8; i++)
 		cem_index_model[i].init(basist::astc_ldr_t::OTM_NUM_CEMS);
 
-	basist::arith::arith_data_model subset_index_model[basist::astc_ldr_t::OTM_NUM_SUBSETS];
+	basist::arith::arith_data_model (&subset_index_model)[basist::astc_ldr_t::OTM_NUM_SUBSETS] = pModels->m_subset_index_model;
 	for (uint32_t i = 0; i < basist::astc_ldr_t::OTM_NUM_SUBSETS; i++)
 		subset_index_model[i].init(basist::astc_ldr_t::OTM_NUM_SUBSETS);
 
-	basist::arith::arith_data_model ccs_index_model[basist::astc_ldr_t::OTM_NUM_CCS];
+	basist::arith::arith_data_model (&ccs_index_model)[basist::astc_ldr_t::OTM_NUM_CCS] = pModels->m_ccs_index_model;
 	for (uint32_t i = 0; i < basist::astc_ldr_t::OTM_NUM_CCS; i++)
 		ccs_index_model[i].init(basist::astc_ldr_t::OTM_NUM_CCS);
 
-	basist::arith::arith_data_model grid_size_model[basist::astc_ldr_t::OTM_NUM_GRID_SIZES];
+	basist::arith::arith_data_model (&grid_size_model)[basist::astc_ldr_t::OTM_NUM_GRID_SIZES] = pModels->m_grid_size_model;
 	for (uint32_t i = 0; i < basist::astc_ldr_t::OTM_NUM_GRID_SIZES; i++)
 		grid_size_model[i].init(basist::astc_ldr_t::OTM_NUM_GRID_SIZES);
 
-	basist::arith::arith_data_model grid_aniso_model[basist::astc_ldr_t::OTM_NUM_GRID_ANISOS];
+	basist::arith::arith_data_model (&grid_aniso_model)[basist::astc_ldr_t::OTM_NUM_GRID_ANISOS] = pModels->m_grid_aniso_model;
 	for (uint32_t i = 0; i < basist::astc_ldr_t::OTM_NUM_GRID_ANISOS; i++)
 		grid_aniso_model[i].init(basist::astc_ldr_t::OTM_NUM_GRID_ANISOS);
 
-	basist::arith::arith_data_model dct_run_len_model(65); // [0,63] or 64=EOB
-	basist::arith::arith_data_model dct_coeff_mag(255); // [1,255] (blocks with larger mags go DPCM)
-
-	double total_header_bits = 0.0f, total_weight_bits = 0.0f, total_endpoint_bits = 0.0f;
-
-	uint32_t total_solid_blocks = 0, total_used_dct = 0, total_used_weight_dpcm = 0;
-
-	basist::astc_ldr_t::grid_weight_dct grid_dct;
-	grid_dct.init(block_width, block_height);
-
-	vector2D<basist::astc_ldr_t::prev_block_state> prev_block_states(num_blocks_x, num_blocks_y);
-		
-	coded_blocks.resize(num_blocks_x, num_blocks_y);
-	for (uint32_t y = 0; y < num_blocks_y; y++)
-		for (uint32_t x = 0; x < num_blocks_x; x++)
-			coded_blocks(x, y).clear();
-
-	vector2D<astc_helpers::log_astc_block> input_blocks;
-	if (global_cfg.m_debug_images)
-	{
-		input_blocks.resize(num_blocks_x, num_blocks_y);
-
-		for (uint32_t y = 0; y < num_blocks_y; y++)
-			for (uint32_t x = 0; x < num_blocks_x; x++)
-				input_blocks(x, y).clear();
-	}
+	basist::arith::arith_data_model& dct_run_len_model = pModels->m_dct_run_len_model;
+	dct_run_len_model.init(65); // [0,63] or 64=EOB
+	basist::arith::arith_data_model& dct_coeff_mag = pModels->m_dct_coeff_mag;
+	dct_coeff_mag.init(255); // [1,255] (blocks with larger mags go DPCM)
 
 	const bool endpoint_dpcm_global_enable = true;
-	uint32_t total_used_endpoint_dpcm = 0, total_used_endpoint_raw = 0;
 
-	basist::arith::arith_data_model submode_models[basist::astc_ldr_t::OTM_NUM_CEMS][basist::astc_ldr_t::OTM_NUM_SUBSETS][basist::astc_ldr_t::OTM_NUM_CCS][basist::astc_ldr_t::OTM_NUM_GRID_SIZES][basist::astc_ldr_t::OTM_NUM_GRID_ANISOS];
+	auto& submode_models = pModels->m_submode_models; // [OTM_NUM_CEMS][OTM_NUM_SUBSETS][OTM_NUM_CCS][OTM_NUM_GRID_SIZES][OTM_NUM_GRID_ANISOS]
 
-	basist::arith::arith_bit_model endpoints_use_bc_models[4];
+	basist::arith::arith_bit_model (&endpoints_use_bc_models)[4] = pModels->m_endpoints_use_bc_models;
 
-	basist::arith::arith_data_model endpoint_reuse_delta_model(basist::astc_6x6_hdr::NUM_REUSE_XY_DELTAS);
+	basist::arith::arith_data_model& endpoint_reuse_delta_model = pModels->m_endpoint_reuse_delta_model;
+	endpoint_reuse_delta_model.init(basist::astc_6x6_hdr::NUM_REUSE_XY_DELTAS);
 
-	basist::arith::arith_data_model weight_mean_models[2];
+	basist::arith::arith_data_model (&weight_mean_models)[2] = pModels->m_weight_mean_models;
 	weight_mean_models[0].init(basist::astc_ldr_t::DCT_MEAN_LEVELS0);
 	weight_mean_models[1].init(basist::astc_ldr_t::DCT_MEAN_LEVELS1);
 
-	basist::arith::arith_data_model config_reuse_model[4];
+	basist::arith::arith_data_model (&config_reuse_model)[4] = pModels->m_config_reuse_model;
 	for (uint32_t i = 0; i < 4; i++)
 		config_reuse_model[i].init(basist::astc_ldr_t::cMaxConfigReuseNeighbors + 1);
 
-	uint32_t total_reuse_full_cfg_emitted = 0, total_full_cfg_emitted = 0;
+	const double init_secs = itm.get_elapsed_secs(); // printed by the caller (xuastc_ldr_print_coding_times())
 
-	// TODO: check weights for >= 0
-	const float total_comp_weights = enc_cfg.m_cem_enc_params.get_total_comp_weights();
-
-	uint32_t total_lossy_replacements = 0;
-	uint32_t total_full_reuse_commands = 0;
-	uint32_t total_raw_commands = 0;
-
-	if (global_cfg.m_debug_output)
-		fmt_debug_printf("Supercompressor init time: {} secs\n", itm.get_elapsed_secs());
-
-	uint32_t total_runs = 0, total_run_blocks = 0;
 	uint32_t cur_run_len = 0;
 	const bool use_run_commands = true;
-	uint32_t total_nonrun_blocks = 0;
+	uint32_t num_dct_coded_blocks = 0; // blocks coded with weight DCT so far in this call (drives the DCT cold-start discount below)
 
-	int part2_hash[basist::astc_ldr_t::PART_HASH_SIZE];
+	int (&part2_hash)[basist::astc_ldr_t::PART_HASH_SIZE] = pModels->m_part2_hash;
 	std::fill(part2_hash, part2_hash + basist::astc_ldr_t::PART_HASH_SIZE, -1);
 
-	int part3_hash[basist::astc_ldr_t::PART_HASH_SIZE];
+	int (&part3_hash)[basist::astc_ldr_t::PART_HASH_SIZE] = pModels->m_part3_hash;
 	std::fill(part3_hash, part3_hash + basist::astc_ldr_t::PART_HASH_SIZE, -1);
 
-	basist::arith::arith_bit_model use_part_hash_model[4];
-	basist::arith::arith_data_model part2_hash_index_model(basist::astc_ldr_t::PART_HASH_SIZE, true);
-	basist::arith::arith_data_model part3_hash_index_model(basist::astc_ldr_t::PART_HASH_SIZE, true);
+	basist::arith::arith_bit_model (&use_part_hash_model)[4] = pModels->m_use_part_hash_model;
+	basist::arith::arith_data_model& part2_hash_index_model = pModels->m_part2_hash_index_model;
+	part2_hash_index_model.init(basist::astc_ldr_t::PART_HASH_SIZE, true);
+	basist::arith::arith_data_model& part3_hash_index_model = pModels->m_part3_hash_index_model;
+	part3_hash_index_model.init(basist::astc_ldr_t::PART_HASH_SIZE, true);
 
-	uint32_t num_part_hash_probes = 0, num_part_hash_hits = 0;
-	uint32_t total_dct_syms = 0, total_dpcm_syms = 0;
+	basist::arith::arith_gamma_contexts& m_run_len_contexts = pModels->m_run_len_contexts;
 
-	basist::arith::arith_gamma_contexts m_run_len_contexts;
-
-	image vis_img;
-	if (global_cfg.m_debug_images)
+	// A stripe of a primed container: start from the global prior, exactly like the decoder (basist::astc_ldr_t::xuastc_ldr_decompress_image_block_rows()).
+	// Hybrid (use_faster_format): the same call. It also primes the weight-side models, which hybrid never codes or prices (its weights go to the side
+	// streams) and whose decoder copies stay unprimed, so the models hybrid uses start from the same state on both sides.
+	if (ctx.m_primed_models)
 	{
-		vis_img.resize(width, height);
+		basist::arith::xuastc_ldr_prior_models prior_models;
+		prior_models.m_pMode = &mode_model;
+		prior_models.m_pSolid_dpcm = solid_color_dpcm_model;
+		prior_models.m_pEndpoint_dpcm = dpcm_endpoint_models;
+		prior_models.m_pWeight_dpcm = raw_weight_models;
+		prior_models.m_pCEM = cem_index_model;
+		prior_models.m_pSubset = subset_index_model;
+		prior_models.m_pCCS = ccs_index_model;
+		prior_models.m_pGrid_size = grid_size_model;
+		prior_models.m_pGrid_aniso = grid_aniso_model;
+		prior_models.m_pDCT_run_len = &dct_run_len_model;
+		prior_models.m_pDCT_coeff_mag = &dct_coeff_mag;
+		prior_models.m_pDCT_mean = weight_mean_models;
+		prior_models.m_pEndpoint_reuse_delta = &endpoint_reuse_delta_model;
+		prior_models.m_pConfig_reuse = config_reuse_model;
+		prior_models.m_pIs_base_ofs = &is_base_ofs_model;
+		prior_models.m_pUse_dpcm_endpoints = &use_dpcm_endpoints_model;
+		prior_models.m_pUse_dct = use_dct_model;
+		prior_models.m_pEndpoints_use_bc = endpoints_use_bc_models;
+		prior_models.m_pUse_part_hash = use_part_hash_model;
+		if (!basist::arith::xuastc_ldr_prime_models(prior_models))
+		{
+			fmt_error_printf("XUASTC LDR: arith model priming failed (basisu_encoder_init() not called first, or its self-check failed: see BASISU_XUASTC_LDR_PRIMING_SELF_CHECK): can't write primed models\n");
+			return false;
+		}
 	}
 
 	itm.start();
 
-	for (uint32_t by = 0; by < num_blocks_y; by++)
+#if BASISU_SUPPORT_XUASTC_LDR_LRDO
+	// LRDO (ctx.m_pRdo): the live models the per-block selection prices with, and this stripe's reconstruction (lrdo::stripe_state)
+	lrdo::stripe_state lrdo_st;
+	if (ctx.m_pRdo)
 	{
+		lrdo::row_coder_refs& r = lrdo_st.m_refs;
+		r.m_pMode_model = &mode_model;
+		r.m_pSolid_dpcm = solid_color_dpcm_model;
+		r.m_pRaw_endpoint_models = raw_endpoint_models;
+		r.m_pDpcm_endpoint_models = dpcm_endpoint_models;
+		r.m_pRaw_weight_models = raw_weight_models;
+		r.m_pIs_base_ofs = &is_base_ofs_model;
+		r.m_pUse_dct = use_dct_model;
+		r.m_pUse_dpcm_endpoints = &use_dpcm_endpoints_model;
+		r.m_pCem_index = cem_index_model;
+		r.m_pSubset_index = subset_index_model;
+		r.m_pCcs_index = ccs_index_model;
+		r.m_pGrid_size = grid_size_model;
+		r.m_pGrid_aniso = grid_aniso_model;
+		r.m_pDct_run_len = &dct_run_len_model;
+		r.m_pDct_coeff_mag = &dct_coeff_mag;
+		r.m_pSubmode_models = submode_models;
+		r.m_pEndpoints_use_bc = endpoints_use_bc_models;
+		r.m_pEndpoint_reuse_delta = &endpoint_reuse_delta_model;
+		r.m_pWeight_mean = weight_mean_models;
+		r.m_pConfig_reuse = config_reuse_model;
+		r.m_pUse_part_hash = use_part_hash_model;
+		r.m_pPart2_hash_index = &part2_hash_index_model;
+		r.m_pPart3_hash_index = &part3_hash_index_model;
+		r.m_pPart2_hash = part2_hash;
+		r.m_pPart3_hash = part3_hash;
+		r.m_pNum_dct_coded_blocks = &num_dct_coded_blocks;
+
+		// Hybrid: the weights go to the side streams, priced with their own rate models (cold at every call, i.e. every stripe)
+		if (use_faster_format)
+		{
+			lrdo::init_hybrid_side_models(pModels->m_lrdo_hybrid_side);
+			r.m_pHybrid_side = pModels->m_lrdo_hybrid_side;
+		}
+
+		if (!lrdo_st.init(*ctx.m_pRdo, stripe_first_row, stripe_end_row))
+		{
+			fmt_error_printf("XUASTC LDR RDO: out of memory\n");
+			return false;
+		}
+	}
+#endif
+
+	// DPCM weight refit (xuastc_ldr_refit_dpcm_weights(); hybrid: the rule's DPCM blocks, arith: before pricing DPCM): RUN detection compares a block with
+	// its left/upper neighbour as selected, before any refit, and checks the coded neighbour's error (see xuastc_ldr_code_zstd_rows()). orig_left: the block at (bx - 1, by); orig_row0: at (0, by - 1).
+	const bool dpcm_weight_refit = xuastc_ldr_dpcm_weight_refit_enabled(ctx);
+	astc_helpers::log_astc_block orig_left, orig_row0;
+	orig_left.clear();
+	orig_row0.clear();
+	astc_helpers::log_astc_block rt_log_blk; // arith refit: the current block with its round-trip weights (valid while the block is priced, if dpcm_weight_refit)
+	rt_log_blk.clear();
+
+	for (uint32_t by = stripe_first_row; by < stripe_end_row; by++)
+	{
+		// Another stripe of the level failed (parallel stripes): stop, the level fails anyway
+		if ((pStop) && (pStop->load(std::memory_order_relaxed)))
+			return false;
+
 		const uint32_t base_y = by * block_height;
 
 		for (uint32_t bx = 0; bx < num_blocks_x; bx++)
@@ -15383,24 +16907,81 @@ bool compress_image(
 			const uint32_t base_x = bx * block_width;
 
 			basist::astc_ldr_t::prev_block_state& prev_state = prev_block_states(bx, by);
+			prev_state.clear();
 			const basist::astc_ldr_t::prev_block_state* pLeft_state = bx ? &prev_block_states(bx - 1, by) : nullptr;
-			const basist::astc_ldr_t::prev_block_state* pUpper_state = by ? &prev_block_states(bx, by - 1) : nullptr;
-			const basist::astc_ldr_t::prev_block_state* pDiag_state = (bx && by) ? &prev_block_states(bx - 1, by - 1) : nullptr;
+			const basist::astc_ldr_t::prev_block_state* pUpper_state = (by > stripe_first_row) ? &prev_block_states(bx, by - 1) : nullptr;
+			const basist::astc_ldr_t::prev_block_state* pDiag_state = (bx && (by > stripe_first_row)) ? &prev_block_states(bx - 1, by - 1) : nullptr;
 			const basist::astc_ldr_t::prev_block_state* pPred_state = pLeft_state ? pLeft_state : pUpper_state; // left or upper, or nullptr on first block
 
-			const ldr_astc_block_encode_image_output::block_info& blk_info = enc_out.m_image_block_info(bx, by);
+			const ldr_astc_block_encode_image_output::block_info& blk_info = image_block_info(bx, by);
 
-			uint32_t best_packed_out_block_index = blk_info.m_packed_out_block_index;
+			const uint32_t best_packed_out_block_index = blk_info.m_packed_out_block_index;
+
+			// The block to code if not blk_info.m_out_blocks[best_packed_out_block_index] (set by LRDO's selection)
+			const encode_block_output* pSel_blk_out = nullptr;
+
+#if BASISU_SUPPORT_XUASTC_LDR_LRDO
+			// LRDO: RD selection among the block's candidates (and candidates derived from them and from the coded neighbours), priced with the live models.
+			// The chosen block then goes through the unchanged coding path below (RUN / REUSE / RAW detection included).
+			encode_block_output lrdo_sel;
+			if (ctx.m_pRdo)
+			{
+				lrdo::block_ctx bc;
+				bc.m_pCtx = &ctx;
+				bc.m_pLd = ctx.m_pRdo;
+				bc.m_pSt = &lrdo_st;
+				bc.m_bx = bx;
+				bc.m_by = by;
+				bc.m_stripe_first_row = stripe_first_row;
+				bc.m_pLeft_state = pLeft_state;
+				bc.m_pUpper_state = pUpper_state;
+				bc.m_pNeighbor_blk[0] = pLeft_state ? &coded_blocks(bx - 1, by) : nullptr;
+				bc.m_pNeighbor_blk[1] = pUpper_state ? &coded_blocks(bx, by - 1) : nullptr;
+				bc.m_pNeighbor_blk[2] = pDiag_state ? &coded_blocks(bx - 1, by - 1) : nullptr;
+				bc.m_pNeighbor_state[0] = pLeft_state;
+				bc.m_pNeighbor_state[1] = pUpper_state;
+				bc.m_pNeighbor_state[2] = pDiag_state;
+				bc.m_cur_run_len = cur_run_len;
+				bc.m_lambda = ctx.m_pRdo->m_block_lambda[bx + by * num_blocks_x];
+				bc.m_dweight = (double)ctx.m_pRdo->m_block_dweight[bx + by * num_blocks_x];
+				bc.m_dec_mode = enc_cfg.m_cem_enc_params.m_decode_mode_srgb ? astc_helpers::cDecodeModeSRGB8 : astc_helpers::cDecodeModeLDR8;
+
+				// Hybrid: feed the side stream rate models everything the previous blocks appended to the side streams (the bit streams' last
+				// partial byte follows later)
+				if (use_faster_format)
+				{
+					lrdo::stream_model (&side)[cXUASTC_LDR_HYBRID_NUM_SIDE_STREAMS] = pModels->m_lrdo_hybrid_side;
+					side[cXUASTC_LDR_HYBRID_SIDE_MEAN0].sync(mean0_bits.get_bytes());
+					side[cXUASTC_LDR_HYBRID_SIDE_MEAN1].sync(mean1_bytes);
+					side[cXUASTC_LDR_HYBRID_SIDE_RUN].sync(run_bytes);
+					side[cXUASTC_LDR_HYBRID_SIDE_COEFF].sync(coeff_bytes);
+					side[cXUASTC_LDR_HYBRID_SIDE_SIGN].sync(sign_bits.get_bytes());
+					side[cXUASTC_LDR_HYBRID_SIDE_WEIGHT2].sync(weight2_bits.get_bytes());
+					side[cXUASTC_LDR_HYBRID_SIDE_WEIGHT3].sync(weight3_bits.get_bytes());
+					side[cXUASTC_LDR_HYBRID_SIDE_WEIGHT4].sync(weight4_bits.get_bytes());
+					side[cXUASTC_LDR_HYBRID_SIDE_WEIGHT8].sync(weight8_bits);
+				}
+
+				if (!lrdo::select_block(bc, blk_info, lrdo_sel))
+				{
+					fmt_error_printf("XUASTC LDR RDO: select_block() failed\n");
+					return false;
+				}
+
+				pSel_blk_out = &lrdo_sel;
+			}
+#endif
 
 			if (global_cfg.m_debug_images)
 			{
-				input_blocks(bx, by) = blk_info.m_out_blocks[best_packed_out_block_index].m_log_blk;
+				// (with LRDO: its selection)
+				input_blocks(bx, by) = pSel_blk_out ? pSel_blk_out->m_log_blk : blk_info.m_out_blocks[best_packed_out_block_index].m_log_blk;
 			}
 
 			// check for run 
-			if ((use_run_commands) && (bx || by))
+			if ((use_run_commands) && (bx || (by > stripe_first_row)))
 			{
-				const encode_block_output& blk_out = blk_info.m_out_blocks[best_packed_out_block_index];
+				const encode_block_output& blk_out = pSel_blk_out ? *pSel_blk_out : blk_info.m_out_blocks[best_packed_out_block_index];
 				const astc_helpers::log_astc_block& cur_log_blk = blk_out.m_log_blk;
 
 				const astc_helpers::log_astc_block& prev_log_blk = bx ? coded_blocks(bx - 1, by) : coded_blocks(0, by - 1);
@@ -15408,8 +16989,16 @@ bool compress_image(
 
 				assert(pPrev_block_state);
 
-				if (compare_log_blocks_for_equality(cur_log_blk, prev_log_blk))
+				if ((compare_log_blocks_for_equality(cur_log_blk, dpcm_weight_refit ? (bx ? orig_left : orig_row0) : prev_log_blk)) &&
+					((!dpcm_weight_refit) || (xuastc_ldr_refit_run_ok(ctx, bx, by, prev_log_blk, cur_log_blk))))
 				{
+					if (dpcm_weight_refit)
+					{
+						orig_left = cur_log_blk;
+						if (!bx)
+							orig_row0 = cur_log_blk;
+					}
+
 					// Left or upper is exactly the same logical block, so expand the run.
 					cur_run_len++;
 
@@ -15445,104 +17034,18 @@ bool compress_image(
 
 			total_nonrun_blocks++;
 
-			const float ref_wmse = (float)blk_info.m_out_blocks[best_packed_out_block_index].m_sse / (total_comp_weights * (float)total_block_pixels);
-			const float ref_wpsnr = (ref_wmse > 1e-5f) ? 20.0f * log10f(255.0f / sqrtf(ref_wmse)) : 10000.0f;
-
-			if ((global_cfg.m_lossy_supercompression) && (ref_wpsnr >= replacement_min_psnr) &&
-				(!blk_info.m_out_blocks[blk_info.m_packed_out_block_index].m_log_blk.m_solid_color_flag_ldr))
-			{
-				// TODO: recompute m_strong_edges? Not all encoders set it.
-				const float psnr_thresh = blk_info.m_strong_edges ? psnr_trial_diff_thresh_edge : psnr_trial_diff_thresh;
-
-				float best_alt_wpsnr = 0.0f;
-				bool found_alternative = false;
-
-				// Pass: 0 consider full config+part ID endpoint reuse
-				// Pass: 1 fall back to just full config+part ID reuse (no endpoints)
-				for (uint32_t pass = 0; pass < 2; pass++)
-				{
-					// Iterate through all available alternative candidates
-					for (uint32_t out_block_iter = 0; out_block_iter < blk_info.m_out_blocks.size(); out_block_iter++)
-					{
-						if (out_block_iter == blk_info.m_packed_out_block_index)
-							continue;
-
-						const float trial_wmse = (float)blk_info.m_out_blocks[out_block_iter].m_sse / (total_comp_weights * (float)total_block_pixels);
-						const float trial_wpsnr = (trial_wmse > 1e-5f) ? 20.0f * log10f(255.0f / sqrtf(trial_wmse)) : 10000.0f;
-
-						// Reject if PSNR too low
-						if (trial_wpsnr < (ref_wpsnr - psnr_thresh))
-							continue;
-
-						// Reject if inferior than best found so far
-						if (trial_wpsnr < best_alt_wpsnr)
-							continue;
-
-						const astc_helpers::log_astc_block& trial_log_blk = blk_info.m_out_blocks[out_block_iter].m_log_blk;
-
-						if (trial_log_blk.m_solid_color_flag_ldr)
-							continue;
-
-						// Examine nearby neighbors
-						for (uint32_t i = 0; i < basist::astc_ldr_t::cMaxConfigReuseNeighbors; i++)
-						{
-							int dx = 0, dy = 0;
-							switch (i)
-							{
-							case 0: dx = -1; break;
-							case 1: dy = -1; break;
-							case 2: dx = -1; dy = -1; break;
-							default: assert(0); break;
-							}
-
-							const int n_bx = bx + dx, n_by = by + dy;
-							if ((n_bx < 0) || (n_by < 0))
-								continue;
-
-							astc_helpers::log_astc_block& neighbor_log_blk = coded_blocks(n_bx, n_by);
-
-							if (neighbor_log_blk.m_solid_color_flag_ldr)
-								continue;
-
-							bool accept_flag = false;
-							if (pass == 0)
-							{
-								// prefer full config+endpoint equality first
-								accept_flag = compare_log_block_configs_and_endpoints(trial_log_blk, neighbor_log_blk);
-							}
-							else
-							{
-								// next check for just config equality
-								accept_flag = compare_log_block_configs(trial_log_blk, neighbor_log_blk);
-							}
-
-							if (accept_flag)
-							{
-								best_alt_wpsnr = trial_wpsnr;
-								best_packed_out_block_index = out_block_iter;
-								found_alternative = true;
-								break;
-							}
-
-						} // i
-
-					} // out_block_iter
-
-					if (found_alternative)
-						break;
-
-				} // pass
-
-				if (best_packed_out_block_index != blk_info.m_packed_out_block_index)
-					total_lossy_replacements++;
-
-			} // global_cfg.m_lossy_supercompression
-
-			const encode_block_output& blk_out = blk_info.m_out_blocks[best_packed_out_block_index];
+			const encode_block_output& blk_out = pSel_blk_out ? *pSel_blk_out : blk_info.m_out_blocks[best_packed_out_block_index];
 
 			astc_helpers::log_astc_block& cur_log_blk = coded_blocks(bx, by);
 
 			cur_log_blk = blk_out.m_log_blk;
+
+			if (dpcm_weight_refit)
+			{
+				orig_left = cur_log_blk;
+				if (!bx)
+					orig_row0 = cur_log_blk;
+			}
 
 			// TODO: Add mode model context
 
@@ -15564,7 +17067,7 @@ bool compress_image(
 
 				const uint32_t num_comps = has_alpha ? 4 : 3;
 
-				astc_helpers::log_astc_block* pPrev_log_blk = bx ? &coded_blocks(bx - 1, by) : (by ? &coded_blocks(bx, by - 1) : nullptr);
+				astc_helpers::log_astc_block* pPrev_log_blk = bx ? &coded_blocks(bx - 1, by) : ((by > stripe_first_row) ? &coded_blocks(bx, by - 1) : nullptr);
 				if (pPrev_log_blk)
 				{
 					if (pPrev_log_blk->m_solid_color_flag_ldr)
@@ -15644,7 +17147,7 @@ bool compress_image(
 				}
 
 				const int n_bx = bx + dx, n_by = by + dy;
-				if ((n_bx < 0) || (n_by < 0))
+				if ((n_bx < 0) || (n_by < (int)stripe_first_row))
 					continue;
 
 				astc_helpers::log_astc_block& neighbor_log_blk = coded_blocks(n_bx, n_by);
@@ -15716,7 +17219,7 @@ bool compress_image(
 				const uint32_t total_endpoint_vals = astc_helpers::get_num_cem_values(cur_actual_cem);
 
 				// DO NOT use tm.m_cem because the encoder may have selected a base+ofs variant instead. Use cur_actual_cem.
-				const basist::astc_ldr_t::trial_mode& tm = enc_out.m_encoder_trial_modes[blk_out.m_trial_mode_index];
+				const basist::astc_ldr_t::trial_mode& tm = encoder_trial_modes[blk_out.m_trial_mode_index];
 
 				// Check for config+part ID neighbor reuse
 				int neighbor_cfg_match_index = -1;
@@ -15737,7 +17240,7 @@ bool compress_image(
 						continue;
 
 					const int n_bx = bx + dx, n_by = by + dy;
-					assert((n_bx >= 0) && (n_by >= 0));
+					assert((n_bx >= 0) && (n_by >= (int)stripe_first_row));
 
 					astc_helpers::log_astc_block& neighbor_log_blk = coded_blocks(n_bx, n_by);
 
@@ -15817,7 +17320,7 @@ bool compress_image(
 					{
 						uint32_t cem_index, subset_index, ccs_index, grid_size, grid_aniso;
 
-						const uint_vec& submodes = separate_tm_index(block_width, block_height, enc_out.m_grouped_encoder_trial_modes, tm,
+						const uint_vec& submodes = separate_tm_index(block_width, block_height, grouped_encoder_trial_modes, tm,
 							cem_index, subset_index, ccs_index, grid_size, grid_aniso);
 
 						// TODO: sort this
@@ -15897,7 +17400,7 @@ bool compress_image(
 					if (tm.m_num_parts > 1)
 					{
 						// Send unique part pattern ID
-						astc_ldr::partitions_data* pPart_data = (tm.m_num_parts == 2) ? &enc_out.m_part_data_p2 : &enc_out.m_part_data_p3;
+						const astc_ldr::partitions_data* pPart_data = (tm.m_num_parts == 2) ? &part_data_p2 : &part_data_p3;
 
 						const uint32_t astc_pat_index = cur_log_blk.m_partition_id;
 						const uint32_t unique_pat_index = pPart_data->m_part_seed_to_unique_index[astc_pat_index];
@@ -15922,7 +17425,7 @@ bool compress_image(
 						
 						if (pPart_hash[h] != (int)unique_pat_index)
 						{
-#if defined(_DEBUG) || defined(DEBUG)
+#if BASISU_DEBUG_CHECKS
 							// sanity
 							for (uint32_t i = 0; i < basist::astc_ldr_t::PART_HASH_SIZE; i++)
 							{
@@ -16005,11 +17508,13 @@ bool compress_image(
 
 					//auto& trial_dpcm_model = dpcm_endpoint_models[cur_log_blk.m_endpoint_ise_range - astc_helpers::FIRST_VALID_ENDPOINT_ISE_RANGE];
 
+					// TODO(perf): When `ctx.m_pRdo && ctx.m_pRdo->m_t.m_exact_endpoint_ref` is true (default under LRDO), the block below overwrites best_reuse_index whenever any valid neighbor exists.
+					// Wrapping this 32-neighbor reuse search loop in `else` skips up to 32 det_log2f + 32 convert_endpoints_across_cems calls per block with 0-ULP bit-exact output.
 					for (uint32_t reuse_index = 0; reuse_index < basist::astc_6x6_hdr::NUM_REUSE_XY_DELTAS; reuse_index++)
 					{
 						const int rx = (int)bx + basist::astc_6x6_hdr::g_reuse_xy_deltas[reuse_index].m_x;
 						const int ry = (int)by + basist::astc_6x6_hdr::g_reuse_xy_deltas[reuse_index].m_y;
-						if ((rx < 0) || (ry < 0) || (rx >= (int)num_blocks_x) || (ry >= (int)num_blocks_y))
+						if ((rx < 0) || (ry < (int)stripe_first_row) || (rx >= (int)num_blocks_x) || (ry >= (int)num_blocks_y))
 							continue;
 
 						const astc_helpers::log_astc_block* pTrial_log_blk = &coded_blocks(rx, ry);
@@ -16060,7 +17565,7 @@ bool compress_image(
 						// Gaussian entropy estimate - precomputed 0.5 * log2(2*pi*e) = ~2.0470956f
 						const float k_const = 2.0470956f;
 
-						float bits_per_sym = 0.5f * log2f(basisu::maximum(mse, 1e-9f)) + k_const;
+						float bits_per_sym = 0.5f * basisu::det_log2f(basisu::maximum(mse, 1e-9f)) + k_const;
 
 						bits_per_sym = clamp(bits_per_sym, 0.05f, 8.0f);
 
@@ -16084,8 +17589,24 @@ bool compress_image(
 
 					} // reuse_index
 
+#if BASISU_SUPPORT_XUASTC_LDR_LRDO
+					// LRDO (xuastc_ldr_rdo_tuning::m_exact_endpoint_ref): the reference with the lowest exact model price (lrdo::price_endpoints() prices the same choice)
+					if ((ctx.m_pRdo) && (ctx.m_pRdo->m_t.m_exact_endpoint_ref))
+					{
+						const int ri = lrdo::exact_endpoint_ref_search(coded_blocks, bx, by, stripe_first_row, num_blocks_x, num_blocks_y, cur_log_blk, tm.m_num_parts, endpoints_use_bc,
+							endpoint_reuse_delta_model, dpcm_endpoint_models[cur_log_blk.m_endpoint_ise_range - astc_helpers::FIRST_VALID_ENDPOINT_ISE_RANGE]);
+						if (ri >= 0)
+						{
+							best_reuse_index = (uint32_t)ri;
+							best_reuse_bx = (int)bx + basist::astc_6x6_hdr::g_reuse_xy_deltas[ri].m_x;
+							best_reuse_by = (int)by + basist::astc_6x6_hdr::g_reuse_xy_deltas[ri].m_y;
+						}
+					}
+#endif
+
 					if (best_reuse_bx >= 0)
 					{
+						assert(best_reuse_by >= (int)stripe_first_row);
 						pEndpoint_pred_log_blk = &coded_blocks(best_reuse_bx, best_reuse_by);
 
 						assert(!pEndpoint_pred_log_blk->m_solid_color_flag_ldr);
@@ -16211,9 +17732,7 @@ bool compress_image(
 			{
 				bool use_dct = enc_cfg.m_use_dct;
 				
-				// TODO - tune this threshold
-				//const uint32_t SWITCH_TO_DPCM_NUM_COEFF_THRESH = (cur_log_blk.m_grid_width * cur_log_blk.m_grid_height * 102 + 64) >> 7;
-				const uint32_t SWITCH_TO_DPCM_NUM_COEFF_THRESH = (cur_log_blk.m_grid_width * cur_log_blk.m_grid_height * 45 + 64) >> 7;
+				const uint32_t SWITCH_TO_DPCM_NUM_COEFF_THRESH = xuastc_ldr_hybrid_max_dct_coeff_entries(cur_log_blk.m_grid_width, cur_log_blk.m_grid_height);
 
 				if (use_dct)
 				{
@@ -16221,9 +17740,19 @@ bool compress_image(
 					{
 						const basist::astc_ldr_t::dct_syms& syms = blk_out.m_packed_dct_plane_data[plane_iter];
 						
+						// No DCT symbols. Only LRDO's candidates lack them (its DPCM weight variants, lrdo::rd_dpcm_weights(), and its DPCM-snapped
+						// candidates, which clear the symbols; the encoder's own blocks always have them): when LRDO is selecting the blocks (ctx.m_pRdo)
+						// such a block has no weight DCT and is coded with DPCM. Otherwise it's an internal error.
 						if (!syms.m_coeffs.size())
 						{
-							fmt_error_printf("compress_image: internal error - no DCT coeffs\n");
+#if BASISU_SUPPORT_XUASTC_LDR_LRDO
+							if (ctx.m_pRdo)
+							{
+								use_dct = false;
+								break;
+							}
+#endif
+							fmt_error_printf("xuastc_ldr_code_block_rows: internal error - no DCT coeffs\n");
 							return false;
 						}
 
@@ -16239,6 +17768,13 @@ bool compress_image(
 							break;
 						}
 					}
+				}
+
+				// A block the rule sends to DPCM: its weights are the weight DCT round-trip weights, refit them (no DCT is sent for this block)
+				if ((!use_dct) && (dpcm_weight_refit))
+				{
+					if (!xuastc_ldr_refit_dpcm_weights(ctx, bx, by, cur_log_blk))
+						return false;
 				}
 
 				if (enc_cfg.m_use_dct)
@@ -16324,6 +17860,18 @@ bool compress_image(
 			}
 			else
 			{
+				// DPCM weight refit (arith): the weights are the weight DCT round-trip weights, but if the block is DPCM coded no DCT is sent for it, so
+				// refit them before pricing the DPCM option (DPCM is then priced on the weights it would code). Every DPCM candidate is refit: a skip on
+				// the round-trip DPCM price is unsafe (on graphics/text/normal maps the round trip leaves ringing mid-level weights that the refit snaps
+				// to the extremes, and the DPCM price can drop by far more than 2x). The DCT option and its price are unchanged: if DCT wins, the
+				// round-trip weights are restored below (the decoder sees the IDCT of the symbols).
+				if (dpcm_weight_refit)
+				{
+					rt_log_blk = cur_log_blk;
+					if (!xuastc_ldr_refit_dpcm_weights(ctx, bx, by, cur_log_blk))
+						return false;
+				}
+
 				float total_dpcm_bits = 0.0f, total_dct_bits = 0.0f;
 				const float FORBID_DCT_BITS = 1e+8f;
 
@@ -16354,7 +17902,9 @@ bool compress_image(
 					for (uint32_t plane_iter = 0; plane_iter < total_planes; plane_iter++)
 					{
 						const basist::astc_ldr_t::dct_syms& syms = blk_out.m_packed_dct_plane_data[plane_iter];
-						if (syms.m_max_coeff_mag > basist::astc_ldr_t::DCT_MAX_ARITH_COEFF_MAG)
+						// No coefficients: the block has no weight DCT, so it can't be DCT coded (LRDO's DPCM weight variants, which are coded with DPCM, and
+						// its left-block candidate, which is coded as a RUN today; never price or code it as DC-only if run detection ever becomes conditional).
+						if ((!syms.m_coeffs.size()) || (syms.m_max_coeff_mag > basist::astc_ldr_t::DCT_MAX_ARITH_COEFF_MAG))
 						{
 							total_dct_bits = FORBID_DCT_BITS;
 							break;
@@ -16394,12 +17944,31 @@ bool compress_image(
 								
 				// TODO: Check if any DCT coeff overflows 8-bit mags, switch to DPCM. (In practice, not needed.)
 				bool use_dct = false;
+
+				// Encoder only: unprimed DCT symbol models start flat in every call (every stripe and mip level) and only learn when DCT is chosen,
+				// so fresh models overprice DCT (~2.5x) and the choice can lock into DPCM. Discount the DCT side of the DECISION while the models warm up;
+				// the discount fades out over the first DCT_WARMUP_BLOCKS DCT coded blocks. The coding itself is unchanged.
+				// Unprimed models only (including the tiny levels that stay unprimed with priming on): primed models (ctx.m_primed_models) start from
+				// the prior, which already prices DCT realistically, so there the discount is pure bias. Measured with priming (FT-PRIOR-DCT-DISCOUNT-1 [priming study]):
+				// without it, files are 0.057% smaller in total (smaller in every block size, Q and stripe bucket)
+				// and decode ~0.5-1% faster (fewer DCT blocks).
+				const float DCT_WARMUP_DISCOUNT = 0.3f;
+				const uint32_t DCT_WARMUP_BLOCKS = 256;
+				float dct_decision_bits = total_dct_bits;
+				if ((!ctx.m_primed_models) && (num_dct_coded_blocks < DCT_WARMUP_BLOCKS))
+					dct_decision_bits *= 1.0f - DCT_WARMUP_DISCOUNT * (float)(DCT_WARMUP_BLOCKS - num_dct_coded_blocks) / (float)DCT_WARMUP_BLOCKS;
+
 				if ((enc_cfg.m_use_dct) &&
 					(total_dct_bits < FORBID_DCT_BITS) &&
-					((total_dct_bits + use_dct_model[use_dct_model_index].get_price(1)) <= (total_dpcm_bits + use_dct_model[use_dct_model_index].get_price(0))))
+					((dct_decision_bits + use_dct_model[use_dct_model_index].get_price(1)) <= (total_dpcm_bits + use_dct_model[use_dct_model_index].get_price(0))))
 				{
 					use_dct = true;
+					num_dct_coded_blocks++;
 				}
+
+				// DCT coded: back to the round-trip weights (the refit weights are kept only for DPCM coded blocks)
+				if ((use_dct) && (dpcm_weight_refit))
+					cur_log_blk = rt_log_blk;
 
 				if (enc_cfg.m_use_dct)
 				{
@@ -16499,9 +18068,1011 @@ bool compress_image(
 
 	enc.flush();
 
+	const double code_secs = itm.get_elapsed_secs(); // printed by the caller (xuastc_ldr_print_coding_times())
+
+	const uint64_t comp_data_size = enc.get_data_buf().size();
+	if (comp_data_size > UINT32_MAX)
+		return false;
+
+	// Hand the sections to the caller without copying them.
+	coded.clear();
+	coded.m_primary.swap(enc.get_data_buf());
+	coded.m_stats = stats;
+	coded.m_init_secs = init_secs;
+	coded.m_code_secs = code_secs;
+
+	if (use_faster_format)
+	{
+		mean0_bits.flush();
+		sign_bits.flush();
+		weight2_bits.flush();
+		weight3_bits.flush();
+		weight4_bits.flush();
+
+		coded.m_side[cXUASTC_LDR_HYBRID_SIDE_MEAN0].swap(mean0_bits.get_bytes());
+		coded.m_side[cXUASTC_LDR_HYBRID_SIDE_MEAN1].swap(mean1_bytes);
+		coded.m_side[cXUASTC_LDR_HYBRID_SIDE_RUN].swap(run_bytes);
+		coded.m_side[cXUASTC_LDR_HYBRID_SIDE_COEFF].swap(coeff_bytes);
+		coded.m_side[cXUASTC_LDR_HYBRID_SIDE_SIGN].swap(sign_bits.get_bytes());
+		coded.m_side[cXUASTC_LDR_HYBRID_SIDE_WEIGHT2].swap(weight2_bits.get_bytes());
+		coded.m_side[cXUASTC_LDR_HYBRID_SIDE_WEIGHT3].swap(weight3_bits.get_bytes());
+		coded.m_side[cXUASTC_LDR_HYBRID_SIDE_WEIGHT4].swap(weight4_bits.get_bytes());
+		coded.m_side[cXUASTC_LDR_HYBRID_SIDE_WEIGHT8].swap(weight8_bits);
+	}
+
+	return true;
+}
+
+// Debug output: the timings of one xuastc_ldr_code_block_rows() call, printed by its caller (keep the strings: test scripts parse them).
+static void xuastc_ldr_print_coding_times(const astc_ldr_encode_config& global_cfg, const xuastc_ldr_coded_rows& coded)
+{
 	if (global_cfg.m_debug_output)
 	{
-		fmt_debug_printf("Supercompression (backend) encoding time: {} secs\n", itm.get_elapsed_secs());
+		fmt_debug_printf("Supercompressor init time: {} secs\n", coded.m_init_secs);
+		fmt_debug_printf("Supercompression (backend) encoding time: {} secs\n", coded.m_code_secs);
+	}
+}
+
+// Assembles a complete legacy XUASTC LDR arith or hybrid blob from the output of one coding pass (xuastc_ldr_code_block_rows()).
+// Full arith (!hybrid): the syntax byte cFullArith, then the arith section.
+// Hybrid: an xuastc_ldr_arith_header (syntax cHybridArithZStd and the section lengths), the arith section, then the 9 side sections in
+// xuastc_ldr_hybrid_side_stream order: each one Zstd frame (level 9; empty if the stream is empty), except the sign bits, which are stored raw.
+// tuned_zstd: astc_ldr_encode_config::m_tuned_zstd (see zstd_compress()); hybrid only.
+static bool xuastc_ldr_assemble_legacy_blob(const xuastc_ldr_coded_rows& coded, bool hybrid, bool tuned_zstd, bool debug_output, uint8_vec& blob)
+{
+	const uint64_t comp_data_size = coded.m_primary.size();
+	if (comp_data_size > UINT32_MAX)
+		return false;
+
+	blob.resize(0);
+
+	if (!hybrid)
+	{
+#if BASISU_DEBUG_CHECKS
+		for (uint32_t i = 0; i < cXUASTC_LDR_HYBRID_NUM_SIDE_STREAMS; i++)
+			assert(coded.m_side[i].empty());
+#endif
+		BASISU_NOTE_UNUSED(debug_output);
+
+		blob.reserve(1 + coded.m_primary.size());
+		blob.push_back((uint8_t)basist::astc_ldr_t::xuastc_ldr_syntax::cFullArith);
+		blob.append(coded.m_primary);
+
+		return true;
+	}
+
+#if !BASISD_SUPPORT_KTX2_ZSTD
+	BASISU_NOTE_UNUSED(tuned_zstd);
+	fmt_error_printf("Full ZStd syntax not supported in this build (set BASISD_SUPPORT_KTX2_ZSTD to 1)\n");
+	return false;
+#else
+	const uint32_t zstd_level = XUASTC_LDR_HYBRID_ZSTD_LEVEL;
+
+	// The sections, in order: every side stream Zstd compressed, except the sign bits (raw).
+	uint8_vec comp_side[cXUASTC_LDR_HYBRID_NUM_SIDE_STREAMS];
+	const uint8_vec* pSections[cXUASTC_LDR_HYBRID_NUM_SIDE_STREAMS];
+	for (uint32_t i = 0; i < cXUASTC_LDR_HYBRID_NUM_SIDE_STREAMS; i++)
+	{
+		if (i == cXUASTC_LDR_HYBRID_SIDE_SIGN)
+		{
+			pSections[i] = &coded.m_side[i];
+			continue;
+		}
+
+		if (!zstd_compress(coded.m_side[i], comp_side[i], zstd_level, tuned_zstd))
+			return false;
+
+		pSections[i] = &comp_side[i];
+	}
+
+	basist::astc_ldr_t::xuastc_ldr_arith_header hdr;
+	clear_obj(hdr);
+
+	hdr.m_flags = (uint8_t)basist::astc_ldr_t::xuastc_ldr_syntax::cHybridArithZStd;
+
+	hdr.m_arith_bytes_len = (uint32_t)comp_data_size;
+	hdr.m_mean0_bits_len = (uint32_t)pSections[cXUASTC_LDR_HYBRID_SIDE_MEAN0]->size();
+	hdr.m_mean1_bytes_len = (uint32_t)pSections[cXUASTC_LDR_HYBRID_SIDE_MEAN1]->size();
+	hdr.m_run_bytes_len = (uint32_t)pSections[cXUASTC_LDR_HYBRID_SIDE_RUN]->size();
+	hdr.m_coeff_bytes_len = (uint32_t)pSections[cXUASTC_LDR_HYBRID_SIDE_COEFF]->size();
+	hdr.m_sign_bits_len = (uint32_t)pSections[cXUASTC_LDR_HYBRID_SIDE_SIGN]->size();
+	hdr.m_weight2_bits_len = (uint32_t)pSections[cXUASTC_LDR_HYBRID_SIDE_WEIGHT2]->size();
+	hdr.m_weight3_bits_len = (uint32_t)pSections[cXUASTC_LDR_HYBRID_SIDE_WEIGHT3]->size();
+	hdr.m_weight4_bits_len = (uint32_t)pSections[cXUASTC_LDR_HYBRID_SIDE_WEIGHT4]->size();
+	hdr.m_weight8_bytes_len = (uint32_t)pSections[cXUASTC_LDR_HYBRID_SIDE_WEIGHT8]->size();
+
+	blob.resize(sizeof(hdr));
+	memcpy(blob.data(), &hdr, sizeof(hdr));
+
+	blob.append(coded.m_primary);
+
+	for (uint32_t i = 0; i < cXUASTC_LDR_HYBRID_NUM_SIDE_STREAMS; i++)
+		blob.append(*pSections[i]);
+
+	if (debug_output)
+	{
+		fmt_debug_printf("Zstd compressed sizes:\n");
+		fmt_debug_printf(" Mean0 bytes: {} comp size: {}\n", (uint64_t)coded.m_side[cXUASTC_LDR_HYBRID_SIDE_MEAN0].size(), (uint64_t)comp_side[cXUASTC_LDR_HYBRID_SIDE_MEAN0].size());
+		fmt_debug_printf(" Mean1 bytes: {} comp size: {}\n", (uint64_t)coded.m_side[cXUASTC_LDR_HYBRID_SIDE_MEAN1].size(), (uint64_t)comp_side[cXUASTC_LDR_HYBRID_SIDE_MEAN1].size());
+		fmt_debug_printf(" Run bytes: {} comp size: {}\n", (uint64_t)coded.m_side[cXUASTC_LDR_HYBRID_SIDE_RUN].size(), (uint64_t)comp_side[cXUASTC_LDR_HYBRID_SIDE_RUN].size());
+		fmt_debug_printf(" Coeff bytes: {} comp size: {}\n", (uint64_t)coded.m_side[cXUASTC_LDR_HYBRID_SIDE_COEFF].size(), (uint64_t)comp_side[cXUASTC_LDR_HYBRID_SIDE_COEFF].size());
+		fmt_debug_printf(" Sign bytes: {}\n", (uint64_t)coded.m_side[cXUASTC_LDR_HYBRID_SIDE_SIGN].size());
+		fmt_debug_printf(" Weight2 bytes: {} comp size: {}\n", (uint64_t)coded.m_side[cXUASTC_LDR_HYBRID_SIDE_WEIGHT2].size(), (uint64_t)comp_side[cXUASTC_LDR_HYBRID_SIDE_WEIGHT2].size());
+		fmt_debug_printf(" Weight3 bytes: {} comp size: {}\n", (uint64_t)coded.m_side[cXUASTC_LDR_HYBRID_SIDE_WEIGHT3].size(), (uint64_t)comp_side[cXUASTC_LDR_HYBRID_SIDE_WEIGHT3].size());
+		fmt_debug_printf(" Weight4 bytes: {} comp size: {}\n", (uint64_t)coded.m_side[cXUASTC_LDR_HYBRID_SIDE_WEIGHT4].size(), (uint64_t)comp_side[cXUASTC_LDR_HYBRID_SIDE_WEIGHT4].size());
+		fmt_debug_printf(" Weight8 bytes: {} comp size: {}\n", (uint64_t)coded.m_side[cXUASTC_LDR_HYBRID_SIDE_WEIGHT8].size(), (uint64_t)comp_side[cXUASTC_LDR_HYBRID_SIDE_WEIGHT8].size());
+	}
+
+	return true;
+#endif
+}
+
+// Stripe count heuristic thresholds (encoder only, not part of the format).
+// Every extra stripe restarts the arith models (re-learning) and cuts the references at its seam. Measured (arith, default settings, Q30/Q80,
+// 4x4-12x12, photos up to 3840x2160): an extra stripe costs ~300 blocks' worth of bytes (median; p90 ~700), nearly independent of the level size.
+// With >= 8K blocks per stripe, an extra stripe costs a median ~0.7% (p90 ~1.5%) of the level, falling to ~0.25% (p90 ~0.55%) at >= 32K blocks per
+// stripe. An 8K block stripe takes >= ~1.4 ms to decode natively (~175-270 ns/block), so queuing it as a job (~25 us measured with basisu::job_pool;
+// ~100 us assumed for WASM) costs ~2% natively. 8K (not 32K) lets 1080p at 6x6-8x8 and 4K at 12x12 use threads. Smaller levels and larger block
+// sizes need cheaper stripes first (e.g. trained model priors).
+// 2026-09-30 (user): lowered from 8192 to 2048 to favor parallel transcoding (e.g. 1024x1024 at 12x12 = 7396 blocks now gets 4 stripes); the larger
+// per-stripe size overhead is accepted until primed arith models land (FT-STRIPES-PRIOR-2 [stripe priming]). The cost figures above were measured at 8K+, unprimed.
+// Model priming (astc_ldr_encode_config::m_model_priming) has since cut the per-stripe cost by roughly 2/3; lowering this is FT-PRIOR-STRIPE-MIN-1 [todo: smaller min stripe].
+const uint32_t XUASTC_LDR_MIN_BLOCKS_PER_STRIPE = 2048;
+const uint32_t XUASTC_LDR_MIN_STRIPE_ROWS = 16; // must be >= 8 (comfortably above the 4 row reach of endpoint reuse); at the default max of 8 stripes
+// it binds on wide/short levels with < 128 block rows (e.g. 2048x1024 at 12x12 = 86 rows -> 5 stripes) and near-threshold square ones (e.g. 960x960 at 8x8 -> 7 stripes)
+// Levels with <= this many blocks are never split, not even with force_stripes (with model priming they're 1-stripe containers): the transcoder never
+// threads them (they're transcoded serially), so stripes there would only cost size. It matches the transcoder's default BASISU_XUASTC_LDR_MIN_THREADED_TRANSCODE_BLOCKS (64), but deliberately doesn't use
+// that macro: applications may override it in their own builds, and the encoder's output must not depend on it.
+const uint32_t XUASTC_LDR_MIN_STRIPED_LEVEL_BLOCKS = 64;
+// With model priming, unsplit levels with fewer than this many blocks stay legacy (unprimed) blobs: there the prior doesn't pay for the 4-byte compact
+// container header. Measured on the mips of 13 images, 8 block sizes, no DCT/Q40/Q75 (3144 levels): 1-block levels +3.9 bytes (+19%) and 2-block levels
+// +2.4 bytes (+6%) with a primed compact container, consistently in every block size and DCT setting; 3-4 blocks -1%, 5-8 blocks -4.5%, 9+ blocks
+// -6..-12%. Old transcoders can still decode such levels. Independent of XUASTC_LDR_MIN_STRIPED_LEVEL_BLOCKS (64): levels with [3, 64] blocks are primed
+// 1-stripe containers, larger ones primed containers with 1 or more stripes (split levels always have > 64 blocks).
+const uint32_t XUASTC_LDR_MIN_PRIMED_LEVEL_BLOCKS = 3;
+
+// Hybrid files follow the arith profile's rules: their hybrid levels are split and primed exactly like full arith levels (xuastc_ldr_calc_num_stripes(),
+// the same options, astc_ldr_encode_config::m_model_priming; the striped hybrid container, XUASTC_LDR_STRIPED_HYBRID_SYNTAX; a primed level that isn't split
+// is a compact 1-stripe syntax 4 container), and their small levels coded as full arith are primed 1-stripe syntax 3 containers or legacy blobs, like
+// arith-profile levels. Full ZStd files are never primed; their full ZStd levels are split with the same rules (the striped full ZStd container,
+// XUASTC_LDR_STRIPED_ZSTD_SYNTAX; a level that isn't split stays a legacy full ZStd blob), and their small levels stay legacy full arith blobs (never split:
+// they have <= XUASTC_LDR_MIN_STRIPED_LEVEL_BLOCKS blocks). With striping disabled (max_stripes < 2) full ZStd files are written exactly as before
+// stripes existed (v2.5-decodable).
+
+// Returns how many stripes to code a level of any profile with; 1 means the level isn't split (a legacy blob, or a 1-stripe container with primed models).
+// Levels with <= XUASTC_LDR_MIN_STRIPED_LEVEL_BLOCKS blocks: 1 (never split). Otherwise max_stripes < 2: 1 (striping disabled, which wins over force_stripes),
+// else force_stripes != 0: that many (the user override of the automatic count), else
+// min(max_stripes, ceil(total_blocks / XUASTC_LDR_MIN_BLOCKS_PER_STRIPE), num_blocks_y / XUASTC_LDR_MIN_STRIPE_ROWS), so levels with more than
+// XUASTC_LDR_MIN_BLOCKS_PER_STRIPE blocks and at least 2 * XUASTC_LDR_MIN_STRIPE_ROWS block rows get >= 2 stripes (a stripe can then be as small as
+// ~half that); e.g. 8192x64 at 4x4 (32768 blocks, 16 rows) gets 1.
+// Always clamped to XUASTC_LDR_MAX_STRIPES and to the most stripes the seam rule allows for num_blocks_y rows.
+static uint32_t xuastc_ldr_calc_num_stripes(uint32_t num_blocks_x, uint32_t num_blocks_y, uint32_t block_height, uint32_t max_stripes, uint32_t force_stripes)
+{
+	static_assert(XUASTC_LDR_MIN_STRIPE_ROWS >= 8, "XUASTC_LDR_MIN_STRIPE_ROWS must be >= 8");
+
+	if (((uint64_t)num_blocks_x * num_blocks_y) <= XUASTC_LDR_MIN_STRIPED_LEVEL_BLOCKS)
+		return 1;
+
+	uint32_t num_stripes;
+	if (max_stripes < 2)
+		return 1;
+	else if (force_stripes)
+		num_stripes = force_stripes;
+	else
+		num_stripes = (uint32_t)minimum<uint64_t>(max_stripes, ((uint64_t)num_blocks_x * num_blocks_y + XUASTC_LDR_MIN_BLOCKS_PER_STRIPE - 1) / XUASTC_LDR_MIN_BLOCKS_PER_STRIPE, num_blocks_y / XUASTC_LDR_MIN_STRIPE_ROWS);
+
+	// Every stripe except the last needs a non-zero multiple of R block rows.
+	const uint32_t R = basist::astc_ldr_t::xuastc_ldr_stripe_row_granularity(block_height);
+	num_stripes = minimum<uint32_t>(num_stripes, (num_blocks_y + R - 1) / R, basist::astc_ldr_t::XUASTC_LDR_MAX_STRIPES);
+
+	return (num_stripes < 2) ? 1 : num_stripes;
+}
+
+// Splits num_blocks_y block rows into num_stripes stripes as evenly as possible, where every stripe except the last has a non-zero multiple of R block rows
+// (the seam rule). num_stripes must be in [1, ceil(num_blocks_y / R)] (see xuastc_ldr_calc_num_stripes()). pStripe_rows[] receives num_stripes row counts,
+// each >= 1, summing to num_blocks_y.
+static void xuastc_ldr_calc_stripe_rows(uint32_t num_blocks_y, uint32_t block_height, uint32_t num_stripes, uint32_t* pStripe_rows)
+{
+	const uint32_t R = basist::astc_ldr_t::xuastc_ldr_stripe_row_granularity(block_height);
+	const uint32_t total_units = (num_blocks_y + R - 1) / R; // units of R block rows, the last one possibly partial
+
+	assert((num_stripes >= 1) && (num_stripes <= total_units));
+
+	uint32_t first_row = 0;
+	for (uint32_t i = 0; i < num_stripes; i++)
+	{
+		// Stripe i ends at unit floor((i + 1) * total_units / num_stripes): at least 1 unit per stripe, and never past the last unit before the final stripe.
+		const uint32_t end_row = (i == (num_stripes - 1)) ? num_blocks_y : ((((i + 1) * total_units) / num_stripes) * R);
+		pStripe_rows[i] = end_row - first_row;
+		first_row = end_row;
+	}
+}
+
+// Writes a striped container (basist::astc_ldr_t::xuastc_ldr_striped_syntax_desc: syntax 3 = arith, syntax 4 = hybrid, syntax 5 = full ZStd): the header
+// (syntax 5: without the flags byte), desc.m_num_side side section sizes, the stripe table and the side stream offset table (neither in the compact form:
+// primed, 1 stripe): (num_stripes - 1) x desc.m_num_side u32 start offsets, or (desc.m_varint_offsets) the minimal varint byte counts of stripes
+// 0..num_stripes-2 in the side streams whose section isn't empty; then the stripes' primary sections (primaries: concatenated in row order, stripe_len[i]
+// bytes each), then the side sections. side_ofs[i][k]: where stripe i's data starts in decompressed side stream k (side_ofs[0][k] must be 0). For syntax 3
+// this is byte for byte the container written before syntax 4 existed (no side sections).
+static bool xuastc_ldr_write_striped_container(const basist::astc_ldr_t::xuastc_ldr_striped_syntax_desc& desc, uint32_t flags, uint32_t num_stripes,
+	const uint32_t stripe_rows[], const uint32_t stripe_len[], const uint8_vec& primaries,
+	const uint8_vec side_sections[], const uint32_t side_ofs[][XUASTC_LDR_MAX_CODED_SIDE_STREAMS],
+	uint8_vec& blob)
+{
+	const uint32_t num_side = desc.m_num_side;
+	if ((num_side > XUASTC_LDR_MAX_CODED_SIDE_STREAMS) || (!num_stripes) || (num_stripes > basist::astc_ldr_t::XUASTC_LDR_MAX_STRIPES) || (flags & ~(uint32_t)desc.m_allowed_flags))
+		return false;
+
+	const bool compact = (flags & basist::astc_ldr_t::XUASTC_LDR_STRIPES_FLAG_PRIMED_MODELS) && (num_stripes == 1);
+	if ((num_stripes == 1) && (!compact))
+		return false;
+
+	basist::astc_ldr_t::xuastc_ldr_stripes_header stripes_hdr;
+	stripes_hdr.m_syntax = desc.m_syntax;
+	stripes_hdr.m_magic = (uint8_t)basist::astc_ldr_t::XUASTC_LDR_STRIPES_MAGIC;
+	stripes_hdr.m_num_stripes = (uint8_t)num_stripes;
+	stripes_hdr.m_flags = (uint8_t)flags;
+
+	blob.resize(0);
+	blob.append((const uint8_t*)&stripes_hdr, desc.m_has_flags ? sizeof(stripes_hdr) : (sizeof(stripes_hdr) - 1)); // no flags byte: the first 3 bytes
+
+	for (uint32_t k = 0; k < num_side; k++)
+	{
+		if (side_sections[k].size() > UINT32_MAX)
+			return false;
+
+		const basisu::packed_uint<4> len((uint32_t)side_sections[k].size());
+		blob.append((const uint8_t*)&len, sizeof(len));
+	}
+
+	if (!compact)
+	{
+		for (uint32_t i = 0; i < num_stripes; i++)
+		{
+			basist::astc_ldr_t::xuastc_ldr_stripe_desc stripe_desc;
+			stripe_desc.m_byte_len = stripe_len[i];
+			stripe_desc.m_num_block_rows = stripe_rows[i];
+			blob.append((const uint8_t*)&stripe_desc, sizeof(stripe_desc));
+		}
+
+		for (uint32_t i = 1; i < num_stripes; i++)
+		{
+			for (uint32_t k = 0; k < num_side; k++)
+			{
+				if (!desc.m_varint_offsets)
+				{
+					const basisu::packed_uint<4> ofs(side_ofs[i][k]);
+					blob.append((const uint8_t*)&ofs, sizeof(ofs));
+					continue;
+				}
+
+				// Varint offsets: stripe i - 1's byte count in side stream k, minimal unsigned LEB128, only if the stream's section isn't empty.
+				if (!side_sections[k].size())
+					continue;
+
+				if (side_ofs[i][k] < side_ofs[i - 1][k])
+					return false;
+
+				uint32_t count = side_ofs[i][k] - side_ofs[i - 1][k];
+				while (count >= 0x80)
+				{
+					blob.push_back((uint8_t)(count | 0x80));
+					count >>= 7;
+				}
+				blob.push_back((uint8_t)count);
+			}
+		}
+	}
+
+	blob.append(primaries);
+
+	for (uint32_t k = 0; k < num_side; k++)
+		blob.append(side_sections[k]);
+
+	return true;
+}
+
+// One stripe of a striped arith/hybrid level, as coded by xuastc_ldr_code_stripe() (compress_image() merges them in stripe order).
+struct xuastc_ldr_stripe_result
+{
+	std::unique_ptr<xuastc_ldr_row_models> m_pModels; // the coding pass's fresh model set, allocated by compress_image() before the stripes are coded (freed once used)
+	xuastc_ldr_coded_rows m_coded;	// the coding pass's output (syntax 3: m_primary is freed once it's assembled into m_blob)
+	uint8_vec m_blob;				// syntax 3: the stripe's complete legacy full arith blob (its primary section)
+	double m_validate_ms = -1.0;	// >= 0: the stripe's self-validation passed, in this many ms (its debug line is printed by the merge)
+	bool m_ok = false;
+
+	// The stripe's primary section: syntax 3: m_blob, syntax 4: the bare arith section.
+	const uint8_vec& get_primary(bool hybrid) const { return hybrid ? m_coded.m_primary : m_blob; }
+};
+
+// Codes stripe stripe_index of a striped arith/hybrid level (block rows [first_row, first_row + num_rows)) into res: its rows (xuastc_ldr_code_block_rows()),
+// syntax 3 (full arith): assembled into a complete legacy full arith blob; then, if the level has more than one stripe and astc_ldr_encode_config::m_self_validate,
+// decoded back (as the row range it codes) and verified (a 1-stripe container is only validated end to end, by the caller). It only reads ctx and writes the
+// stripe's own rows of ctx's full-image arrays, and nothing it prints depends on other stripes, so stripes are independent of each other.
+// Sets res.m_ok on success; on failure it returns false (an error may have been printed). pStop (optional): see xuastc_ldr_code_block_rows().
+static bool xuastc_ldr_code_stripe(const xuastc_ldr_level_ctx& ctx, uint32_t stripe_index, uint32_t num_stripes, uint32_t first_row, uint32_t num_rows,
+	uint32_t stripe_flags, xuastc_ldr_stripe_result& res, const std::atomic<bool>* pStop = nullptr)
+{
+	const astc_ldr_encode_config& global_cfg = ctx.m_global_cfg;
+	const bool use_faster_format = ctx.m_use_faster_format;
+
+	const bool coded_ok = xuastc_ldr_code_block_rows(ctx, first_row, first_row + num_rows, res.m_coded, res.m_pModels.get(), pStop);
+	res.m_pModels.reset();
+	if (!coded_ok)
+		return false;
+
+	if (!use_faster_format)
+	{
+		if (!xuastc_ldr_assemble_legacy_blob(res.m_coded, false, global_cfg.m_tuned_zstd, global_cfg.m_debug_output, res.m_blob))
+			return false;
+
+		assert(res.m_blob.size() && (res.m_blob[0] == (uint8_t)basist::astc_ldr_t::xuastc_ldr_syntax::cFullArith));
+		res.m_coded.m_primary.clear();
+	}
+
+	const uint8_vec& primary = res.get_primary(use_faster_format);
+	if (primary.size() > UINT32_MAX)
+		return false;
+
+	// Optionally decode the stripe back (as the row range it codes) and verify every block (see astc_ldr_encode_config::m_self_validate).
+	if ((global_cfg.m_self_validate) && (num_stripes > 1) && (!xuastc_ldr_self_validate(primary.get_ptr(), primary.size(), ctx.m_width, ctx.m_height,
+		ctx.m_enc_cfg.m_cem_enc_params.m_decode_mode_srgb, ctx.m_has_alpha, ctx.m_enc_cfg.m_use_dct ? ctx.m_int_q : 0,
+		ctx.m_coded_blocks, first_row, num_rows, stripe_index, num_stripes, stripe_flags, global_cfg, use_faster_format ? res.m_coded.m_side : nullptr,
+		basist::astc_ldr_t::XUASTC_LDR_STRIPED_HYBRID_SYNTAX, &res.m_validate_ms)))
+		return false;
+
+	res.m_ok = true;
+	return true;
+}
+
+bool compress_image(
+	const image& actual_orig_img, uint8_vec& comp_data, vector2D<astc_helpers::log_astc_block>& coded_blocks,
+	const astc_ldr_encode_config& orig_global_cfg,
+	job_pool& job_pool)
+{
+	assert(g_initialized);
+
+	astc_ldr_encode_config global_cfg(orig_global_cfg);
+
+	//global_cfg.m_debug_block_x = 17;
+	//global_cfg.m_debug_block_y = 26;
+		
+	if (global_cfg.m_debug_output)
+	{
+		fmt_debug_printf("\n------------------- astc_ldr::compress_image\n");
+
+		fmt_debug_printf("\nglobal_cfg:\n");
+		global_cfg.debug_print();
+		fmt_debug_printf("\n");
+	}
+
+	comp_data.resize(0);
+
+	if (!g_initialized)
+		return false;
+
+	image sharpened_img;
+	const image *pOrig_img = &actual_orig_img;
+
+	if ((global_cfg.m_sharpen_flag) && std::isfinite(global_cfg.m_sharpen_amount) && (global_cfg.m_sharpen_amount > 0.0f) && std::isfinite(global_cfg.m_sharpen_sigma) && (global_cfg.m_sharpen_sigma > 0.0f))
+	{
+		if (!sharpen_image(actual_orig_img, sharpened_img, global_cfg))
+			return false;
+
+		pOrig_img = &sharpened_img;
+	}
+
+	const image& orig_img = *pOrig_img;
+
+	const uint32_t width = orig_img.get_width(), height = orig_img.get_height();
+
+	if (!is_in_range(width, 1, (int)MAX_WIDTH) || !is_in_range(height, 1, (int)MAX_HEIGHT))
+		return false;
+
+	if (!astc_helpers::is_valid_block_size(global_cfg.m_astc_block_width, global_cfg.m_astc_block_height))
+		return false;
+
+	const uint32_t block_width = global_cfg.m_astc_block_width;
+	const uint32_t block_height = global_cfg.m_astc_block_height;
+	const uint32_t total_block_pixels = block_width * block_height;
+
+	const uint32_t total_pixels = width * height;
+	const uint32_t num_blocks_x = (width + block_width - 1) / block_width;
+	const uint32_t num_blocks_y = (height + block_height - 1) / block_height;
+	const uint32_t total_blocks = num_blocks_x * num_blocks_y;
+	const bool has_alpha = orig_img.has_alpha();
+
+	if (global_cfg.m_debug_output)
+	{
+		fmt_debug_printf("Alternative compressors active: astcg: {}, astcf: {}\n", global_cfg.m_use_astcg, global_cfg.m_use_astcf);
+		fmt_debug_printf("Encoding image dimensions {}x{}, has alpha: {}\n", orig_img.get_width(), orig_img.get_height(), has_alpha);
+	}
+
+	ldr_astc_block_encode_image_high_level_config enc_cfg;
+
+	enc_cfg.m_block_width = block_width;
+	enc_cfg.m_block_height = block_height;
+	enc_cfg.m_pJob_pool = &job_pool;
+
+	enc_cfg.m_use_dct = global_cfg.m_use_dct;
+
+	if (!is_in_range(global_cfg.m_dct_quality, 1.0f, 100.0f))
+		return false;
+
+	const int int_q = clamp<int>((int)std::round(global_cfg.m_dct_quality * 2.0f), 0, 200);
+	enc_cfg.m_base_q = (float)int_q / 2.0f;
+
+	if (global_cfg.m_debug_output)
+		fmt_debug_printf("Use DCT: {}, base q: {}\n", enc_cfg.m_use_dct, enc_cfg.m_base_q);
+
+	enc_cfg.m_blurring_enabled_p1 = global_cfg.m_block_blurring_p1;
+	enc_cfg.m_blurring_enabled_p2 = global_cfg.m_block_blurring_p2;
+
+	enc_cfg.m_try_simplified_latent_configs = global_cfg.m_try_simplified_latent_configs;
+
+	for (uint32_t i = 0; i < 4; i++)
+	{
+		enc_cfg.m_cem_enc_params.m_comp_weights[i] = global_cfg.m_comp_weights[i];
+
+		if (!is_in_range(global_cfg.m_comp_weights[i], 1, 256))
+		{
+			fmt_error_printf("astc_ldr::compress_image: m_comp_weights[] are out of range\n");
+			return false;
+		}
+	}
+
+	int cfg_effort_level = global_cfg.m_effort_level;
+	if (global_cfg.m_debug_output)
+		fmt_debug_printf("Using cfg effort level: {}\n", cfg_effort_level);
+
+	configure_encoder_effort_level(cfg_effort_level, enc_cfg);
+
+	if (global_cfg.m_force_disable_subsets)
+	{
+		enc_cfg.m_subsets_enabled = false;
+		enc_cfg.m_second_pass_force_subsets_enabled = false;
+	}
+
+	if (global_cfg.m_force_disable_rgb_dual_plane)
+	{
+		enc_cfg.m_disable_rgb_dual_plane = true;
+		enc_cfg.m_force_all_dp_chans_p2 = false;
+	}
+
+	enc_cfg.m_cem_enc_params.m_decode_mode_srgb = global_cfg.m_astc_decode_mode_srgb;
+
+	enc_cfg.m_debug_output = global_cfg.m_debug_output;
+	enc_cfg.m_debug_output_image_metrics = global_cfg.m_debug_output_image_metrics;
+	enc_cfg.m_use_fast_metrics = global_cfg.m_use_fast_metrics;
+	enc_cfg.m_verify_fast_metrics = global_cfg.m_verify_fast_metrics;
+	enc_cfg.m_debug_images = global_cfg.m_debug_images;
+	enc_cfg.m_debug_file_prefix = global_cfg.m_debug_file_prefix;
+
+	//ldr_astc_block_encode_image_output enc_out;
+
+	std::unique_ptr<ldr_astc_block_encode_image_output> pEnc_out = std::make_unique<ldr_astc_block_encode_image_output>();
+	ldr_astc_block_encode_image_output& enc_out = *pEnc_out;
+
+	bool enc_status = false;
+
+	bool encoded_flag = false; // has the input been encoded yet
+
+	// Candidates are expensive memory wise, so try to place sane limits on them (especially important for WASM).
+	// This is a per-encoder limit (not total after merging).
+	// Downstream multi-candidate consumers are strictly SCD (m_scd_enabled) and RDO (m_rdo_level != 0).
+	const bool need_multi_candidates = global_cfg.m_scd_enabled || (global_cfg.m_rdo_level != 0);
+	uint32_t max_candidate_limit = 16;
+
+	if (global_cfg.m_scd_enabled)
+	{
+		const bool multi_encoder_merge = global_cfg.m_merge_basisu_into_output || (global_cfg.m_use_astcg && global_cfg.m_use_astcf);
+
+		if (total_blocks >= (512 * 512))
+		{
+			if (multi_encoder_merge)
+				max_candidate_limit = 8;
+			else
+				max_candidate_limit = 16;
+		}
+		else if (total_blocks >= (256 * 256))
+		{
+			if (multi_encoder_merge)
+				max_candidate_limit = 16;
+			else
+				max_candidate_limit = 32;
+		}
+		else
+		{
+			if (multi_encoder_merge)
+				max_candidate_limit = 32;
+			else
+				max_candidate_limit = 64;
+		}
+	}
+
+	const uint32_t encoder_candidate_limit = need_multi_candidates ? max_candidate_limit : 1u;
+	// Post-merge cap: keep up to max_candidate_limit * 2 distinct sorted candidates across enabled
+	// encoders (32 for RDO-only, 16/32/64 for SCD matching the single-encoder SCD budget).
+	const uint32_t merged_candidate_limit = need_multi_candidates ? (max_candidate_limit * 2u) : 1u;
+				
+	if (global_cfg.m_use_astcg)
+	{
+		if (global_cfg.m_debug_output)
+		{
+			const bool tier2_active = global_cfg.m_astcg_astcf_watchdog && (!global_cfg.m_use_astcf);
+			fmt_debug_printf("Utilizing ASTC compressor: ASTCG XUASTC-subset encoder (ldr_astc_block_encode_image_astcg, {}x{}, effort {}, watchdog: {}{})\n",
+				block_width, block_height, global_cfg.m_effort_level,
+				global_cfg.m_astcg_astcf_watchdog ? "on" : "off",
+				global_cfg.m_astcg_astcf_watchdog ? (tier2_active ? ", Tier-2 active" : ", Tier-1 only") : "");
+		}
+
+		enc_status = ldr_astc_block_encode_image_astcg(orig_img, has_alpha, enc_cfg, global_cfg, enc_out, encoder_candidate_limit);
+		if (!enc_status)
+		{
+			fmt_error_printf("ldr_astc_block_encode_image_astcg() failed!\n");
+			return false;
+		}
+
+		if (global_cfg.m_use_astcf)
+		{
+			if (global_cfg.m_debug_output)
+				fmt_debug_printf("Utilizing ASTC compressor: ASTCF fast encoder (ldr_astc_block_encode_image_astcf, {}x{}, effort {}, merging with ASTCG)\n",
+					block_width, block_height, global_cfg.m_effort_level);
+
+			std::unique_ptr<ldr_astc_block_encode_image_output> pEnc_out_astcf = std::make_unique<ldr_astc_block_encode_image_output>();
+			
+			enc_status = ldr_astc_block_encode_image_astcf(orig_img, enc_cfg, global_cfg, *pEnc_out_astcf, encoder_candidate_limit);
+			if (!enc_status)
+			{
+				fmt_error_printf("ldr_astc_block_encode_image_astcf() failed!\n");
+				return false;
+			}
+
+			if (global_cfg.m_debug_output)
+				fmt_debug_printf("Merging outputs from astcg and astcf encoders\n");
+
+			const uint32_t total_better_blocks_astcf = merge_output_candidates(enc_out, *pEnc_out_astcf, merged_candidate_limit);
+
+			if (global_cfg.m_debug_output)
+				fmt_debug_printf("Total astcf blocks better than astcg's: {} {3.2}%, out of {} total blocks\n", total_better_blocks_astcf, ((float)total_better_blocks_astcf * 100.0f) / (float)total_blocks, total_blocks);
+		}
+
+		encoded_flag = true;
+	}
+
+	if ((!encoded_flag) && (global_cfg.m_use_astcf))
+	{
+		if (global_cfg.m_debug_output)
+			fmt_debug_printf("Utilizing ASTC compressor: ASTCF fast encoder (ldr_astc_block_encode_image_astcf, {}x{}, effort {}, {})\n",
+				block_width, block_height, global_cfg.m_effort_level,
+				global_cfg.m_merge_basisu_into_output ? "primary pass before BasisU merge" : "standalone");
+
+		enc_status = ldr_astc_block_encode_image_astcf(orig_img, enc_cfg, global_cfg, enc_out, encoder_candidate_limit);
+		if (!enc_status)
+		{
+			fmt_error_printf("ldr_astc_block_encode_image_astcf() failed!\n");
+			return false;
+		}
+				
+		encoded_flag = true;
+	}
+
+	// combine the outputs now
+	if ((encoded_flag) && (global_cfg.m_merge_basisu_into_output))
+	{
+		std::unique_ptr<ldr_astc_block_encode_image_output> pEnc_out_basisu = std::make_unique<ldr_astc_block_encode_image_output>();
+
+		if ((global_cfg.m_effort_level == 0) && (global_cfg.m_astc_block_width == 4) && (global_cfg.m_astc_block_height == 4))
+		{
+			if (global_cfg.m_debug_output)
+				fmt_debug_printf("Utilizing ASTC compressor: BasisU fast 4x4 encoder (ldr_astc_block_encode_image_fast_4x4, bc7f -> ASTC LDR 4x4, merging into output)\n");
+
+			enc_status = ldr_astc_block_encode_image_fast_4x4(orig_img, enc_cfg, global_cfg, *pEnc_out_basisu, encoder_candidate_limit);
+		}
+		else
+		{
+			if (global_cfg.m_debug_output)
+				fmt_debug_printf("Utilizing ASTC compressor: BasisU original ASTC LDR encoder (ldr_astc_block_encode_image, {}x{}, effort {}, merging into output)\n",
+					block_width, block_height, global_cfg.m_effort_level);
+
+			enc_status = ldr_astc_block_encode_image(orig_img, enc_cfg, *pEnc_out_basisu, encoder_candidate_limit);
+		}
+
+		if (global_cfg.m_debug_output)
+			fmt_debug_printf("ldr_astc_block_encode_image: {}\n", enc_status);
+
+		if (!enc_status)
+		{
+			fmt_error_printf("ldr_astc_block_encode_image_fast_4x4() or ldr_astc_block_encode_image() failed!\n");
+			return false;
+		}
+
+		if (global_cfg.m_debug_output)
+			fmt_debug_printf("Merging basisu output\n");
+
+		const uint32_t total_better_blocks_basisu = merge_output_candidates(enc_out, *pEnc_out_basisu, merged_candidate_limit);
+
+		if (global_cfg.m_debug_output)
+			fmt_debug_printf("Total better basisu blocks: {} {3.2}%, out of {} total blocks\n", total_better_blocks_basisu, ((float)total_better_blocks_basisu * 100.0f) / (float)total_blocks, total_blocks);
+	}
+	else if (!encoded_flag)
+	{
+		if ((global_cfg.m_effort_level == 0) && (global_cfg.m_astc_block_width == 4) && (global_cfg.m_astc_block_height == 4))
+		{
+			if (global_cfg.m_debug_output)
+				fmt_debug_printf("Utilizing ASTC compressor: BasisU fast 4x4 encoder (ldr_astc_block_encode_image_fast_4x4, bc7f -> ASTC LDR 4x4, standalone)\n");
+
+			enc_status = ldr_astc_block_encode_image_fast_4x4(orig_img, enc_cfg, global_cfg, enc_out, encoder_candidate_limit);
+		}
+		else
+		{
+			if (global_cfg.m_debug_output)
+				fmt_debug_printf("Utilizing ASTC compressor: BasisU original ASTC LDR encoder (ldr_astc_block_encode_image, {}x{}, effort {}, standalone)\n",
+					block_width, block_height, global_cfg.m_effort_level);
+
+			enc_status = ldr_astc_block_encode_image(orig_img, enc_cfg, enc_out, encoder_candidate_limit);
+		}
+
+		if (global_cfg.m_debug_output)
+			fmt_debug_printf("ldr_astc_block_encode_image: {}\n", enc_status);
+
+		if (!enc_status)
+		{
+			fmt_error_printf("ldr_astc_block_encode_image_fast_4x4() or ldr_astc_block_encode_image() failed!\n");
+			return false;
+		}
+
+		encoded_flag = true;
+	}
+
+	assert(encoded_flag);
+
+	if (global_cfg.m_debug_output)
+		display_candidate_statistics(enc_out);
+
+	if (global_cfg.m_scd_enabled)
+	{
+		if (!refine_output_for_deblocking(orig_img, global_cfg, enc_cfg, enc_out))
+			return false;
+	}
+
+	// sanity check decoded weight grids
+	if (global_cfg.m_use_dct)
+	{
+		if (!cross_check_dct(block_width, block_height, num_blocks_x, num_blocks_y, enc_out, global_cfg, enc_cfg))
+			return false;
+	}
+
+	if (global_cfg.m_debug_output)
+		display_candidate_statistics(enc_out);
+
+	// Plain ASTC LDR output: return the chosen blocks (after the LZ-RDO stage when m_rdo_level > 0); no XUASTC supercompressor runs.
+	if (global_cfg.m_plain_astc_output)
+	{
+		const vector2D<astc_helpers::log_astc_block>* pFull_blocks = nullptr;
+		const full_cand_extras* pFull_extras = nullptr;
+#if BASISU_SUPPORT_XUASTC_LDR_LRDO
+		// LZ-RDO full ASTC (astcg) candidates (m_lz_rdo_full_cands): run here, on this thread, after every earlier job_pool wait (no nested
+		// job_pool). Failure is not fatal: no full candidates for this level, and LZ-RDO runs exactly as without them.
+		vector2D<astc_helpers::log_astc_block> full_blocks;
+		full_cand_extras full_extras;
+		if (plain_astc_lz_rdo_full_cands_active(global_cfg))
+		{
+			if (global_cfg.m_debug_output)
+				fmt_debug_printf("Utilizing ASTC compressor: ASTCG full 2D ASTC LDR candidate pass for plain ASTC LZ-RDO (compress_image_plain_astc_full_internal, {}x{}, effort {}, max_cands {})\n",
+					block_width, block_height, global_cfg.m_effort_level, lzrdo::cFullCandsK);
+
+			if (compress_image_plain_astc_full_internal(orig_img, full_blocks, global_cfg, job_pool, true, (lzrdo::cFullCandsK > 1) ? &full_extras : nullptr, lzrdo::cFullCandsK))
+			{
+				pFull_blocks = &full_blocks;
+				if (full_extras.m_stride)
+					pFull_extras = &full_extras;
+			}
+			else
+				fmt_warning_printf("ASTC LDR LZ-RDO: full ASTC candidates unavailable for this level\n");
+		}
+#endif
+		return compress_image_plain_astc(orig_img, comp_data, coded_blocks, global_cfg, enc_cfg, enc_out, block_width, block_height, num_blocks_x, num_blocks_y, has_alpha, job_pool,
+			pFull_blocks, pFull_extras);
+	}
+
+	basist::astc_ldr_t::xuastc_ldr_syntax syntax = global_cfg.m_compressed_syntax;
+	
+	if (syntax >= basist::astc_ldr_t::xuastc_ldr_syntax::cTotal)
+	{
+		assert(0);
+		return false;
+	}
+
+	// Switch to full adaptive arithmetic coding on the smallest mipmaps to avoid ZStd overhead.
+	const uint32_t DISABLE_FASTER_FORMAT_TOTAL_BLOCKS_THRESH = 64;
+	// The stripe/priming rules below rely on these small auto-switched full arith levels never being split.
+	static_assert(DISABLE_FASTER_FORMAT_TOTAL_BLOCKS_THRESH <= XUASTC_LDR_MIN_STRIPED_LEVEL_BLOCKS, "small auto-switched full arith levels must never be split");
+	if (total_blocks <= DISABLE_FASTER_FORMAT_TOTAL_BLOCKS_THRESH)
+		syntax = basist::astc_ldr_t::xuastc_ldr_syntax::cFullArith;
+
+	if (syntax == basist::astc_ldr_t::xuastc_ldr_syntax::cFullZStd)
+	{
+#if BASISD_SUPPORT_KTX2_ZSTD
+		// Stripes: the arith/hybrid rules and options (xuastc_ldr_calc_num_stripes()); never primed. 1 = a legacy blob.
+		const uint32_t zstd_num_stripes = xuastc_ldr_calc_num_stripes(num_blocks_x, num_blocks_y, block_height, global_cfg.m_max_stripes, global_cfg.m_force_stripes);
+		uint32_t zstd_stripe_rows[basist::astc_ldr_t::XUASTC_LDR_MAX_STRIPES];
+		xuastc_ldr_calc_stripe_rows(num_blocks_y, block_height, zstd_num_stripes, zstd_stripe_rows);
+
+		// Full ZStd syntax is so different we'll move that to another function.
+		return compress_image_full_zstd(
+			orig_img, comp_data, coded_blocks,
+			global_cfg,
+			job_pool,
+			enc_cfg, enc_out,
+			zstd_num_stripes, zstd_stripe_rows);
+#else
+		fmt_error_printf("Full ZStd syntax not supported in this build (set BASISD_SUPPORT_KTX2_ZSTD to 1)\n");
+		return false;
+#endif
+	}
+
+	const bool use_faster_format = (syntax == basist::astc_ldr_t::xuastc_ldr_syntax::cHybridArithZStd);
+
+#if !BASISD_SUPPORT_KTX2_ZSTD
+	if (use_faster_format)
+	{
+		fmt_error_printf("Full ZStd syntax not supported in this build (set BASISD_SUPPORT_KTX2_ZSTD to 1)\n");
+		return false;
+	}
+#endif
+			
+	basist::astc_ldr_t::grid_weight_dct grid_dct;
+	grid_dct.init(block_width, block_height);
+
+	vector2D<basist::astc_ldr_t::prev_block_state> prev_block_states(num_blocks_x, num_blocks_y);
+		
+	coded_blocks.resize(num_blocks_x, num_blocks_y);
+	for (uint32_t y = 0; y < num_blocks_y; y++)
+		for (uint32_t x = 0; x < num_blocks_x; x++)
+			coded_blocks(x, y).clear();
+
+	vector2D<astc_helpers::log_astc_block> input_blocks;
+	if (global_cfg.m_debug_images)
+	{
+		input_blocks.resize(num_blocks_x, num_blocks_y);
+
+		for (uint32_t y = 0; y < num_blocks_y; y++)
+			for (uint32_t x = 0; x < num_blocks_x; x++)
+				input_blocks(x, y).clear();
+	}
+
+	image vis_img;
+	if (global_cfg.m_debug_images)
+	{
+		vis_img.resize(width, height);
+	}
+
+	xuastc_ldr_level_ctx ctx(global_cfg, enc_cfg, enc_out, coded_blocks, prev_block_states, input_blocks, vis_img);
+	ctx.m_pOrig_img = &orig_img;
+
+#if BASISU_SUPPORT_XUASTC_LDR_LRDO
+	// LRDO: per-level data (transformed original, pre-pass reconstruction, activity/lambda map). Every level coded here: full arith and hybrid files, and
+	// the small levels of hybrid and full ZStd files that are coded as full arith (they get arith LRDO). (A full ZStd level: compress_image_full_zstd().)
+	std::unique_ptr<lrdo::level_data> pLrdo;
+	if (global_cfg.m_rdo_level)
+	{
+		interval_timer lrdo_tm;
+		lrdo_tm.start();
+
+		pLrdo.reset(new (std::nothrow) lrdo::level_data);
+
+		// The transcoder filters this file iff the deblocking mode says so (m_scd_will_postfilter follows the block size rule by default)
+		if ((!pLrdo) || !lrdo::init_level(*pLrdo, orig_img, global_cfg, enc_cfg, enc_out, block_width, block_height, num_blocks_x, num_blocks_y, has_alpha, global_cfg.m_scd_will_postfilter, job_pool))
+		{
+			fmt_error_printf("XUASTC LDR RDO: init_level() failed (out of memory or an invalid pre-pass block)\n");
+			return false;
+		}
+
+		ctx.m_pRdo = pLrdo.get();
+
+		if (global_cfg.m_debug_output)
+			fmt_debug_printf("LRDO init time: {} secs\n", lrdo_tm.get_elapsed_secs());
+	}
+#endif
+
+	ctx.m_width = width;
+	ctx.m_height = height;
+	ctx.m_block_width = block_width;
+	ctx.m_block_height = block_height;
+	ctx.m_total_block_pixels = total_block_pixels;
+	ctx.m_num_blocks_x = num_blocks_x;
+	ctx.m_num_blocks_y = num_blocks_y;
+	ctx.m_has_alpha = has_alpha;
+	ctx.m_int_q = int_q;
+	ctx.m_use_faster_format = use_faster_format;
+
+	// Stripes: every level, with the same rules for all three profiles (hybrid files get the arith profile's treatment, incl. their small levels coded as
+	// full arith: primed or not, below; full ZStd levels are coded above). The syntax choice above never depends on stripes. The small levels auto-switched
+	// to full arith above have <= XUASTC_LDR_MIN_STRIPED_LEVEL_BLOCKS blocks, so they're never split, not even with m_force_stripes. Full ZStd files (only
+	// their small full arith levels get here) are never primed. Stripes and model priming are two separate decisions: priming must never follow from the
+	// stripe rules (full ZStd files are never primed, whatever their stripe rules).
+	const bool priming_level = (global_cfg.m_compressed_syntax != basist::astc_ldr_t::xuastc_ldr_syntax::cFullZStd);
+	const uint32_t num_stripes = xuastc_ldr_calc_num_stripes(num_blocks_x, num_blocks_y, block_height, global_cfg.m_max_stripes, global_cfg.m_force_stripes);
+
+	// Model priming (astc_ldr_encode_config::m_model_priming, arith and hybrid files only): every such level is written as a primed striped container, a
+	// level that isn't split as a 1-stripe container, except unsplit levels with fewer than XUASTC_LDR_MIN_PRIMED_LEVEL_BLOCKS blocks (legacy blobs).
+	// Without priming: legacy blobs and unprimed containers, as before priming (except the container's magic, see XUASTC_LDR_STRIPES_MAGIC).
+	// (A split level has > XUASTC_LDR_MIN_STRIPED_LEVEL_BLOCKS blocks, so the block test alone also keeps every split level of a primed file primed.)
+	static_assert(XUASTC_LDR_MIN_PRIMED_LEVEL_BLOCKS <= XUASTC_LDR_MIN_STRIPED_LEVEL_BLOCKS, "split levels of primed files must always be primed");
+	const bool primed_models = priming_level && global_cfg.m_model_priming && (total_blocks >= XUASTC_LDR_MIN_PRIMED_LEVEL_BLOCKS);
+	ctx.m_primed_models = primed_models;
+	const uint32_t stripe_flags = primed_models ? basist::astc_ldr_t::XUASTC_LDR_STRIPES_FLAG_PRIMED_MODELS : 0;
+
+	uint8_vec blob;
+	if ((num_stripes <= 1) && (!primed_models))
+	{
+		if (global_cfg.m_debug_output)
+			fmt_debug_printf("XUASTC LDR level not striped (1 stripe), syntax: {}, {}x{} blocks\n", (uint32_t)syntax, num_blocks_x, num_blocks_y);
+
+		// Code all block rows into a single legacy blob (the coding pass's buffers are freed before self-validation).
+		{
+			xuastc_ldr_coded_rows coded;
+			if (!xuastc_ldr_code_block_rows(ctx, 0, num_blocks_y, coded))
+				return false;
+
+			ctx.m_stats.add(coded.m_stats);
+			xuastc_ldr_print_coding_times(global_cfg, coded);
+
+			if (!xuastc_ldr_assemble_legacy_blob(coded, use_faster_format, global_cfg.m_tuned_zstd, global_cfg.m_debug_output, blob))
+				return false;
+		}
+
+		// Optionally decode the blob back and verify every block (see astc_ldr_encode_config::m_self_validate)
+		if ((global_cfg.m_self_validate) && (!xuastc_ldr_self_validate(blob.get_ptr(), blob.size(), width, height,
+			enc_cfg.m_cem_enc_params.m_decode_mode_srgb, has_alpha, enc_cfg.m_use_dct ? int_q : 0,
+			coded_blocks, 0, UINT32_MAX, 0, 1, 0, global_cfg)))
+			return false;
+	}
+	else
+	{
+		// Striped level (or a primed level that isn't split: 1 stripe, the compact form): code each stripe (xuastc_ldr_code_stripe()), merge them in stripe
+		// order, then write the container (see basist::astc_ldr_t::xuastc_ldr_striped_syntax_desc). Full arith (syntax 3): every stripe is a complete legacy full arith blob. Hybrid (syntax 4):
+		// every stripe's bare arith section, and its 9 raw side streams appended to the level's side streams (each stripe starts and ends them on a byte
+		// boundary), which are Zstd compressed once each after the last stripe.
+		const basist::astc_ldr_t::xuastc_ldr_striped_syntax_desc* pDesc = basist::astc_ldr_t::xuastc_ldr_get_striped_syntax_desc(
+			use_faster_format ? basist::astc_ldr_t::XUASTC_LDR_STRIPED_HYBRID_SYNTAX : basist::astc_ldr_t::XUASTC_LDR_STRIPED_ARITH_SYNTAX);
+		if ((!pDesc) || (use_faster_format != (pDesc->m_num_side != 0)) || (stripe_flags & ~(uint32_t)pDesc->m_allowed_flags))
+			return false;
+
+		uint32_t stripe_rows[basist::astc_ldr_t::XUASTC_LDR_MAX_STRIPES];
+		xuastc_ldr_calc_stripe_rows(num_blocks_y, block_height, num_stripes, stripe_rows);
+
+		uint32_t stripe_len[basist::astc_ldr_t::XUASTC_LDR_MAX_STRIPES];
+		uint8_vec primaries; // the stripes' primary sections, in row order
+
+		// Hybrid: the level's raw side streams (every stripe's data, in stripe order) and where each stripe starts in them.
+		uint8_vec side_streams[cXUASTC_LDR_HYBRID_NUM_SIDE_STREAMS];
+		uint32_t side_ofs[basist::astc_ldr_t::XUASTC_LDR_MAX_STRIPES][XUASTC_LDR_MAX_CODED_SIDE_STREAMS];
+		clear_obj(side_ofs);
+
+		if (global_cfg.m_debug_output)
+			fmt_debug_printf("XUASTC LDR striped level: syntax {}, {} stripes, primed models: {}, {}x{} blocks\n", (uint32_t)pDesc->m_syntax, num_stripes, primed_models, num_blocks_x, num_blocks_y);
+
+		// Every stripe's first block row
+		uint32_t stripe_first_row[basist::astc_ldr_t::XUASTC_LDR_MAX_STRIPES];
+		uint32_t first_row = 0;
+		for (uint32_t stripe_index = 0; stripe_index < num_stripes; stripe_index++)
+		{
+			stripe_first_row[stripe_index] = first_row;
+			first_row += stripe_rows[stripe_index];
+		}
+
+		assert(first_row == num_blocks_y);
+
+		// Code the stripes (xuastc_ldr_code_stripe(): rows, assembly, per-stripe self-validation), each into its own result slot. With more than one stripe and
+		// more than one thread (and astc_ldr_encode_config::m_parallel_stripes), every stripe is a job on job_pool (xuastc_ldr_run_jobs()), else they're coded
+		// one after another here.
+		// The stripes are independent (each only reads the const ctx and writes its own result slot and its own block rows) and the merge below runs in stripe
+		// order, so the output is byte-identical whatever the thread count or the completion order. Exception: on x87 hosts that change the calling thread's
+		// FPU control word (e.g. D3D9 without FPU_PRESERVE) the workers keep the default one, so stripes coded on them may differ from serially coded ones
+		// (valid output either way; see FT-X87-HOST-FPU-CW-1 [todo: x87 control word check]). The jobs never call the pool (no nested wait_for_all()), and everything they need is
+		// allocated before the first add_job(). A failing stripe sets the shared failed flag: the others stop at their next block row.
+		xuastc_ldr_stripe_result stripe_results[basist::astc_ldr_t::XUASTC_LDR_MAX_STRIPES];
+		for (uint32_t stripe_index = 0; stripe_index < num_stripes; stripe_index++)
+		{
+			stripe_results[stripe_index].m_pModels.reset(new (std::nothrow) xuastc_ldr_row_models);
+			if (!stripe_results[stripe_index].m_pModels)
+			{
+				fmt_error_printf("astc_ldr::compress_image: out of memory\n");
+				return false;
+			}
+		}
+
+		// Every stripe prices with the arith models (read only after basisu_encoder_init(), possibly by the pool's threads)
+		assert(basist::arith_fastbits_f32::g_initialized);
+
+		interval_timer stripes_tm;
+		stripes_tm.start();
+
+		// pStop: set when another stripe failed (parallel only)
+		const bool parallel_stripes = xuastc_ldr_run_jobs(job_pool, num_stripes, nullptr, global_cfg.m_parallel_stripes,
+			[&ctx, &stripe_results, &stripe_first_row, &stripe_rows, num_stripes, stripe_flags](uint32_t stripe_index, const std::atomic<bool>* pStop) -> bool
+			{
+				return xuastc_ldr_code_stripe(ctx, stripe_index, num_stripes, stripe_first_row[stripe_index], stripe_rows[stripe_index], stripe_flags,
+					stripe_results[stripe_index], pStop);
+			});
+
+		if (global_cfg.m_debug_output)
+			fmt_debug_printf("XUASTC LDR stripes: {} coded {} ({} threads), {} secs\n", num_stripes, parallel_stripes ? "in parallel" : "serially",
+				parallel_stripes ? (uint32_t)job_pool.get_total_threads() : 1, stripes_tm.get_elapsed_secs());
+
+		// Merge the stripes in stripe order (the stats, the debug lines, the level side streams and the primary sections), freeing each one's buffers.
+		for (uint32_t stripe_index = 0; stripe_index < num_stripes; stripe_index++)
+		{
+			xuastc_ldr_stripe_result& res = stripe_results[stripe_index];
+			if (!res.m_ok)
+				return false;
+
+			const uint32_t num_rows = stripe_rows[stripe_index];
+			const uint32_t cur_first_row = stripe_first_row[stripe_index];
+
+			ctx.m_stats.add(res.m_coded.m_stats);
+			xuastc_ldr_print_coding_times(global_cfg, res.m_coded);
+			if ((global_cfg.m_debug_output) && (res.m_validate_ms >= 0.0))
+				xuastc_ldr_print_self_validate_ok(num_rows * num_blocks_x, res.m_validate_ms);
+
+			// The stripe's primary section: syntax 3: a complete legacy full arith blob, syntax 4: the bare arith section.
+			const uint8_vec& primary = res.get_primary(use_faster_format);
+
+			// Hybrid: this stripe's data goes at the current end of each level side stream. The decoder rejects decompressed side streams > INT32_MAX bytes.
+			if (use_faster_format)
+			{
+				for (uint32_t k = 0; k < cXUASTC_LDR_HYBRID_NUM_SIDE_STREAMS; k++)
+				{
+					side_ofs[stripe_index][k] = (uint32_t)side_streams[k].size();
+					side_streams[k].append(res.m_coded.m_side[k]);
+					if (side_streams[k].size() > (size_t)INT32_MAX)
+						return false;
+				}
+			}
+
+			if (global_cfg.m_debug_output)
+				fmt_debug_printf("XUASTC LDR stripe {}: block rows [{},{}), {} bytes\n", stripe_index, cur_first_row, cur_first_row + num_rows, primary.size_u32());
+
+			stripe_len[stripe_index] = primary.size_u32();
+			primaries.append(primary);
+
+			res.m_coded.clear();
+			res.m_blob.clear();
+		}
+
+		// Hybrid: each side stream becomes one section: ONE Zstd frame for the whole level (or empty), except the raw sign bits.
+		uint8_vec side_sections[cXUASTC_LDR_HYBRID_NUM_SIDE_STREAMS];
+		for (uint32_t k = 0; k < pDesc->m_num_side; k++)
+		{
+			if (!((pDesc->m_zstd_side_mask >> k) & 1))
+			{
+				side_sections[k].swap(side_streams[k]);
+				continue;
+			}
+
+#if BASISD_SUPPORT_KTX2_ZSTD
+			if (!zstd_compress(side_streams[k], side_sections[k], XUASTC_LDR_HYBRID_ZSTD_LEVEL, global_cfg.m_tuned_zstd))
+				return false;
+
+			if (global_cfg.m_debug_output)
+				fmt_debug_printf("XUASTC LDR striped hybrid side stream {}: {} bytes, Zstd: {} bytes\n", k, (uint64_t)side_streams[k].size(), (uint64_t)side_sections[k].size());
+#else
+			// Unreachable: hybrid is rejected above in such builds
+			return false;
+#endif
+		}
+
+		if (!xuastc_ldr_write_striped_container(*pDesc, stripe_flags, num_stripes, stripe_rows, stripe_len, primaries, side_sections, side_ofs, blob))
+			return false;
+
+		// Optionally decode the whole assembled container back through the transcoder's container-aware entry (stripe table, byte lengths, row counts,
+		// offsets, side sections) and verify every block, end to end (in addition to the per-stripe checks above).
+		if ((global_cfg.m_self_validate) && (!xuastc_ldr_self_validate(blob.get_ptr(), blob.size(), width, height,
+			enc_cfg.m_cem_enc_params.m_decode_mode_srgb, has_alpha, enc_cfg.m_use_dct ? int_q : 0,
+			coded_blocks, 0, UINT32_MAX, 0, num_stripes, 0, global_cfg)))
+			return false;
 	}
 
 	if (global_cfg.m_debug_images)
@@ -16509,188 +19080,40 @@ bool compress_image(
 		save_png(global_cfg.m_debug_file_prefix + "vis_img.png", vis_img);
 	}
 
-	if ((global_cfg.m_debug_images) || (global_cfg.m_debug_output))
-	{
-		image input_img(width, height);
-		image coded_img(width, height);
-
-		vector2D<astc_helpers::astc_block> phys_blocks(num_blocks_x, num_blocks_y);
-
-		for (uint32_t by = 0; by < num_blocks_y; by++)
-		{
-			for (uint32_t bx = 0; bx < num_blocks_x; bx++)
-			{
-				const astc_helpers::log_astc_block& log_blk = coded_blocks(bx, by);
-
-				color_rgba block_pixels[astc_ldr::ASTC_LDR_MAX_BLOCK_PIXELS];
-
-				bool status = astc_helpers::decode_block(log_blk, block_pixels, block_width, block_height, enc_cfg.m_cem_enc_params.m_decode_mode_srgb ? astc_helpers::cDecodeModeSRGB8 : astc_helpers::cDecodeModeLDR8);
-				if (!status)
-				{
-					fmt_error_printf("astc_helpers::decode_block() failed (3)\n");
-					return false;
-				}
-
-				// Be positive the logical block can be unpacked correctly as XUASTC LDR.
-				color_rgba block_pixels_alt[astc_ldr::ASTC_LDR_MAX_BLOCK_PIXELS];
-				bool status_alt = astc_helpers::decode_block_xuastc_ldr(log_blk, block_pixels_alt, block_width, block_height, enc_cfg.m_cem_enc_params.m_decode_mode_srgb ? astc_helpers::cDecodeModeSRGB8 : astc_helpers::cDecodeModeLDR8);
-				if (!status_alt)
-				{
-					fmt_error_printf("astc_helpers::decode_block_xuastc_ldr() failed\n");
-					return false;
-				}
-
-				if (memcmp(block_pixels, block_pixels_alt, sizeof(color_rgba) * block_width * block_height) != 0)
-				{
-					fmt_error_printf("astc_helpers::decode_block_xuastc_ldr() decode pixel mismatch\n");
-					return false;
-				}
-
-				coded_img.set_block_clipped(block_pixels, bx * block_width, by * block_height, block_width, block_height);
-
-				if (global_cfg.m_debug_images)
-				{
-					// input image
-
-					status = astc_helpers::decode_block(input_blocks(bx, by), block_pixels, block_width, block_height, enc_cfg.m_cem_enc_params.m_decode_mode_srgb ? astc_helpers::cDecodeModeSRGB8 : astc_helpers::cDecodeModeLDR8);
-					if (!status)
-					{
-						fmt_error_printf("astc_helpers::decode_block() failed (4)\n");
-						return false;
-					}
-
-					input_img.set_block_clipped(block_pixels, bx * block_width, by * block_height, block_width, block_height);
-				}
-
-			} // bx
-
-		} // by
-
-		if (global_cfg.m_debug_images)
-		{
-			save_png(global_cfg.m_debug_file_prefix + "input_img.png", input_img);
-			debug_printf("Wrote input_img.png\n");
-
-			save_png(global_cfg.m_debug_file_prefix + "coded_img.png", coded_img);
-			debug_printf("Wrote coded_img.png\n");
-		}
-
-		if ((global_cfg.m_debug_output) && (global_cfg.m_debug_output_image_metrics))
-		{
-			if ((global_cfg.m_sharpen_flag) && (global_cfg.m_sharpen_amount > 0.0f))
-				debug_printf("Sharepened orig image vs. coded img:\n");
-			else
-				debug_printf("Orig image vs. coded img:\n");
-
-			print_image_metrics(orig_img, coded_img);
-
-			debug_printf("display_astc_statistics:\n");
-			display_astc_statistics(coded_blocks, block_width, block_height, orig_img.get_width(), orig_img.get_height(), false);
-		}
-	}
-		
-	const uint64_t comp_data_size = enc.get_data_buf().size();
-	if (comp_data_size > UINT32_MAX)
+	if (!debug_check_coded_blocks(orig_img, coded_blocks, input_blocks, global_cfg, enc_cfg, 3, true))
 		return false;
-	
-	uint8_vec suffix_bytes;
-		
-	if (use_faster_format)
-	{
-#if !BASISD_SUPPORT_KTX2_ZSTD
-		fmt_error_printf("Full ZStd syntax not supported in this build (set BASISD_SUPPORT_KTX2_ZSTD to 1)\n");
-		return false;
-#else
-		suffix_bytes.reserve(8192);
-
-		mean0_bits.flush();
-		sign_bits.flush();
-		weight2_bits.flush();
-		weight3_bits.flush();
-		weight4_bits.flush();
-
-		const uint32_t zstd_level = 9;
-
-		uint8_vec comp_mean0, comp_mean1, comp_run, comp_coeff, comp_weight2, comp_weight3, comp_weight4, comp_weight8;
-		
-		if (!zstd_compress(mean0_bits.get_bytes().data(), mean0_bits.get_bytes().size(), comp_mean0, zstd_level))
-			return false;
-		if (!zstd_compress(mean1_bytes.data(), mean1_bytes.size(), comp_mean1, zstd_level))
-			return false;
-		if (!zstd_compress(run_bytes.data(), run_bytes.size(), comp_run, zstd_level)) 
-			return false;
-		if (!zstd_compress(coeff_bytes.data(), coeff_bytes.size(), comp_coeff, zstd_level)) 
-			return false;
-		if (!zstd_compress(weight2_bits.get_bytes().data(), weight2_bits.get_bytes().size(), comp_weight2, zstd_level))
-			return false;
-		if (!zstd_compress(weight3_bits.get_bytes().data(), weight3_bits.get_bytes().size(), comp_weight3, zstd_level))
-			return false;
-		if (!zstd_compress(weight4_bits.get_bytes().data(), weight4_bits.get_bytes().size(), comp_weight4, zstd_level))
-			return false;
-		if (!zstd_compress(weight8_bits.data(), weight8_bits.size(), comp_weight8, zstd_level))
-			return false;
-				
-		hdr.m_flags = (uint8_t)basist::astc_ldr_t::xuastc_ldr_syntax::cHybridArithZStd;
-
-		hdr.m_arith_bytes_len = (uint32_t)comp_data_size;
-		hdr.m_mean0_bits_len = (uint32_t)comp_mean0.size();
-		hdr.m_mean1_bytes_len = (uint32_t)comp_mean1.size();
-		hdr.m_run_bytes_len = (uint32_t)comp_run.size();
-		hdr.m_coeff_bytes_len = (uint32_t)comp_coeff.size();
-		hdr.m_sign_bits_len = (uint32_t)sign_bits.get_bytes().size();
-		hdr.m_weight2_bits_len = (uint32_t)comp_weight2.size();
-		hdr.m_weight3_bits_len = (uint32_t)comp_weight3.size();
-		hdr.m_weight4_bits_len = (uint32_t)comp_weight4.size();
-		hdr.m_weight8_bytes_len = (uint32_t)comp_weight8.size();
-
-		suffix_bytes.append(comp_mean0);
-		suffix_bytes.append(comp_mean1);
-		suffix_bytes.append(comp_run);
-		suffix_bytes.append(comp_coeff);
-		suffix_bytes.append(sign_bits.get_bytes());
-		suffix_bytes.append(comp_weight2);
-		suffix_bytes.append(comp_weight3);
-		suffix_bytes.append(comp_weight4);
-		suffix_bytes.append(comp_weight8);
-
-		if (global_cfg.m_debug_output)
-		{
-			fmt_debug_printf("Zstd compressed sizes:\n");
-			fmt_debug_printf(" Mean0 bytes: {} comp size: {}\n", (uint64_t)mean0_bits.get_bytes().size(), (uint64_t)comp_mean0.size());
-			fmt_debug_printf(" Mean1 bytes: {} comp size: {}\n", (uint64_t)mean1_bytes.size(), (uint64_t)comp_mean1.size());
-			fmt_debug_printf(" Run bytes: {} comp size: {}\n", (uint64_t)run_bytes.size(), (uint64_t)comp_run.size());
-			fmt_debug_printf(" Coeff bytes: {} comp size: {}\n", (uint64_t)coeff_bytes.size(), (uint64_t)comp_coeff.size());
-			fmt_debug_printf(" Sign bytes: {}\n", (uint64_t)sign_bits.get_bytes().size());
-			fmt_debug_printf(" Weight2 bytes: {} comp size: {}\n", (uint64_t)weight2_bits.get_bytes().size(), (uint64_t)comp_weight2.size());
-			fmt_debug_printf(" Weight3 bytes: {} comp size: {}\n", (uint64_t)weight3_bits.get_bytes().size(), (uint64_t)comp_weight3.size());
-			fmt_debug_printf(" Weight4 bytes: {} comp size: {}\n", (uint64_t)weight4_bits.get_bytes().size(), (uint64_t)comp_weight4.size());
-			fmt_debug_printf(" Weight8 bytes: {} comp size: {}\n", (uint64_t)weight8_bits.size(), (uint64_t)comp_weight8.size());
-		}
-#endif
-	}
 		
 	assert(comp_data.size() == 0);
-	if (use_faster_format)
-	{
-		comp_data.resize(sizeof(hdr));
-		memcpy(comp_data.data(), &hdr, sizeof(hdr));
-	}
-	else
-	{
-		comp_data.push_back((uint8_t)basist::astc_ldr_t::xuastc_ldr_syntax::cFullArith);
-	}
-
-	comp_data.append(enc.get_data_buf());
-
-	comp_data.append(suffix_bytes);
+	comp_data.append(blob);
 
 	if (comp_data.size() > UINT32_MAX)
 		return false;
+
+#if BASISU_SUPPORT_XUASTC_LDR_LRDO
+	// LRDO statistics (debug output) and debug images (debug images)
+	if (pLrdo)
+	{
+		if (global_cfg.m_debug_output)
+			pLrdo->print_stats();
+		if (global_cfg.m_debug_images)
+			lrdo::write_debug_images(*pLrdo, global_cfg.m_debug_file_prefix);
+	}
+#endif
 				
 	if (global_cfg.m_debug_output)
 	{
+		// Statistics summed (in ctx.m_stats) from the xuastc_ldr_row_stats of every coding call
+		const double total_header_bits = ctx.m_stats.m_total_header_bits, total_weight_bits = ctx.m_stats.m_total_weight_bits, total_endpoint_bits = ctx.m_stats.m_total_endpoint_bits;
+		const uint32_t total_solid_blocks = ctx.m_stats.m_total_solid_blocks, total_used_dct = ctx.m_stats.m_total_used_dct, total_used_weight_dpcm = ctx.m_stats.m_total_used_weight_dpcm;
+		const uint32_t total_used_endpoint_dpcm = ctx.m_stats.m_total_used_endpoint_dpcm, total_used_endpoint_raw = ctx.m_stats.m_total_used_endpoint_raw;
+		const uint32_t total_reuse_full_cfg_emitted = ctx.m_stats.m_total_reuse_full_cfg_emitted, total_full_cfg_emitted = ctx.m_stats.m_total_full_cfg_emitted;
+		const uint32_t total_full_reuse_commands = ctx.m_stats.m_total_full_reuse_commands, total_raw_commands = ctx.m_stats.m_total_raw_commands;
+		const uint32_t total_runs = ctx.m_stats.m_total_runs, total_run_blocks = ctx.m_stats.m_total_run_blocks, total_nonrun_blocks = ctx.m_stats.m_total_nonrun_blocks;
+		const uint32_t num_part_hash_probes = ctx.m_stats.m_num_part_hash_probes, num_part_hash_hits = ctx.m_stats.m_num_part_hash_hits;
+		const uint32_t total_dct_syms = ctx.m_stats.m_total_dct_syms, total_dpcm_syms = ctx.m_stats.m_total_dpcm_syms;
+
 		fmt_debug_printf("Total blocks: {}\n", total_blocks);
-		fmt_debug_printf("Total lossy replacements made by supercompression layer: {} {3.2}%\n", total_lossy_replacements, (float)total_lossy_replacements * 100.0f / (float)total_blocks);
+
 		fmt_debug_printf("Total runs: {}, total run blocks: {} {3.2}%\n", total_runs, total_run_blocks, (float)total_run_blocks * 100.0f / (float)total_blocks);
 		fmt_debug_printf("Total blocks coded (not inside runs): {} {3.2}%\n", total_nonrun_blocks, (float)total_nonrun_blocks * 100.0f / (float)total_blocks);
 		fmt_debug_printf("num_part_hash_probes: {}, num_part_hash_hits: {} {3.2}%\n", num_part_hash_probes, num_part_hash_hits, num_part_hash_probes ? ((float)num_part_hash_hits * 100.0f / (float)num_part_hash_probes) : 0);
@@ -16715,23 +19138,24 @@ bool compress_image(
 			total_full_cfg_emitted, (float)total_full_cfg_emitted * 100.0f / (float)total_blocks);
 
 		fmt_debug_printf("Total coded endpoints using DPCM: {} {3.2}%\n",
-			total_used_endpoint_dpcm, (float)total_used_endpoint_dpcm * 100.0f / (float)total_non_void_extent_blocks);
+			total_used_endpoint_dpcm, total_non_void_extent_blocks ? ((float)total_used_endpoint_dpcm * 100.0f / (float)total_non_void_extent_blocks) : 0.0f);
 
 		fmt_debug_printf("Total coded endpoints using RAW: {} {3.2}%\n",
-			total_used_endpoint_raw, (float)total_used_endpoint_raw * 100.0f / (float)total_non_void_extent_blocks);
+			total_used_endpoint_raw, total_non_void_extent_blocks ? ((float)total_used_endpoint_raw * 100.0f / (float)total_non_void_extent_blocks) : 0.0f);
 
 		fmt_debug_printf("Total coded blocks using weight DCT: {} {3.2}%, total blocks using weight DPCM: {} {3.2}%\n",
-			total_used_dct, (float)total_used_dct * 100.0f / total_non_void_extent_blocks,
-			total_used_weight_dpcm, (float)total_used_weight_dpcm * 100.0f / (float)total_non_void_extent_blocks);
+			total_used_dct, total_non_void_extent_blocks ? ((float)total_used_dct * 100.0f / (float)total_non_void_extent_blocks) : 0.0f,
+			total_used_weight_dpcm, total_non_void_extent_blocks ? ((float)total_used_weight_dpcm * 100.0f / (float)total_non_void_extent_blocks) : 0.0f);
 
+		const double total_bits = total_header_bits + total_endpoint_bits + total_weight_bits;
 		fmt_debug_printf("Total header bits: {} bytes: {}, bpp: {}, bits per non-void extent block: {}\nTotal endpoint bits: {}, bytes: {}, bpp: {}, bits per non-void extent block: {}\nTotal weight bits: {}, bytes: {}, bpp: {}, bits per non-void extent block: {}\nTotal_bits: {} bytes: {}, bpp {}, bits per non-void extent block: {}\n",
-			total_header_bits, total_header_bits / 8.0f, total_header_bits / (double)total_pixels, total_header_bits / (double)total_non_void_extent_blocks,
-			total_endpoint_bits, total_endpoint_bits / 8.0f, total_endpoint_bits / (double)total_pixels, total_endpoint_bits / (double)total_non_void_extent_blocks,
-			total_weight_bits, total_weight_bits / 8.0f, total_weight_bits / (double)total_pixels, total_weight_bits / (double)total_non_void_extent_blocks,
-			total_header_bits + total_endpoint_bits + total_weight_bits,
-			(total_header_bits + total_endpoint_bits + total_weight_bits) / 8.0f,
-			(total_header_bits + total_endpoint_bits + total_weight_bits) / (double)total_pixels,
-			(total_header_bits + total_endpoint_bits + total_weight_bits) / (double)total_non_void_extent_blocks);
+			total_header_bits, total_header_bits / 8.0f, total_header_bits / (double)total_pixels, total_non_void_extent_blocks ? (total_header_bits / (double)total_non_void_extent_blocks) : 0.0,
+			total_endpoint_bits, total_endpoint_bits / 8.0f, total_endpoint_bits / (double)total_pixels, total_non_void_extent_blocks ? (total_endpoint_bits / (double)total_non_void_extent_blocks) : 0.0,
+			total_weight_bits, total_weight_bits / 8.0f, total_weight_bits / (double)total_pixels, total_non_void_extent_blocks ? (total_weight_bits / (double)total_non_void_extent_blocks) : 0.0,
+			total_bits,
+			total_bits / 8.0f,
+			total_bits / (double)total_pixels,
+			total_non_void_extent_blocks ? (total_bits / (double)total_non_void_extent_blocks) : 0.0);
 
 		fmt_debug_printf("Compressed to {} bytes, {3.3}bpp\n\n", comp_data.size_u32(), ((float)comp_data.size() * 8.0f) / (float)total_pixels);
 
@@ -16746,25 +19170,287 @@ bool compress_image(
 	return true;
 }
 
+// Name-based access to xuastc_ldr_rdo_tuning (always present: basis_compressor_params and the WASM encoder use it even when LRDO isn't compiled in).
+struct xuastc_ldr_rdo_tuning_desc
+{
+	const char* m_pName;
+	uint32_t m_type; // 0 = float, 1 = uint32_t, 2 = bool
+	size_t m_ofs;
+	double m_min, m_max;
+};
+
+#define BU_RDO_TUNING_DESC(name, type, lo, hi) { #name, type, offsetof(xuastc_ldr_rdo_tuning, m_##name), lo, hi }
+static const xuastc_ldr_rdo_tuning_desc g_xuastc_ldr_rdo_tuning_descs[] =
+{
+	BU_RDO_TUNING_DESC(lambda_scale, 0, 0.0, 1e+6),
+	BU_RDO_TUNING_DESC(lambda_base, 0, 0.0, 1e+6),
+	BU_RDO_TUNING_DESC(lambda_gamma, 0, 0.0, 16.0),
+	BU_RDO_TUNING_DESC(seam_weight, 0, 0.0, 1e+6),
+	BU_RDO_TUNING_DESC(color_space, 1, 0.0, 2.0),
+	BU_RDO_TUNING_DESC(chroma_weight, 0, 0.0, 16.0),
+	BU_RDO_TUNING_DESC(alpha_weight, 0, 0.0, 16.0),
+	BU_RDO_TUNING_DESC(activity_measure, 1, 0.0, 0.0),	// only measure 0 exists (the extension point for other measures)
+	BU_RDO_TUNING_DESC(masking, 0, 0.0, 16.0),
+	BU_RDO_TUNING_DESC(mask_sigma_ref, 0, 1e-3, 1e+6),
+	BU_RDO_TUNING_DESC(mask_exp, 0, 0.0, 16.0),
+	BU_RDO_TUNING_DESC(mask_lo, 0, 0.0, 1e+6),
+	BU_RDO_TUNING_DESC(mask_hi, 0, 0.0, 1e+6),
+	BU_RDO_TUNING_DESC(smooth_cap_level, 1, 0.0, 100.0),
+	BU_RDO_TUNING_DESC(smooth_cap_sigma, 0, 0.0, 1e+6),
+	BU_RDO_TUNING_DESC(smooth_cap_blend, 0, 1.0, 1e+3),
+	BU_RDO_TUNING_DESC(top_k, 1, 0.0, 16.0),
+	BU_RDO_TUNING_DESC(deblock_aware, 2, 0.0, 1.0),
+	BU_RDO_TUNING_DESC(neighbor_refits, 2, 0.0, 1.0),
+	BU_RDO_TUNING_DESC(dct_rdoq, 2, 0.0, 1.0),
+	BU_RDO_TUNING_DESC(solid_cand, 2, 0.0, 1.0),
+	BU_RDO_TUNING_DESC(run_cands, 2, 0.0, 1.0),
+	BU_RDO_TUNING_DESC(zero_alpha_rgb_discount, 2, 0.0, 1.0),
+	BU_RDO_TUNING_DESC(endpoint_snap, 1, 0.0, 2.0),
+	BU_RDO_TUNING_DESC(exact_endpoint_ref, 2, 0.0, 1.0),
+	BU_RDO_TUNING_DESC(dpcm_weight_rd, 2, 0.0, 1.0),
+	BU_RDO_TUNING_DESC(endpoint_refit, 2, 0.0, 1.0),
+	BU_RDO_TUNING_DESC(dc_rdoq, 2, 0.0, 1.0),
+	BU_RDO_TUNING_DESC(snap_dpcm, 1, 0.0, 2.0)
+};
+#undef BU_RDO_TUNING_DESC
+
+static const uint32_t XUASTC_LDR_RDO_TUNING_NUM_VALUES = (uint32_t)(sizeof(g_xuastc_ldr_rdo_tuning_descs) / sizeof(g_xuastc_ldr_rdo_tuning_descs[0]));
+
+static const xuastc_ldr_rdo_tuning_desc* find_xuastc_ldr_rdo_tuning_desc(const char* pName)
+{
+	if (!pName)
+		return nullptr;
+
+	for (uint32_t i = 0; i < XUASTC_LDR_RDO_TUNING_NUM_VALUES; i++)
+		if (strcmp(pName, g_xuastc_ldr_rdo_tuning_descs[i].m_pName) == 0)
+			return &g_xuastc_ldr_rdo_tuning_descs[i];
+
+	return nullptr;
+}
+
+static double get_xuastc_ldr_rdo_tuning_value(const xuastc_ldr_rdo_tuning& t, const xuastc_ldr_rdo_tuning_desc& desc)
+{
+	const uint8_t* p = (const uint8_t*)&t + desc.m_ofs;
+	switch (desc.m_type)
+	{
+	case 0: return (double)*(const float*)p;
+	case 1: return (double)*(const uint32_t*)p;
+	default: return *(const bool*)p ? 1.0 : 0.0;
+	}
+}
+
+static void set_xuastc_ldr_rdo_tuning_value(xuastc_ldr_rdo_tuning& t, const xuastc_ldr_rdo_tuning_desc& desc, double v)
+{
+	v = clamp(v, desc.m_min, desc.m_max);
+
+	uint8_t* p = (uint8_t*)&t + desc.m_ofs;
+	switch (desc.m_type)
+	{
+	case 0: *(float*)p = (float)v; break;
+	case 1: *(uint32_t*)p = (uint32_t)(v + .5); break;
+	default: *(bool*)p = (v != 0.0); break;
+	}
+}
+
+bool xuastc_ldr_rdo_tuning::set_value(const char* pName, double v)
+{
+	const xuastc_ldr_rdo_tuning_desc* pDesc = find_xuastc_ldr_rdo_tuning_desc(pName);
+	if ((!pDesc) || (!std::isfinite(v)))
+		return false;
+
+	set_xuastc_ldr_rdo_tuning_value(*this, *pDesc, v);
+	return true;
+}
+
+bool xuastc_ldr_rdo_tuning::get_value(const char* pName, double& v) const
+{
+	v = 0.0;
+
+	const xuastc_ldr_rdo_tuning_desc* pDesc = find_xuastc_ldr_rdo_tuning_desc(pName);
+	if (!pDesc)
+		return false;
+
+	v = get_xuastc_ldr_rdo_tuning_value(*this, *pDesc);
+	return true;
+}
+
+uint32_t xuastc_ldr_rdo_tuning::get_num_values()
+{
+	return XUASTC_LDR_RDO_TUNING_NUM_VALUES;
+}
+
+const char* xuastc_ldr_rdo_tuning::get_value_name(uint32_t index)
+{
+	return (index < XUASTC_LDR_RDO_TUNING_NUM_VALUES) ? g_xuastc_ldr_rdo_tuning_descs[index].m_pName : nullptr;
+}
+
+void xuastc_ldr_rdo_tuning::sanitize()
+{
+	const xuastc_ldr_rdo_tuning def;
+
+	for (uint32_t i = 0; i < XUASTC_LDR_RDO_TUNING_NUM_VALUES; i++)
+	{
+		const xuastc_ldr_rdo_tuning_desc& desc = g_xuastc_ldr_rdo_tuning_descs[i];
+		const double v = get_xuastc_ldr_rdo_tuning_value(*this, desc);
+		set_xuastc_ldr_rdo_tuning_value(*this, desc, std::isfinite(v) ? v : get_xuastc_ldr_rdo_tuning_value(def, desc));
+	}
+}
+
+std::string xuastc_ldr_rdo_tuning::get_json() const
+{
+	std::string s("{");
+
+	for (uint32_t i = 0; i < XUASTC_LDR_RDO_TUNING_NUM_VALUES; i++)
+	{
+		const xuastc_ldr_rdo_tuning_desc& desc = g_xuastc_ldr_rdo_tuning_descs[i];
+		const double v = get_xuastc_ldr_rdo_tuning_value(*this, desc);
+
+		const std::string val_str = format_float_c_locale(std::isfinite(v) ? v : 0.0, true, 7); // the floats are stored as floats: 0.6, not 0.600000024
+		if (i)
+			s += ",";
+		s += "\"";
+		s += desc.m_pName;
+		s += "\":";
+		s += val_str;
+	}
+
+	s += "}";
+	return s;
+}
+
+void xuastc_ldr_rdo_tuning::debug_print(const char* pPrefix) const
+{
+	const xuastc_ldr_rdo_tuning def;
+
+	for (uint32_t i = 0; i < XUASTC_LDR_RDO_TUNING_NUM_VALUES; i++)
+	{
+		const xuastc_ldr_rdo_tuning_desc& desc = g_xuastc_ldr_rdo_tuning_descs[i];
+		const double v = get_xuastc_ldr_rdo_tuning_value(*this, desc);
+		fmt_debug_printf("{}{}: {} {}\n", pPrefix ? pPrefix : "", desc.m_pName, v, v != get_xuastc_ldr_rdo_tuning_value(def, desc));
+	}
+}
+
+bool is_xuastc_ldr_rdo_supported()
+{
+	return BASISU_SUPPORT_XUASTC_LDR_LRDO != 0;
+}
+
+void compute_adjoint_downsample_matrix(basisu::vector<float>& downsample_matrix, uint32_t block_width, uint32_t block_height, uint32_t grid_width, uint32_t grid_height)
+{
+	BASISU_ASSERT((block_width >= 2) && (block_width <= astc_helpers::MAX_BLOCK_DIM));
+	BASISU_ASSERT((block_height >= 2) && (block_height <= astc_helpers::MAX_BLOCK_DIM));
+	BASISU_ASSERT((grid_width >= 2) && (grid_width <= block_width));
+	BASISU_ASSERT((grid_height >= 2) && (grid_height <= block_height));
+
+	const uint32_t num_block_samples = block_width * block_height;
+	const uint32_t num_grid_samples = grid_width * grid_height;
+
+	// Compute upsample matrix: output num_block_samples (rows), input num_grid_samples (cols)
+	basisu::vector2D<float> upsample_matrix;
+	basisu::compute_upsample_matrix(upsample_matrix, block_width, block_height, grid_width, grid_height);
+
+	basisu::vector<float> Dinv(num_grid_samples);
+	for (uint32_t j = 0; j < num_grid_samples; j++)
+	{
+		float sum = 0.0f;
+
+		for (uint32_t i = 0; i < num_block_samples; i++)
+			sum += upsample_matrix.at_row_col(i, j);
+
+		if (sum > 0.0f)
+			Dinv[j] = 1.0f / sum;
+	}
+
+	// Create downsample matrix: num_grid_samples rows, num_block_samples cols
+	downsample_matrix.resize(num_grid_samples * num_block_samples);
+	downsample_matrix.set_all(0.0f);
+
+	for (uint32_t j = 0; j < num_grid_samples; ++j)
+		for (uint32_t i = 0; i < num_block_samples; ++i)
+			downsample_matrix[j * num_block_samples + i] = Dinv[j] * upsample_matrix.at_row_col(i, j);
+}
+
+static void init_astc_block_grid_data_hash()
+{
+	// 572 valid block dim+grid dim configs
+	g_astc_block_grid_data_hash.m_grid_data.reserve(600);
+
+	for (uint32_t block_size_index = 0; block_size_index < astc_helpers::NUM_ASTC_BLOCK_SIZES; block_size_index++)
+	{
+		const uint32_t block_w = astc_helpers::g_astc_block_sizes[block_size_index][0];
+		const uint32_t block_h = astc_helpers::g_astc_block_sizes[block_size_index][1];
+
+		BASISU_ASSERT(astc_helpers::is_valid_block_size(block_w, block_h));
+
+		const int bw = block_w, bh = block_h;
+		const int num_texels = bw * bh;
+
+		for (uint32_t grid_h = 2; grid_h <= block_h; grid_h++)
+		{
+			for (uint32_t grid_w = 2; grid_w <= block_w; grid_w++)
+			{
+				const int gw = grid_w, gh = grid_h;
+				const int num_weights = gw * gh;
+
+				if (num_weights > (int)astc_helpers::MAX_GRID_WEIGHTS)
+					continue;
+
+				astc_block_grid_data grid_data;
+
+				basisu::vector2D<float>& upsample_matrix = grid_data.m_upsample_matrix;
+
+				basisu::compute_upsample_matrix(upsample_matrix, bw, bh, gw, gh);
+
+				float accum = 0.0f;
+				for (int t = 0; t < num_texels; ++t)
+				{
+					float row_sum_sq = 0.0f;
+					const float* row = &(upsample_matrix.get_ptr())[t * num_weights];
+
+					for (int i = 0; i < num_weights; ++i)
+					{
+						float w = row[i];
+						row_sum_sq += w * w;
+					}
+
+					accum += row_sum_sq;
+				}
+
+				// estimate of MSE weight quantization reduction due to bilinear weight grid upsampling
+				const float weight_gamma = accum / (float)num_texels;
+
+				grid_data.m_weight_gamma = weight_gamma;
+
+				basisu::vector<float>& downsample_matrix = grid_data.m_downsample_matrix;
+				compute_adjoint_downsample_matrix(downsample_matrix, bw, bh, gw, gh);
+
+				g_astc_block_grid_data_hash.insert(bw, bh, gw, gh, grid_data);
+
+			} // grid_w
+		} // grid_h
+
+	} // block_size_index
+}
+
 void encoder_init()
 {
 	if (g_initialized)
 		return;
-		
-	g_initialized = true;
 
-	for (uint32_t h_iter = 0; h_iter < basist::astc_ldr_t::astc_block_grid_data_hash_t::LUT_SIZE; ++h_iter)
+	init_astc_block_grid_data_hash();
+
+	for (uint32_t h_iter = 0; h_iter < astc_block_grid_data_hash_t::LUT_SIZE; ++h_iter)
 	{
-		const uint32_t hash_index = basist::astc_ldr_t::g_astc_block_grid_data_hash.m_hash[h_iter];
+		const uint32_t hash_index = g_astc_block_grid_data_hash.m_hash[h_iter];
 		if (!hash_index)
 			continue;
 		
 		uint32_t block_width, block_height, grid_width, grid_height;
-		basist::astc_ldr_t::astc_block_grid_data_hash_t::astc_cfg_from_index(h_iter, block_width, block_height, grid_width, grid_height);
+		astc_block_grid_data_hash_t::astc_cfg_from_index(h_iter, block_width, block_height, grid_width, grid_height);
 
-		basist::astc_ldr_t::astc_block_grid_data& grid_data = basist::astc_ldr_t::g_astc_block_grid_data_hash.m_grid_data[hash_index - 1];
+		astc_block_grid_data& grid_data = g_astc_block_grid_data_hash.m_grid_data[hash_index - 1];
 
-#if defined(DEBUG) || defined(_DEBUG)
+#if BASISU_DEBUG_CHECKS
 		assert(grid_data.m_bw == block_width);
 		assert(grid_data.m_bh == block_height);
 		assert(grid_data.m_gw == grid_width);
@@ -16804,6 +19490,8 @@ void encoder_init()
 			grid_data.m_one_over_diag_AtA[i] = 1.0f / grid_data.m_one_over_diag_AtA[i];
 		
 	} // it
+
+	g_initialized = true;
 }
 
 #if 0

@@ -1,0 +1,3 @@
+# Allow video_test/index.html to auto-discover extra .ktx2/.basis files in assets/
+# (inherits AddType application/wasm and COOP/COEP headers from ../../.htaccess).
+Options +Indexes

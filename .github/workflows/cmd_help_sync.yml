@@ -1,0 +1,32 @@
+name: CLI Help Header Sync
+on:
+  pull_request:
+    paths:
+      - 'cmd_help/**'
+      - 'basisu_tool_help.h'
+      - 'basisu_pack_tool_help.h'
+      - 'basisu_unpack_tool_help.h'
+      - 'basisu_image_tool_help.h'
+  push:
+    paths:
+      - 'cmd_help/**'
+      - 'basisu_tool_help.h'
+      - 'basisu_pack_tool_help.h'
+      - 'basisu_unpack_tool_help.h'
+      - 'basisu_image_tool_help.h'
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.actor }}-${{ github.head_ref || github.run_number }}-${{ github.ref }}-cmd-help-sync
+  cancel-in-progress: true
+
+jobs:
+  cmd-help-sync:
+    name: Verify generated CLI help headers are in sync
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify generated CLI help headers are in sync
+        run: python3 cmd_help/process.py --check

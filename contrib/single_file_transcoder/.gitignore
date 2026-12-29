@@ -1,2 +1,3 @@
-# Don't commit the generated files
-basisu_transcoder.*
+# Ignore optional generated separate header and custom -x/split outputs (canonical basisu_transcoder.cpp is committed)
+basisu_transcoder.h
+custom_basisu_transcoder.cpp

@@ -1,0 +1,31 @@
+[package]
+name = "xuastc-dec"
+description = "Safe-Rust decoder for XUASTC LDR .ktx2 files (Basis Universal) to ASTC LDR blocks or RGBA8"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "../README.md"
+keywords = ["astc", "ktx2", "texture", "basis-universal", "xuastc"]
+categories = ["graphics", "multimedia::images", "parser-implementations"]
+
+[lib]
+name = "xuastc_dec"
+
+# The only direct runtime dependency: ruzstd (MIT) with its default features
+# (`std`, `hash` -> twox-hash, MIT), pinned exactly (re-verify Zstd parity tests before any bump). Used
+# only through its standard StreamingDecoder (xuastc::zstd), plus its public checksum getters.
+[features]
+# Test support for the C++ cross-check harness only (never enabled by default, not part of the decoding API):
+# `xuastc::level::debug_side_stream_hashes`.
+xcheck-internals = []
+
+[dependencies]
+ruzstd = "=0.9.1"
+# The real-time BC7 encoder for the BC7 output (Decoder::decode_bc7): a path dependency on this workspace's own crate.
+bc7f = { path = "../bc7f", version = "0.1.0" }
+
+[lints]
+workspace = true

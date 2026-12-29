@@ -12,21 +12,212 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+// Place BEFORE any #pragma fp_contract(off) / #pragma GCC optimize("fp-contract=off") /
+// #pragma clang fp contract(off) so probes observe the TU's compiler command-line flags.
+// Fast-math detection is ALWAYS active; FP-contraction detection is controlled by BASISU_DETECT_FP_CONTRACTION (default 1).
+#ifndef BASISU_DETECT_FP_CONTRACTION
+#define BASISU_DETECT_FP_CONTRACTION 1
+#endif
+
+#include <cfloat>
+#include <cstdint>
+#include <cstring>
+
+#if defined(_MSC_VER) && !defined(__clang__)
+	#define BASISU_FP_PROBE_NOINLINE __declspec(noinline)
+	#define BASISU_FP_PROBE_RESTRICT __restrict
+#elif defined(__GNUC__) || defined(__clang__)
+	#define BASISU_FP_PROBE_NOINLINE __attribute__((noinline))
+	#define BASISU_FP_PROBE_RESTRICT __restrict__
+#else
+	#define BASISU_FP_PROBE_NOINLINE
+	#define BASISU_FP_PROBE_RESTRICT
+#endif
+
+namespace basisu
+{
+namespace fp_probe_detail
+{
+#if BASISU_DETECT_FP_CONTRACTION
+	// 1. double 1 +- 2^-52 (exact product = 1 - 2^-104):
+	//    Rounds to 1.0 in BOTH 53-bit IEEE double AND 64-bit x87 extended (FLT_EVAL_METHOD == 2).
+	//    Zero false positives on Linux -m32 x87 and MSVC x86!
+	static BASISU_FP_PROBE_NOINLINE bool muladd_f64_contracted(double a, double b, double c)
+	{
+		return (a * b + c) != 0.0;
+	}
+
+#if !defined(FLT_EVAL_METHOD) || ((FLT_EVAL_METHOD != 1) && (FLT_EVAL_METHOD != 2))
+	// 2. 4-lane vectorizable float32 loop (1 +- 2^-23, exact product = 1 - 2^-46):
+	//    Catches WASM -msimd128 -mrelaxed-simd (f32x4.relaxed_madd, where ALL scalar probes are blind)
+	//    AND catches MSVC /fp:fast vectorized FMA leaks even when #pragma fp_contract(off) is active.
+	//    Excluded only when float evaluates at double/x87 precision (1 or 2); keeps FLT_EVAL_METHOD == -1 enabled (MSVC /fp:fast).
+	static BASISU_FP_PROBE_NOINLINE void muladd_f32x4(
+		const float* BASISU_FP_PROBE_RESTRICT a,
+		const float* BASISU_FP_PROBE_RESTRICT b,
+		const float* BASISU_FP_PROBE_RESTRICT c,
+		float* BASISU_FP_PROBE_RESTRICT out)
+	{
+		for (int i = 0; i < 4; ++i)
+			out[i] = a[i] * b[i] + c[i];
+	}
+
+	// 3. Scalar float32 probe returning bool (never float, avoiding MSVC x86 cdecl st(0) 53-bit ABI trap).
+	static BASISU_FP_PROBE_NOINLINE bool muladd_f32_contracted(float a, float b, float c)
+	{
+		return (a * b + c) != 0.0f;
+	}
+#endif
+#endif // BASISU_DETECT_FP_CONTRACTION
+
+	// --- Fast-math / unsafe-FP / FTZ-DAZ runtime probes (all NOINLINE, non-volatile params, x87-safe) ---
+
+	static BASISU_FP_PROBE_NOINLINE bool probe_nan_eq_broken(float qnan)
+	{
+		return (qnan == qnan); // IEEE-754: false; -ffast-math / -ffinite-math-only / /fp:fast: true
+	}
+
+	static BASISU_FP_PROBE_NOINLINE bool probe_inf_sub_broken(float pos_inf)
+	{
+		return (pos_inf - pos_inf) == 0.0f; // IEEE-754: NaN == 0 -> false; unsafe/finite: true
+	}
+
+	static BASISU_FP_PROBE_NOINLINE bool probe_assoc_broken(float one)
+	{
+		// 2^70 exceeds even 64-bit x87 extended significand -> zero false positives on -m32 x87 & MSVC x86!
+		return ((one + 1180591620717411303424.0f) - 1180591620717411303424.0f) != 0.0f;
+	}
+
+	static BASISU_FP_PROBE_NOINLINE bool probe_signed_zero_broken(float neg_zero)
+	{
+		float r = neg_zero + 0.0f; // IEEE-754: (-0.0f) + (+0.0f) MUST be +0.0f (0x00000000)
+		uint32_t bits = 0;
+		std::memcpy(&bits, &r, sizeof(bits));
+		return bits != 0u; // -fno-signed-zeros / -ffast-math / /fp:fast keeps -0.0f (0x80000000)
+	}
+
+	static BASISU_FP_PROBE_NOINLINE bool probe_recip_broken(float forty_one, float one, float three)
+	{
+		// 41.0f * (1.0f / 41.0f) == 0x3f7fffff != 1.0f in IEEE-754 binary32 (-freciprocal-math / -ffast-math / /fp:fast).
+		// 1.0f / 3.0f must also round to exact 0x3eaaaaabU (-mrecip / approximate rcpss).
+		const float q13 = one / three;
+		uint32_t q13_bits = 0;
+		std::memcpy(&q13_bits, &q13, sizeof(q13_bits));
+		return ((forty_one / 41.0f) != 1.0f) || (q13_bits != 0x3eaaaaabU);
+	}
+
+	static BASISU_FP_PROBE_NOINLINE bool probe_ftz_daz_active(float flt_min_val, float subnormal_val)
+	{
+		// Detects MXCSR FTZ/DAZ, ARM64 FPCR.FZ, or crtfastmath.o linked anywhere in the process.
+		return ((flt_min_val * 0.5f) == 0.0f) || ((subnormal_val * 2.0f) == 0.0f);
+	}
+
+	static BASISU_FP_PROBE_NOINLINE bool probe_rounding_mode_non_default(float one, float three_qtr_ulp, float half_ulp)
+	{
+		// Exact binary32 normal inputs (unaffected by FTZ/DAZ or FMA contraction, exact in 64-bit x87 extended
+		// before the forced 32-bit memcpy store):
+		//   1.0f + 3*2^-25 -> 0x3f800001 in FE_TONEAREST/FE_UPWARD;   0x3f800000 in FE_DOWNWARD/FE_TOWARDZERO
+		//  -1.0f - 3*2^-25 -> 0xbf800001 in FE_TONEAREST/FE_DOWNWARD; 0xbf800000 in FE_UPWARD/FE_TOWARDZERO
+		//   1.0f + 2^-24   -> 0x3f800000 in FE_TONEAREST (tie-even);  0x3f800001 in FE_UPWARD / tie-away
+		const float p = one + three_qtr_ulp;
+		const float n = (-one) - three_qtr_ulp;
+		const float h = one + half_ulp;
+		uint32_t pb = 0, nb = 0, hb = 0;
+		std::memcpy(&pb, &p, sizeof(pb));
+		std::memcpy(&nb, &n, sizeof(nb));
+		std::memcpy(&hb, &h, sizeof(hb));
+		return (pb != 0x3f800001u) || (nb != 0xbf800001u) || (hb != 0x3f800000u);
+	}
+
+	static float bits_to_f32(uint32_t u)
+	{
+		// Load through volatile uint32_t so compilers (e.g. ARM64 GCC 14 -ffast-math) cannot
+		// constant-fold -0.0f bit-patterns to +0.0f before storing to volatile float.
+		volatile uint32_t vu = u;
+		const uint32_t tmp = vu;
+		float f = 0.0f;
+		std::memcpy(&f, &tmp, sizeof(f));
+		return f;
+	}
+
+	static bool fp_contraction_active()
+	{
+#if BASISU_DETECT_FP_CONTRACTION
+		volatile double da = 1.0 + 1.0 / 4503599627370496.0; // 1 + 2^-52 (0x3ff0000000000001)
+		volatile double db = 1.0 - 1.0 / 4503599627370496.0; // 1 - 2^-52 (0x3feffffffffffffe)
+		volatile double dc = -1.0;
+		if (muladd_f64_contracted(da, db, dc))
+			return true;
+
+#if !defined(FLT_EVAL_METHOD) || ((FLT_EVAL_METHOD != 1) && (FLT_EVAL_METHOD != 2))
+		volatile float fa = 1.0f + 1.0f / 8388608.0f; // 1 + 2^-23 (0x3f800001)
+		volatile float fb = 1.0f - 1.0f / 8388608.0f; // 1 - 2^-23 (0x3f7ffffe)
+		volatile float fc = -1.0f;
+		if (muladd_f32_contracted(fa, fb, fc))
+			return true;
+
+		float va[4] = { fa, fa, fa, fa };
+		float vb[4] = { fb, fb, fb, fb };
+		float vc[4] = { fc, fc, fc, fc };
+		float vout[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+		muladd_f32x4(va, vb, vc, vout);
+		if ((vout[0] != 0.0f) || (vout[1] != 0.0f) || (vout[2] != 0.0f) || (vout[3] != 0.0f))
+			return true;
+#endif
+#endif // BASISU_DETECT_FP_CONTRACTION
+
+		return false;
+	}
+} // namespace fp_probe_detail
+} // namespace basisu
+#undef BASISU_FP_PROBE_NOINLINE
+#undef BASISU_FP_PROBE_RESTRICT
+
 #include "basisu_enc.h"
+
+// Warn when compiling with optimizations enabled (__OPTIMIZE__ on GCC/Clang/Emscripten/clang-cl) without NDEBUG,
+// or with MSVC cl.exe when neither NDEBUG nor BASISU_DEBUG_CHECKS/_DEBUG is set: assertions remain active and can
+// significantly hurt encoding performance.
+// Suppressed when BASISU_DEBUG_CHECKS is enabled (which requires NDEBUG undefined, including _DEBUG/DEBUG builds)
+// or when BASISU_NO_OPTIMIZED_ASSERT_WARNING is defined (non-zero or empty).
+#if defined(__OPTIMIZE__) && !defined(NDEBUG) && !BASISU_DEBUG_CHECKS && !BASISU_NO_OPTIMIZED_ASSERT_WARNING
+	#if defined(__GNUC__) || defined(__clang__)
+		#warning "Building Basis Universal encoder with optimizations enabled (__OPTIMIZE__) but NDEBUG is not defined: assertions remain active and will reduce performance. Define -DNDEBUG for Release builds (or -DBASISU_NO_OPTIMIZED_ASSERT_WARNING to silence)."
+	#else
+		#pragma message("Warning: Building Basis Universal encoder with optimizations enabled (__OPTIMIZE__) but NDEBUG is not defined: assertions remain active and will reduce performance. Define -DNDEBUG for Release builds (or -DBASISU_NO_OPTIMIZED_ASSERT_WARNING to silence).")
+	#endif
+#elif defined(_MSC_VER) && !defined(__clang__) && !defined(NDEBUG) && !BASISU_DEBUG_CHECKS && !BASISU_NO_OPTIMIZED_ASSERT_WARNING && !((defined(_DEBUG) && ((0 - _DEBUG - 1) != -1)) || (defined(DEBUG) && ((0 - DEBUG - 1) != -1)))
+	#pragma message("Warning: Building Basis Universal encoder with MSVC without _DEBUG or NDEBUG defined: assertions remain active and will reduce performance. Define /DNDEBUG for Release builds (or /DBASISU_NO_OPTIMIZED_ASSERT_WARNING to silence).")
+#endif
 #include "basisu_resampler.h"
+#include "basisu_resampler_fast.h"
 #include "basisu_resampler_filters.h"
+#include <memory>
+#include <atomic>
 #include "basisu_etc.h"
 #include "../transcoder/basisu_transcoder.h"
 #include "basisu_bc7enc.h"
-#include "jpgd.h"
-#include "pvpngreader.h"
+#include "basisu_bc7e_scalar.h"
 #include "basisu_opencl.h"
+#include "basisu_uastc_enc.h"
 #include "basisu_uastc_hdr_4x4_enc.h"
 #include "basisu_astc_hdr_6x6_enc.h"
 #include "basisu_astc_ldr_common.h"
 #include "basisu_astc_ldr_encode.h"
+#include "basisu_astc_ldr_gencode.h"
+#include "basisu_astc_ldr_gencode_cpuid.h"
+// The one compiled copy of basisu::job_pool (transcoder/basisu_job_pool.h) for the encoder library.
+#define BASISU_JOB_POOL_IMPLEMENTATION
+#include "../transcoder/basisu_job_pool.h"
 
 #include <vector>
+#include <limits>
+#include <cfloat>
+#include <locale.h>
+#if defined(__APPLE__) || defined(__FreeBSD__)
+#include <xlocale.h>
+#endif
+#include <time.h> // clock_gettime()/CLOCK_MONOTONIC for interval_timer (non-Windows)
 
 #define TINYEXR_USE_MINIZ (0)
 #include "3rdparty/tinyexr.h"
@@ -39,20 +230,30 @@
 #endif
 #include "basisu_miniz.h"
 
+#if BASISU_SUPPORT_FPNG
+#include "fpng2.h"
+#endif
+
+// qoi.h is only used for writing .QOI (qoi_encode()); .QOI files are read with Wuffs. No qoi_read()/qoi_write() (stdio) either.
+#define QOI_NO_STDIO
 #define QOI_IMPLEMENTATION
 #include "3rdparty/qoi.h"
 
-#if BASISU_USE_WUFFS_LDR_LOADER
-// Wuffs (https://github.com/google/wuffs, encoder/3rdparty/wuffs-v0.4.c): declarations only. The implementation is compiled once, in its
-// own translation unit with its warnings silenced: encoder/3rdparty/basisu_wuffs.cpp. Both include the same configuration header.
-#include "3rdparty/basisu_wuffs_config.h"
-#include "3rdparty/wuffs-v0.4.c"
-#endif
+// Wuffs (https://github.com/google/wuffs, 3rdparty/wuffs/wuffs-v0.4.c): declarations only. The implementation is compiled once, in its
+// own translation unit with its warnings silenced: 3rdparty/wuffs/basisu_wuffs.cpp. Both include the same configuration header.
+#include "../3rdparty/wuffs/basisu_wuffs_config.h"
+#include "../3rdparty/wuffs/wuffs-v0.4.c"
 
 #if defined(_WIN32)
 // For QueryPerformanceCounter/QueryPerformanceFrequency
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#else
+#include <sys/stat.h>	// stat(), realpath(), getcwd() for get_file_id()/get_path_key()/get_path_status()
+#include <errno.h>
+#include <limits.h>
+#include <stdlib.h>
+#include <unistd.h>
 #endif
 
 namespace basisu
@@ -61,6 +262,21 @@ namespace basisu
 	double interval_timer::g_timer_freq;
 
 	bool g_cpu_supports_sse41 = false;
+	bool g_cpu_supports_avx2 = false;
+	bool g_use_simd_if_available = true;
+
+	void detect_avx2()
+	{
+		astcg::cpu_caps caps;
+		astcg::detect_cpu_caps(caps);
+		g_cpu_supports_avx2 = caps.m_has_avx2;
+	}
+
+	uint64_t get_lib_transcoder_config_fingerprint()
+	{
+		constexpr uint64_t k = basist::get_build_config_fingerprint(); // evaluated here, with this TU's configuration
+		return k;
+	}
 
 	fast_linear_to_srgb g_fast_linear_to_srgb;
 		
@@ -186,7 +402,38 @@ namespace basisu
 	 { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}    // U+007F
 	};
 
+	bool g_library_initialized;
+	std::mutex g_encoder_init_mutex;
+
 	float g_srgb_to_linear_table[256];
+
+	static const int RESAMPLE_LINEAR_TO_SRGB_TABLE_SIZE = 8192;
+	static float g_resample_u8_to_linear_table[256];
+	static float g_resample_srgb_to_linear_table[256];
+	static uint8_t g_resample_linear_to_srgb_table[RESAMPLE_LINEAR_TO_SRGB_TABLE_SIZE];
+	static std::atomic<bool> g_resample_luts_initialized(false);
+
+	static void init_resample_luts()
+	{
+		if (g_resample_luts_initialized.load(std::memory_order_acquire))
+			return;
+		for (int i = 0; i < 256; ++i)
+		{
+			g_resample_u8_to_linear_table[i] = (float)i * (1.0f / 255.0f);
+			g_resample_srgb_to_linear_table[i] = srgb_to_linear((float)i * (1.0f / 255.0f));
+		}
+		for (int i = 0; i < RESAMPLE_LINEAR_TO_SRGB_TABLE_SIZE; ++i)
+			g_resample_linear_to_srgb_table[i] = (uint8_t)clamp<int>((int)(255.0f * linear_to_srgb((float)i * (1.0f / (RESAMPLE_LINEAR_TO_SRGB_TABLE_SIZE - 1))) + .5f), 0, 255);
+		g_resample_luts_initialized.store(true, std::memory_order_release);
+	}
+
+	static void ensure_resample_luts_initialized()
+	{
+		if (g_resample_luts_initialized.load(std::memory_order_acquire))
+			return;
+		std::lock_guard<std::mutex> lock(g_encoder_init_mutex);
+		init_resample_luts();
+	}
 		
 	void init_srgb_to_linear_table()
 	{
@@ -194,23 +441,168 @@ namespace basisu
 			g_srgb_to_linear_table[i] = srgb_to_linear((float)i * (1.0f / 255.0f));
 	}
 
-	bool g_library_initialized;
-	std::mutex g_encoder_init_mutex;
+	// Global constructor sanity check: a workaround for WASI hosts that don't run C++ global constructors (dynamic initializers), e.g. a WASI
+	// "command" module whose exports are called without running _start. In that case every C++ global with a dynamic initializer silently stays
+	// zero (and e.g. the encoder quietly produces worse output).
+	// The check object below is only set by its constructor, which isn't constexpr, so this is dynamic initialization: it runs with the other
+	// global constructors at startup, and if they never run the check detects it. The member is volatile so that, in practice, optimizers
+	// don't fold the constructor's write into static (constant initialized) data. This is a practical guarantee, not a language one: the
+	// standard permits a dynamic initialization to be performed statically if it yields the same value.
+	const uint32_t ENCODER_GLOBAL_CTOR_CHECK_MAGIC = 0xC7E1A5EDU;
+
+	struct encoder_global_ctor_check
+	{
+		volatile uint32_t m_magic;
+
+		encoder_global_ctor_check() { m_magic = ENCODER_GLOBAL_CTOR_CHECK_MAGIC; }
+	};
+
+	static encoder_global_ctor_check g_encoder_global_ctor_check;
+
+	bool basisu_encoder_global_ctors_were_called()
+	{
+		return g_encoder_global_ctor_check.m_magic == ENCODER_GLOBAL_CTOR_CHECK_MAGIC;
+	}
+
+	fp_env_status check_fp_environment()
+	{
+		fp_env_status st;
+		memset(&st, 0, sizeof(st));
+
+#if (defined(__FAST_MATH__) && (__FAST_MATH__ != 0)) || \
+	(defined(_M_FP_FAST) && (_M_FP_FAST != 0)) || \
+	(defined(__FINITE_MATH_ONLY__) && (__FINITE_MATH_ONLY__ != 0)) || \
+	(defined(__NO_SIGNED_ZEROS__) && (__NO_SIGNED_ZEROS__ != 0)) || \
+	(defined(__ASSOCIATIVE_MATH__) && (__ASSOCIATIVE_MATH__ != 0)) || \
+	(defined(__RECIPROCAL_MATH__) && (__RECIPROCAL_MATH__ != 0))
+		st.m_fast_math_macro = true;
+#endif
+
+		volatile float v_qnan = fp_probe_detail::bits_to_f32(0x7fc00000u);
+		volatile float v_inf  = fp_probe_detail::bits_to_f32(0x7f800000u);
+		volatile float v_one  = 1.0f;
+		volatile float v_three = 3.0f;
+		volatile float v_neg0 = fp_probe_detail::bits_to_f32(0x80000000u);
+		volatile float v_41   = 41.0f;
+		volatile float v_fmin = fp_probe_detail::bits_to_f32(0x00800000u); // FLT_MIN
+		volatile float v_sub  = fp_probe_detail::bits_to_f32(0x00400000u); // FLT_MIN * 0.5f
+		volatile float v_3qtr = 3.0f / 33554432.0f; // 3 * 2^-25 (exact binary32 normal)
+		volatile float v_half = 1.0f / 16777216.0f; // 2^-24     (exact binary32 normal)
+
+		st.m_non_default_rounding = fp_probe_detail::probe_rounding_mode_non_default(v_one, v_3qtr, v_half);
+		st.m_no_nans = fp_probe_detail::probe_nan_eq_broken(v_qnan) || fp_probe_detail::probe_inf_sub_broken(v_inf);
+		st.m_ftz_daz = fp_probe_detail::probe_ftz_daz_active(v_fmin, v_sub);
+
+		// Only run FE_TONEAREST-assuming probes when default rounding is active, so a non-default rounding mode
+		// reports m_non_default_rounding cleanly without cascading false fast-math / FMA flags.
+		if (!st.m_non_default_rounding)
+		{
+			st.m_reassociation = fp_probe_detail::probe_assoc_broken(v_one);
+			st.m_signed_zero_broken = fp_probe_detail::probe_signed_zero_broken(v_neg0);
+			st.m_reciprocal_approx = fp_probe_detail::probe_recip_broken(v_41, v_one, v_three);
+			st.m_fma_contract = fp_probe_detail::fp_contraction_active();
+		}
+
+		st.m_fast_math = st.m_fast_math_macro || st.m_no_nans || st.m_reassociation || st.m_signed_zero_broken || st.m_reciprocal_approx;
+		st.m_ok = !st.m_fast_math && !st.m_fma_contract && !st.m_ftz_daz && !st.m_non_default_rounding;
+		return st;
+	}
+
+	static void report_unsafe_fp_environment()
+	{
+		const fp_env_status st = check_fp_environment();
+		if (st.m_ok)
+			return;
+
+		if (st.m_fma_contract && !st.m_fast_math && !st.m_ftz_daz && !st.m_non_default_rounding)
+		{
+			fprintf(stderr,
+				"\n"
+				"================================================================================\n"
+				"Basis Universal Encoder: WARNING: floating-point contraction (FMA fusion) is active!\n"
+				"  Output quality is unaffected, but encoded output may not be bitwise exact\n"
+				"  vs. the SIMD kernels or across different compilers / ISAs.\n"
+				"  Fix: compile with -ffp-contract=off (GCC/Clang), /clang:-ffp-contract=off\n"
+				"  (clang-cl), or /fp:precise (MSVC), or define -DBASISU_DETECT_FP_CONTRACTION=0\n"
+				"  to silence this check.\n"
+				"================================================================================\n");
+			fflush(stderr);
+			return;
+		}
+
+		fprintf(stderr,
+			"\n"
+			"================================================================================\n"
+			"Basis Universal Encoder: ERROR: detected an UNSAFE floating-point environment!\n"
+			"  Detected:%s%s%s%s%s%s%s%s\n"
+			"  Non-IEEE-754 floating-point math or non-default rounding breaks NaN/Inf checks,\n"
+			"  half-float helpers, and bit-exact cross-ISA / scalar-vs-SIMD encoding.\n"
+			"  Fix: rebuild without -ffast-math / -Ofast / -ffinite-math-only /\n"
+			"  -funsafe-math-optimizations / -fassociative-math / -fno-signed-zeros /\n"
+			"  -freciprocal-math / /fp:fast, pass -ffp-contract=off (GCC/Clang) or\n"
+			"  /fp:precise (MSVC), disable CPU FTZ/DAZ, and keep default IEEE-754 rounding\n"
+			"  (FE_TONEAREST).\n"
+			"  Continuing execution, but output may be incorrect or non-deterministic.\n"
+			"================================================================================\n",
+			st.m_fast_math_macro ? " fast-math-macro" : "",
+			st.m_no_nans ? " NaN-Inf-unsafe" : "",
+			st.m_reassociation ? " associative-math" : "",
+			st.m_signed_zero_broken ? " no-signed-zeros" : "",
+			st.m_reciprocal_approx ? " reciprocal-approx" : "",
+			st.m_fma_contract ? " FMA-contraction" : "",
+			st.m_ftz_daz ? " FTZ-DAZ" : "",
+			st.m_non_default_rounding ? " non-default-rounding-mode" : "");
+		fflush(stderr);
+	}
 					
-	// Encoder library initialization (just call once at startup)
-	bool basisu_encoder_init(bool use_opencl, bool opencl_force_serialization)
+	// Encoder library initialization (just call once at startup).
+	// Assumes default IEEE-754 round-to-nearest-even (FE_TONEAREST) rounding mode; non-default rounding modes are unsupported.
+	bool basisu_encoder_init(bool use_opencl, bool opencl_force_serialization, bool use_simd_if_available)
 	{
 		std::lock_guard<std::mutex> lock(g_encoder_init_mutex);
 
 		if (g_library_initialized)
 			return true;
 
-		detect_sse41();
+		// Check if the transcoder was already initialized ahead of time (its SIMD mode is one-shot/immutable).
+		const bool transcoder_already_init = basist::basisu_transcoder_is_initialized();
+		if (transcoder_already_init)
+		{
+			if (use_simd_if_available && basist::basisu_transcoder_is_simd_available() && !basist::basisu_transcoder_is_simd_enabled())
+			{
+				warning_printf("basisu_encoder_init: transcoder was already initialized with SIMD disabled; disabling encoder SIMD to match\n");
+				use_simd_if_available = false;
+			}
+			else if (!use_simd_if_available && basist::basisu_transcoder_is_simd_enabled())
+			{
+				warning_printf("basisu_encoder_init: transcoder was already initialized with SIMD enabled; disabling encoder SIMD only (transcoder state cannot be changed)\n");
+			}
+		}
+
+		// Optionally never use the optional SIMD code paths, in the encoder or in the transcoder initialized below.
+		g_use_simd_if_available = use_simd_if_available;
+		if (use_simd_if_available)
+		{
+			detect_sse41();
+			detect_avx2();
+		}
+		else
+		{
+			g_cpu_supports_sse41 = false;
+			g_cpu_supports_avx2 = false;
+		}
 				
-		basist::basisu_transcoder_init();
+		// Let the transcoder use its optional SIMD code paths (SSE 4.1, WASM SIMD, or ARM64 NEON) when requested and available.
+		// (XUASTC LDR output may then very slightly differ vs. scalar builds, as the encoder also uses the transcoder's IDCT.)
+		if (!transcoder_already_init)
+			basist::basisu_transcoder_init(use_simd_if_available);
+
+		// Loudly report any unsafe floating-point compilation/CPU environment on stderr, then continue execution.
+		report_unsafe_fp_environment();
 		pack_etc1_solid_color_init();
-		//uastc_init();
+		uastc_enc_init();
 		bc7enc_compress_block_init(); // must be after uastc_init()
+		bc7e_scalar::bc7e_compress_block_init();
 
 		// Don't bother initializing the OpenCL module at all if it's been completely disabled.
 		if (use_opencl)
@@ -225,8 +617,15 @@ namespace basisu
 		astc_6x6_hdr::global_init();
 		astc_ldr::global_init();
 		astc_ldr::encoder_init();
+		astcg::global_init();
 
 		init_srgb_to_linear_table();
+		init_resample_luts();
+
+#if BASISU_SUPPORT_FPNG
+		fpng2::fpng_init();
+		fpng2::fpng_set_simd_level(use_simd_if_available ? 3 : 0);
+#endif
 				
 		g_library_initialized = true;
 		return true;
@@ -234,12 +633,22 @@ namespace basisu
 
 	void basisu_encoder_deinit()
 	{
+		std::lock_guard<std::mutex> lock(g_encoder_init_mutex);
+
 		opencl_deinit();
+
+		g_cpu_supports_sse41 = false;
+		g_cpu_supports_avx2 = false;
+#if BASISU_SUPPORT_FPNG
+		if (g_library_initialized)
+			fpng2::fpng_set_simd_level(0);
+#endif
 
 		g_library_initialized = false;
 	}
 		
-	void error_vprintf(const char* pFmt, va_list args)
+	// Shared formatter for error_vprintf()/warning_vprintf(): prefixes pPrefix and writes the whole message to pFile.
+	static void prefixed_vprintf(FILE* pFile, const char* pPrefix, const char* pFmt, va_list args)
 	{
 		const uint32_t BUF_SIZE = 256;
 		char buf[BUF_SIZE];
@@ -255,6 +664,7 @@ namespace basisu
 			return;
 		}
 
+		// Keep ordering with anything already buffered on stdout.
 		fflush(stdout);
 
 		if (total_chars >= (int)BUF_SIZE)
@@ -271,12 +681,19 @@ namespace basisu
 				return;
 			}
 
-			fprintf(stderr, "ERROR: %s", var_buf.data());
+			fprintf(pFile, "%s%s", pPrefix, var_buf.data());
 		}
 		else
 		{
-			fprintf(stderr, "ERROR: %s", buf);
+			fprintf(pFile, "%s%s", pPrefix, buf);
 		}
+
+		fflush(pFile);
+	}
+
+	void error_vprintf(const char* pFmt, va_list args)
+	{
+		prefixed_vprintf(stderr, "ERROR: ", pFmt, args);
 	}
 
 	void error_printf(const char *pFmt, ...)
@@ -284,6 +701,20 @@ namespace basisu
 		va_list args;
 		va_start(args, pFmt);
 		error_vprintf(pFmt, args);
+		va_end(args);
+	}
+
+	// Warnings always go to stdout and are never gated by any quiet/status flag; stderr is for errors only.
+	void warning_vprintf(const char* pFmt, va_list args)
+	{
+		prefixed_vprintf(stdout, "Warning: ", pFmt, args);
+	}
+
+	void warning_printf(const char* pFmt, ...)
+	{
+		va_list args;
+		va_start(args, pFmt);
+		warning_vprintf(pFmt, args);
 		va_end(args);
 	}
 
@@ -313,6 +744,16 @@ namespace basisu
 #include <sys/time.h>
 	inline void query_counter(timer_ticks* pTicks)
 	{
+#if defined(CLOCK_MONOTONIC)
+		// Prefer the monotonic clock: the wall clock (gettimeofday) can step backwards (NTP, VM/WSL2 time resync).
+		// gettimeofday() remains the fallback for SDKs without CLOCK_MONOTONIC (e.g. macOS < 10.12) or if the call fails.
+		struct timespec cur_ts;
+		if (clock_gettime(CLOCK_MONOTONIC, &cur_ts) == 0)
+		{
+			*pTicks = static_cast<unsigned long long>(cur_ts.tv_sec) * 1000000ULL + static_cast<unsigned long long>(cur_ts.tv_nsec / 1000);
+			return;
+		}
+#endif
 		struct timeval cur_time;
 		gettimeofday(&cur_time, NULL);
 		*pTicks = static_cast<unsigned long long>(cur_time.tv_sec) * 1000000ULL + static_cast<unsigned long long>(cur_time.tv_usec);
@@ -325,6 +766,16 @@ namespace basisu
 #include <sys/timex.h>
 	inline void query_counter(timer_ticks* pTicks)
 	{
+#if defined(CLOCK_MONOTONIC)
+		// Prefer the monotonic clock: the wall clock (gettimeofday) can step backwards (NTP, VM/WSL2 time resync).
+		// gettimeofday() remains the fallback if CLOCK_MONOTONIC isn't available or the call fails.
+		struct timespec cur_ts;
+		if (clock_gettime(CLOCK_MONOTONIC, &cur_ts) == 0)
+		{
+			*pTicks = static_cast<unsigned long long>(cur_ts.tv_sec) * 1000000ULL + static_cast<unsigned long long>(cur_ts.tv_nsec / 1000);
+			return;
+		}
+#endif
 		struct timeval cur_time;
 		gettimeofday(&cur_time, NULL);
 		*pTicks = static_cast<unsigned long long>(cur_time.tv_sec) * 1000000ULL + static_cast<unsigned long long>(cur_time.tv_usec);
@@ -367,6 +818,11 @@ namespace basisu
 		if (!m_stopped)
 			query_counter(&stop_time);
 
+		// The clock can step backwards or two readings can be equal: never return 0 or a wrapped (huge) unsigned delta.
+		// 1 microsecond is a minimal valid answer.
+		if (stop_time <= m_start_time)
+			return 1e-6;
+
 		timer_ticks delta = stop_time - m_start_time;
 		return delta * g_timer_freq;
 	}
@@ -387,6 +843,12 @@ namespace basisu
 			init();
 		timer_ticks ticks;
 		query_counter(&ticks);
+
+		// The clock can step backwards or two readings can be equal: never return 0 or a wrapped (huge) unsigned delta.
+		// 1 microsecond worth of ticks (rounded up, at least 1 tick) is a minimal valid answer.
+		if (ticks <= g_init_ticks)
+			return basisu::maximum<timer_ticks>(1, (g_freq + 999999) / 1000000);
+
 		return ticks - g_init_ticks;
 	}
 
@@ -401,30 +863,34 @@ namespace basisu
 	// However the gamuts/white points of REC709 and sRGB are the same.
 	float linear_to_srgb(float l)
 	{
+		// Always clamp first, in all builds: callers normalize with rounded reciprocals (e.g. 255 * (1.0f / 255.0f)), which can arrive
+		// slightly above 1 when the product is kept in x87 extended precision. The assert below still catches NaN's.
+		l = saturate(l);
 		assert(l >= 0.0f && l <= 1.0f);
 		if (l < .0031308f)
 			return saturate(l * 12.92f);
 		else
-			return saturate(1.055f * powf(l, 1.0f / 2.4f) - .055f);
+			return saturate(1.055f * det_powf(l, 1.0f / 2.4f) - .055f);
 	}
 		
 	float srgb_to_linear(float s)
 	{
+		// Always clamp first, in all builds (see linear_to_srgb()).
+		s = saturate(s);
 		assert(s >= 0.0f && s <= 1.0f);
 		if (s < .04045f)
 			return saturate(s * (1.0f / 12.92f));
 		else
-			return saturate(powf((s + .055f) * (1.0f / 1.055f), 2.4f));
+			return saturate(det_powf((s + .055f) * (1.0f / 1.055f), 2.4f));
 	}
 		
 	const uint32_t MAX_32BIT_ALLOC_SIZE = 250000000;
 
-#if BASISU_USE_WUFFS_LDR_LOADER
 	// The decode caps (see basisu_enc.h), checked from the image header (decode_image_config) BEFORE any pixel or work buffer is allocated.
 	const uint32_t WUFFS_LDR_MAX_DIM = BASISU_WUFFS_LDR_MAX_DIM;
 	const uint64_t WUFFS_LDR_MAX_WORKBUF_BYTES = BASISU_WUFFS_LDR_MAX_WORKBUF_BYTES;
 
-	enum class wuffs_ldr_format { cPNG, cTGA, cJPEG, cQOI };
+	enum class wuffs_ldr_format { cPNG, cTGA, cJPEG, cQOI, cWEBP };
 
 	// Decoder object storage. The object lives in our own (zeroed) memory; Wuffs itself never allocates.
 	// Calls go to each format's own functions, not through Wuffs' wuffs_base__image_decoder interface: that interface dispatches via
@@ -462,6 +928,13 @@ namespace basisu
 					return false;
 				status = wuffs_qoi__decoder__initialize((wuffs_qoi__decoder*)m_mem.data(), m_mem.size(), WUFFS_VERSION, 0);
 				break;
+#if BASISU_SUPPORT_WEBP
+			case wuffs_ldr_format::cWEBP:
+				if (!m_mem.try_resize(sizeof__wuffs_webp__decoder()))
+					return false;
+				status = wuffs_webp__decoder__initialize((wuffs_webp__decoder*)m_mem.data(), m_mem.size(), WUFFS_VERSION, 0);
+				break;
+#endif
 			default:
 				assert(0); // caller misuse, never file data
 				return false;
@@ -477,6 +950,9 @@ namespace basisu
 			case wuffs_ldr_format::cTGA: return wuffs_targa__decoder__decode_image_config((wuffs_targa__decoder*)m_mem.data(), pIC, pSrc);
 			case wuffs_ldr_format::cJPEG: return wuffs_jpeg__decoder__decode_image_config((wuffs_jpeg__decoder*)m_mem.data(), pIC, pSrc);
 			case wuffs_ldr_format::cQOI: return wuffs_qoi__decoder__decode_image_config((wuffs_qoi__decoder*)m_mem.data(), pIC, pSrc);
+#if BASISU_SUPPORT_WEBP
+			case wuffs_ldr_format::cWEBP: return wuffs_webp__decoder__decode_image_config((wuffs_webp__decoder*)m_mem.data(), pIC, pSrc);
+#endif
 			default: break;
 			}
 			return wuffs_base__make_status(wuffs_base__error__bad_argument);
@@ -491,6 +967,9 @@ namespace basisu
 			case wuffs_ldr_format::cTGA: return wuffs_targa__decoder__workbuf_len((wuffs_targa__decoder*)m_mem.data()).max_incl;
 			case wuffs_ldr_format::cJPEG: return wuffs_jpeg__decoder__workbuf_len((wuffs_jpeg__decoder*)m_mem.data()).max_incl;
 			case wuffs_ldr_format::cQOI: return wuffs_qoi__decoder__workbuf_len((wuffs_qoi__decoder*)m_mem.data()).max_incl;
+#if BASISU_SUPPORT_WEBP
+			case wuffs_ldr_format::cWEBP: return wuffs_webp__decoder__workbuf_len((wuffs_webp__decoder*)m_mem.data()).max_incl;
+#endif
 			default: break;
 			}
 			return UINT64_MAX;
@@ -504,6 +983,9 @@ namespace basisu
 			case wuffs_ldr_format::cTGA: return wuffs_targa__decoder__decode_frame((wuffs_targa__decoder*)m_mem.data(), pDst, pSrc, WUFFS_BASE__PIXEL_BLEND__SRC, workbuf, nullptr);
 			case wuffs_ldr_format::cJPEG: return wuffs_jpeg__decoder__decode_frame((wuffs_jpeg__decoder*)m_mem.data(), pDst, pSrc, WUFFS_BASE__PIXEL_BLEND__SRC, workbuf, nullptr);
 			case wuffs_ldr_format::cQOI: return wuffs_qoi__decoder__decode_frame((wuffs_qoi__decoder*)m_mem.data(), pDst, pSrc, WUFFS_BASE__PIXEL_BLEND__SRC, workbuf, nullptr);
+#if BASISU_SUPPORT_WEBP
+			case wuffs_ldr_format::cWEBP: return wuffs_webp__decoder__decode_frame((wuffs_webp__decoder*)m_mem.data(), pDst, pSrc, WUFFS_BASE__PIXEL_BLEND__SRC, workbuf, nullptr);
+#endif
 			default: break;
 			}
 			return wuffs_base__make_status(wuffs_base__error__bad_argument);
@@ -515,7 +997,7 @@ namespace basisu
 		error_printf("Failed loading image \"%s\" (Wuffs: %s)\n", pFilename, wuffs_base__status__message(&status));
 	}
 
-	// Decodes a whole .PNG/.TGA/.JPG/.QOI file in memory to 8-bit RGBA (non-premultiplied; alpha is 255 for formats/images without alpha).
+	// Decodes a whole .PNG/.TGA/.JPG/.QOI/.WEBP file in memory to 8-bit RGBA (non-premultiplied; alpha is 255 for formats/images without alpha).
 	// Wuffs' accept/reject and pixels are final (no fallback, no fixups). On failure img is unchanged; never asserts on file data.
 	static bool wuffs_load_ldr(const uint8_t* pBuf, size_t buf_size, wuffs_ldr_format fmt, image& img, const char* pFilename)
 	{
@@ -564,7 +1046,14 @@ namespace basisu
 			return false;
 		}
 
-		const uint64_t workbuf_len = dec.workbuf_len_max_incl();
+		uint64_t workbuf_len = dec.workbuf_len_max_incl();
+
+		// Wuffs v0.4's WebP workbuf_len() leaves out the width*height alpha plane its VP8 decoder needs at the front of the work buffer for a
+		// lossy image with an ALPH chunk (only found later, in decode_frame()), which then fails with "bad workbuf length". Always add it.
+		// (Only when within the cap, so the sum can't wrap; both terms are bounded there.)
+		if ((fmt == wuffs_ldr_format::cWEBP) && (workbuf_len <= WUFFS_LDR_MAX_WORKBUF_BYTES))
+			workbuf_len += (uint64_t)width * height;
+
 		if ((workbuf_len > WUFFS_LDR_MAX_WORKBUF_BYTES) || (workbuf_len > (uint64_t)SIZE_MAX))
 		{
 			error_printf("Failed loading image \"%s\": decoder work buffer too large (%llu bytes)\n", pFilename, (unsigned long long)workbuf_len);
@@ -631,14 +1120,18 @@ namespace basisu
 			return false;
 
 		wuffs_ldr_format fmt;
-		if (strcasecmp(pExt, "png") == 0)
+		if (ascii_strcasecmp(pExt, "png") == 0)
 			fmt = wuffs_ldr_format::cPNG;
-		else if (strcasecmp(pExt, "tga") == 0)
+		else if (ascii_strcasecmp(pExt, "tga") == 0)
 			fmt = wuffs_ldr_format::cTGA;
-		else if ((strcasecmp(pExt, "jpg") == 0) || (strcasecmp(pExt, "jpeg") == 0) || (strcasecmp(pExt, "jfif") == 0))
+		else if ((ascii_strcasecmp(pExt, "jpg") == 0) || (ascii_strcasecmp(pExt, "jpeg") == 0) || (ascii_strcasecmp(pExt, "jfif") == 0))
 			fmt = wuffs_ldr_format::cJPEG;
-		else if (strcasecmp(pExt, "qoi") == 0)
+		else if (ascii_strcasecmp(pExt, "qoi") == 0)
 			fmt = wuffs_ldr_format::cQOI;
+#if BASISU_SUPPORT_WEBP
+		else if (ascii_strcasecmp(pExt, "webp") == 0)
+			fmt = wuffs_ldr_format::cWEBP;
+#endif
 		else
 			return false;
 
@@ -658,127 +1151,53 @@ namespace basisu
 		height = wuffs_base__pixel_config__height(&ic.pixcfg);
 		return true;
 	}
-#endif // BASISU_USE_WUFFS_LDR_LOADER
-		
+
 	bool load_tga(const char* pFilename, image& img)
 	{
-#if BASISU_USE_WUFFS_LDR_LOADER
 		return wuffs_load_ldr_file(pFilename, wuffs_ldr_format::cTGA, img);
-#else
-		int w = 0, h = 0, n_chans = 0;
-		uint8_t* pImage_data = read_tga(pFilename, w, h, n_chans);
-				
-		if ((!pImage_data) || (!w) || (!h) || ((n_chans != 3) && (n_chans != 4)))
-		{
-			error_printf("Failed loading .TGA image \"%s\"!\n", pFilename);
-
-			if (pImage_data)
-				free(pImage_data);
-						
-			return false;
-		}
-
-		if (sizeof(void *) == sizeof(uint32_t))
-		{
-			if (((uint64_t)w * h * n_chans) > MAX_32BIT_ALLOC_SIZE)
-			{
-				error_printf("Image \"%s\" is too large (%ux%u) to process in a 32-bit build!\n", pFilename, w, h);
-
-				if (pImage_data)
-					free(pImage_data);
-
-				return false;
-			}
-		}
-		
-		img.resize(w, h);
-
-		const uint8_t *pSrc = pImage_data;
-		for (int y = 0; y < h; y++)
-		{
-			color_rgba *pDst = &img(0, y);
-
-			for (int x = 0; x < w; x++)
-			{
-				pDst->r = pSrc[0];
-				pDst->g = pSrc[1];
-				pDst->b = pSrc[2];
-				pDst->a = (n_chans == 3) ? 255 : pSrc[3];
-
-				pSrc += n_chans;
-				++pDst;
-			}
-		}
-
-		free(pImage_data);
-
-		return true;
-#endif
 	}
-		
+
 	bool load_qoi(const uint8_t* pBuf, size_t buf_size, image& img)
 	{
-#if BASISU_USE_WUFFS_LDR_LOADER
 		return wuffs_load_ldr(pBuf, buf_size, wuffs_ldr_format::cQOI, img, nullptr);
-#else
-		qoi_desc desc;
-		clear_obj(desc);
-
-		void* p = qoi_decode(pBuf, (size_t)buf_size, &desc, 4);
-		if (!p)
-			return false;
-
-		img.grant_ownership(static_cast<color_rgba*>(p), desc.width, desc.height);
-
-		return true;
-#endif
 	}
 
 	bool load_qoi(const char* pFilename, image& img)
 	{
-#if BASISU_USE_WUFFS_LDR_LOADER
 		return wuffs_load_ldr_file(pFilename, wuffs_ldr_format::cQOI, img);
+	}
+
+	// .WEBP still images (lossless and lossy). With BASISU_SUPPORT_WEBP=0 it always fails.
+	// Wuffs v0.4 rejects animated .WEBP files ("webp: bad chunk order") and lossless .WEBP files in the extended (VP8X) container, e.g. with
+	// ICC/EXIF/XMP metadata ("bad ALPH+VP8L combination" / "bad Huffman code"): a Wuffs bug, not worked around here.
+	bool load_webp(const uint8_t* pBuf, size_t buf_size, image& img, const char* pFilename)
+	{
+#if BASISU_SUPPORT_WEBP
+		return wuffs_load_ldr(pBuf, buf_size, wuffs_ldr_format::cWEBP, img, pFilename);
 #else
-		qoi_desc desc;
-		clear_obj(desc);
+		BASISU_NOTE_UNUSED(pBuf);
+		BASISU_NOTE_UNUSED(buf_size);
+		BASISU_NOTE_UNUSED(img);
+		error_printf("Failed loading .WEBP image \"%s\": WebP support was disabled at build time (BASISU_SUPPORT_WEBP=0)\n", pFilename ? pFilename : "(memory)");
+		return false;
+#endif
+	}
 
-		void* p = qoi_read(pFilename, &desc, 4);
-		if (!p)
-			return false;
-
-		img.grant_ownership(static_cast<color_rgba *>(p), desc.width, desc.height);
-
-		return true;
+	bool load_webp(const char* pFilename, image& img)
+	{
+#if BASISU_SUPPORT_WEBP
+		return wuffs_load_ldr_file(pFilename, wuffs_ldr_format::cWEBP, img);
+#else
+		return load_webp(nullptr, 0, img, pFilename);
 #endif
 	}
 
 	bool load_png(const uint8_t *pBuf, size_t buf_size, image &img, const char *pFilename)
 	{
-		interval_timer tm;
-		tm.start();
-		
 		if (!buf_size)
 			return false;
 
-#if BASISU_USE_WUFFS_LDR_LOADER
-		(void)tm;
 		return wuffs_load_ldr(pBuf, buf_size, wuffs_ldr_format::cPNG, img, pFilename);
-#else
-		uint32_t width = 0, height = 0, num_chans = 0;
-		void* pImage = pv_png::load_png(pBuf, buf_size, 4, width, height, num_chans);
-
-		if (!pImage)
-		{
-			error_printf("pv_png::load_png failed while loading image \"%s\"\n", pFilename);
-			return false;
-		}
-
-		img.grant_ownership(reinterpret_cast<color_rgba*>(pImage), width, height);
-
-		//debug_printf("Total load_png() time: %3.3f secs\n", tm.get_elapsed_secs());
-
-		return true;
-#endif
 	}
 		
 	bool load_png(const char* pFilename, image& img)
@@ -793,49 +1212,17 @@ namespace basisu
 		return load_png(buffer.data(), buffer.size(), img, pFilename);
 	}
 
-	// With the Wuffs loader, Wuffs' accept/reject is final. Known valid JPEGs it rejects (and so we can't load): 16-bit (Pq=1)
-	// quantization tables ("jpeg: unsupported precision"), which libjpeg writes when a quantizer exceeds 255 and jpgd/libjpeg-turbo
-	// decode; also truncated files / files missing the EOI marker, and images over 16384 in either dimension.
+	// Wuffs' accept/reject is final. Known valid JPEGs it rejects (and so we can't load): 16-bit (Pq=1)
+	// quantization tables ("jpeg: unsupported precision"), which libjpeg writes when a quantizer exceeds 255 and libjpeg-turbo
+	// decodes; also truncated files / files missing the EOI marker, and images over 16384 in either dimension.
 	bool load_jpg(const char *pFilename, image& img)
 	{
-#if BASISU_USE_WUFFS_LDR_LOADER
 		return wuffs_load_ldr_file(pFilename, wuffs_ldr_format::cJPEG, img);
-#else
-		int width = 0, height = 0, actual_comps = 0;
-		uint8_t *pImage_data = jpgd::decompress_jpeg_image_from_file(pFilename, &width, &height, &actual_comps, 4, jpgd::jpeg_decoder::cFlagLinearChromaFiltering);
-		if (!pImage_data)
-			return false;
-		
-		img.init(pImage_data, width, height, 4);
-		
-		free(pImage_data);
-
-		return true;
-#endif
 	}
 
 	bool load_jpg(const uint8_t* pBuf, size_t buf_size, image& img)
 	{
-#if BASISU_USE_WUFFS_LDR_LOADER
 		return wuffs_load_ldr(pBuf, buf_size, wuffs_ldr_format::cJPEG, img, nullptr);
-#else
-		if (buf_size > INT_MAX)
-		{
-			assert(0);
-			return false;
-		}
-
-		int width = 0, height = 0, actual_comps = 0;
-		uint8_t* pImage_data = jpgd::decompress_jpeg_image_from_memory(pBuf, (int)buf_size, &width, &height, &actual_comps, 4, jpgd::jpeg_decoder::cFlagLinearChromaFiltering);
-		if (!pImage_data)
-			return false;
-
-		img.init(pImage_data, width, height, 4);
-
-		free(pImage_data);
-
-		return true;
-#endif
 	}
 
 	bool load_image(const char* pFilename, image& img)
@@ -847,14 +1234,16 @@ namespace basisu
 
 		const char *pExt = ext.c_str();
 
-		if (strcasecmp(pExt, "png") == 0)
+		if (ascii_strcasecmp(pExt, "png") == 0)
 			return load_png(pFilename, img);
-		if (strcasecmp(pExt, "tga") == 0)
+		if (ascii_strcasecmp(pExt, "tga") == 0)
 			return load_tga(pFilename, img);
-		if (strcasecmp(pExt, "qoi") == 0)
+		if (ascii_strcasecmp(pExt, "qoi") == 0)
 			return load_qoi(pFilename, img);
-		if ( (strcasecmp(pExt, "jpg") == 0) || (strcasecmp(pExt, "jfif") == 0) || (strcasecmp(pExt, "jpeg") == 0) )
+		if ( (ascii_strcasecmp(pExt, "jpg") == 0) || (ascii_strcasecmp(pExt, "jfif") == 0) || (ascii_strcasecmp(pExt, "jpeg") == 0) )
 			return load_jpg(pFilename, img);
+		if (ascii_strcasecmp(pExt, "webp") == 0)
+			return load_webp(pFilename, img);
 
 		return false;
 	}
@@ -932,7 +1321,8 @@ namespace basisu
 
 			const basist::half_float* pSrc_image_h = static_cast<const basist::half_float *>(pMem);
 
-			img.resize(width, height);
+			if (!img.try_alloc(width, height))
+				return false;
 			for (uint32_t y = 0; y < height; y++)
 			{
 				for (uint32_t x = 0; x < width; x++)
@@ -965,8 +1355,9 @@ namespace basisu
 				return false;
 			}
 
-			img.resize(width, height);
-			memcpy((void *)img.get_ptr(), pMem, width * height * sizeof(float) * 4);
+			if (!img.try_alloc(width, height))
+				return false;
+			memcpy((void *)img.get_ptr(), pMem, (size_t)width * height * sizeof(float) * 4);
 
 			break;
 		}
@@ -974,6 +1365,9 @@ namespace basisu
 		{
 			image ldr_img;
 			if (!load_jpg(static_cast<const uint8_t*>(pMem), mem_size, ldr_img))
+				return false;
+
+			if (!img.try_alloc(ldr_img.get_width(), ldr_img.get_height()))
 				return false;
 
 			convert_ldr_to_hdr_image(img, ldr_img, ldr_srgb_to_linear, linear_nit_multiplier, ldr_black_bias);
@@ -985,6 +1379,9 @@ namespace basisu
 			if (!load_png(static_cast<const uint8_t *>(pMem), mem_size, ldr_img))
 				return false;
 
+			if (!img.try_alloc(ldr_img.get_width(), ldr_img.get_height()))
+				return false;
+
 			convert_ldr_to_hdr_image(img, ldr_img, ldr_srgb_to_linear, linear_nit_multiplier, ldr_black_bias);
 			break;
 		}
@@ -992,6 +1389,21 @@ namespace basisu
 		{
 			image ldr_img;
 			if (!load_qoi(static_cast<const uint8_t*>(pMem), mem_size, ldr_img))
+				return false;
+
+			if (!img.try_alloc(ldr_img.get_width(), ldr_img.get_height()))
+				return false;
+
+			convert_ldr_to_hdr_image(img, ldr_img, ldr_srgb_to_linear, linear_nit_multiplier, ldr_black_bias);
+			break;
+		}
+		case hdr_image_type::cHITWEBPImage:
+		{
+			image ldr_img;
+			if (!load_webp(static_cast<const uint8_t*>(pMem), mem_size, ldr_img))
+				return false;
+
+			if (!img.try_alloc(ldr_img.get_width(), ldr_img.get_height()))
 				return false;
 
 			convert_ldr_to_hdr_image(img, ldr_img, ldr_srgb_to_linear, linear_nit_multiplier, ldr_black_bias);
@@ -1006,8 +1418,15 @@ namespace basisu
 			if (mem_size != expected_size)
 				return false;
 
-			image ldr_img(static_cast<const uint8_t*>(pMem), width, height, 4);
-						
+			image ldr_img;
+			if (!ldr_img.try_alloc(width, height))
+				return false;
+			memcpy((void *)ldr_img.get_ptr(), pMem, (size_t)expected_size);
+
+			// Allocate the destination without aborting; convert_ldr_to_hdr_image()'s resize() is then a no-op.
+			if (!img.try_alloc(width, height))
+				return false;
+
 			convert_ldr_to_hdr_image(img, ldr_img, ldr_srgb_to_linear, linear_nit_multiplier, ldr_black_bias);
 						
 			break;
@@ -1047,9 +1466,37 @@ namespace basisu
 
 		const char* pExt = ext.c_str();
 
-		return ((strcasecmp(pExt, "hdr") == 0) || (strcasecmp(pExt, "exr") == 0));
+		return ((ascii_strcasecmp(pExt, "hdr") == 0) || (ascii_strcasecmp(pExt, "exr") == 0));
 	}
-	
+
+	// Moved from basisu_pack_tool.cpp (now shared with basisu -dds). Reads a .dds file's header and classifies it the way basis_compressor's
+	// DDS loader (read_uncompressed_dds_file()) does: HDR = half or float RGBA (DX10 DXGI 10 / 2, or the legacy D3DFMT_A16B16G16R16F /
+	// A32B32G32R32F FourCCs 113 / 116). Returns false if the file can't be read or isn't a DDS file (then the compressor reports it).
+	bool peek_dds_is_hdr(const char* pFilename, bool& is_hdr)
+	{
+		is_hdr = false;
+		FILE* pFile = fopen_safe(pFilename, "rb");
+		if (!pFile)
+			return false;
+		uint8_t h[148];
+		const size_t n = fread(h, 1, sizeof(h), pFile);
+		fclose(pFile);
+		if ((n < 128) || (memcmp(h, "DDS ", 4) != 0))
+			return false;
+		auto rd = [&](size_t ofs) { return (uint32_t)h[ofs] | ((uint32_t)h[ofs + 1] << 8) | ((uint32_t)h[ofs + 2] << 16) | ((uint32_t)h[ofs + 3] << 24); };
+		const uint32_t pf_flags = rd(80), fourcc = rd(84);
+		if ((pf_flags & 4) && (fourcc == 0x30315844))		// DDPF_FOURCC "DX10"
+		{
+			if (n < 148)
+				return false;
+			const uint32_t dxgi = rd(128);
+			is_hdr = (dxgi == 10) || (dxgi == 2);
+		}
+		else if (pf_flags & 4)
+			is_hdr = (fourcc == 113) || (fourcc == 116);
+		return true;
+	}
+
 	// TODO: move parameters to struct, add a HDR clean flag to eliminate NaN's/Inf's
 	bool load_image_hdr(const char* pFilename, imagef& img, bool ldr_srgb_to_linear, float linear_nit_multiplier, float ldr_black_bias)
 	{
@@ -1060,7 +1507,7 @@ namespace basisu
 
 		const char* pExt = ext.c_str();
 
-		if (strcasecmp(pExt, "hdr") == 0)
+		if (ascii_strcasecmp(pExt, "hdr") == 0)
 		{
 			rgbe_header_info rgbe_info;
 			if (!read_rgbe(pFilename, img, rgbe_info))
@@ -1068,7 +1515,7 @@ namespace basisu
 			return true;
 		}
 					
-		if (strcasecmp(pExt, "exr") == 0)
+		if (ascii_strcasecmp(pExt, "exr") == 0)
 		{
 			int n_chans = 0;
 			if (!read_exr(pFilename, img, n_chans))
@@ -1082,30 +1529,69 @@ namespace basisu
 			if (!load_image(pFilename, ldr_img))
 				return false;
 
+			if (!img.try_alloc(ldr_img.get_width(), ldr_img.get_height()))
+				return false;
+
 			convert_ldr_to_hdr_image(img, ldr_img, ldr_srgb_to_linear, linear_nit_multiplier, ldr_black_bias);
 		}
 
 		return true;
 	}
 			
+#if BASISU_SUPPORT_FPNG
+	static std::atomic<int> g_default_png_writer_mode(static_cast<int>(png_writer_mode::cFPNG_Fast));
+#endif
+
+	void set_default_png_writer_mode(png_writer_mode mode)
+	{
+		if ((mode != png_writer_mode::cFPNG_Fast) && (mode != png_writer_mode::cFPNG_Slower) && (mode != png_writer_mode::cMiniz))
+		{
+			BASISU_ASSERT_CALLER_ERROR();
+			return;
+		}
+#if BASISU_SUPPORT_FPNG
+		g_default_png_writer_mode.store(static_cast<int>(mode), std::memory_order_relaxed);
+#endif
+	}
+
+	png_writer_mode get_default_png_writer_mode()
+	{
+#if BASISU_SUPPORT_FPNG
+		return static_cast<png_writer_mode>(g_default_png_writer_mode.load(std::memory_order_relaxed));
+#else
+		return png_writer_mode::cMiniz;
+#endif
+	}
+
 	bool save_png(const char* pFilename, const image &img, uint32_t image_save_flags, uint32_t grayscale_comp)
 	{
-		if (!img.get_total_pixels())
+		if (!g_library_initialized)
+		{
+			BASISU_ASSERT_CALLER_ERROR();
+			error_printf("save_png: basisu_encoder_init() must be called first!\n");
 			return false;
-				
-		void* pPNG_data = nullptr;
-		size_t PNG_data_size = 0;
+		}
+
+		if (!pFilename || !img.get_total_pixels())
+			return false;
+
+		const uint32_t w = img.get_width();
+		const uint32_t h = img.get_height();
+		uint32_t num_chans = 0;
+		uint8_vec packed_pixels;
+		const void* pPixels = nullptr;
 
 		if (image_save_flags & cImageSaveGrayscale)
 		{
-			uint8_vec g_pixels(img.get_total_pixels());
-			uint8_t* pDst = &g_pixels[0];
+			num_chans = 1;
+			packed_pixels.resize(img.get_total_pixels());
+			uint8_t* pDst = &packed_pixels[0];
 
-			for (uint32_t y = 0; y < img.get_height(); y++)
-				for (uint32_t x = 0; x < img.get_width(); x++)
+			for (uint32_t y = 0; y < h; y++)
+				for (uint32_t x = 0; x < w; x++)
 					*pDst++ = img(x, y)[grayscale_comp];
 
-			pPNG_data = buminiz::tdefl_write_image_to_png_file_in_memory_ex(g_pixels.data(), img.get_width(), img.get_height(), 1, &PNG_data_size, 1, false);
+			pPixels = packed_pixels.data();
 		}
 		else
 		{
@@ -1116,13 +1602,14 @@ namespace basisu
 
 			if (!has_alpha)
 			{
-				uint8_vec rgb_pixels(img.get_total_pixels() * 3);
-				uint8_t* pDst = &rgb_pixels[0];
+				num_chans = 3;
+				packed_pixels.resize(img.get_total_pixels() * 3);
+				uint8_t* pDst = &packed_pixels[0];
 
-				for (uint32_t y = 0; y < img.get_height(); y++)
+				for (uint32_t y = 0; y < h; y++)
 				{
 					const color_rgba* pSrc = &img(0, y);
-					for (uint32_t x = 0; x < img.get_width(); x++)
+					for (uint32_t x = 0; x < w; x++)
 					{
 						pDst[0] = pSrc->r;
 						pDst[1] = pSrc->g;
@@ -1133,14 +1620,39 @@ namespace basisu
 					}
 				}
 
-				pPNG_data = buminiz::tdefl_write_image_to_png_file_in_memory_ex(rgb_pixels.data(), img.get_width(), img.get_height(), 3, &PNG_data_size, 1, false);
+				pPixels = packed_pixels.data();
 			}
 			else
 			{
-				pPNG_data = buminiz::tdefl_write_image_to_png_file_in_memory_ex(img.get_ptr(), img.get_width(), img.get_height(), 4, &PNG_data_size, 1, false);
+				num_chans = 4;
+				pPixels = img.get_ptr();
 			}
 		}
 
+#if BASISU_SUPPORT_FPNG
+		const png_writer_mode mode = get_default_png_writer_mode();
+		if ((mode != png_writer_mode::cMiniz) && (w <= (1u << 24)) && (h <= (1u << 24)) && ((((uint64_t)w * num_chans + 1ULL) * h) <= 0x7FF00000ULL))
+		{
+			fpng2::fpng_encode_params params;
+			if (mode == png_writer_mode::cFPNG_Slower)
+				params.m_flags = fpng2::FPNG_ENCODE_SLOWER;
+
+			std::vector<uint8_t> out_buf;
+			if (!fpng2::fpng_encode_image_to_memory_ex(pPixels, w, h, num_chans, 8, out_buf, params))
+				return false;
+
+			bool status = write_data_to_file(pFilename, out_buf.data(), out_buf.size());
+			if (!status)
+			{
+				error_printf("save_png: Failed writing to filename \"%s\"!\n", pFilename);
+			}
+
+			return status;
+		}
+#endif
+
+		size_t PNG_data_size = 0;
+		void* pPNG_data = buminiz::tdefl_write_image_to_png_file_in_memory_ex(pPixels, w, h, num_chans, &PNG_data_size, 1, false);
 		if (!pPNG_data)
 			return false;
 
@@ -1180,6 +1692,319 @@ namespace basisu
 		return status;
 	}
 		
+	// The supported listing file encodings, for the error messages.
+	static const char* const s_listing_formats = "only ASCII, UTF-8 or UTF-16 (with a single leading byte order mark) listing files are supported (save it as UTF-8)";
+
+	// Checks a listing file's UTF-8 text (raw bytes, or UTF-16 already converted by decode_listing_text(), whose BOM was the file's one BOM).
+	// Returns true with text_ofs just past a UTF-8 BOM (EF BB BF at the very start, absorbed only when absorb_bom; else 0), or false with err_msg
+	// for a UTF-32 BOM, a NUL byte (UTF-16/32 without a BOM), invalid UTF-8 (is_valid_utf8()) or any other U+FEFF (a second or misplaced byte
+	// order mark), naming the line.
+	static bool check_listing_file_text(const uint8_t* pData, size_t size, bool absorb_bom, size_t& text_ofs, std::string& err_msg)
+	{
+		text_ofs = 0;
+		err_msg.clear();
+
+		// UTF-16 BOMs never get here (decode_listing_text() converts UTF-16 first; FF FE 00 00 is UTF-32 LE, not UTF-16).
+		static const struct { uint8_t m_bom[4]; const char* m_pDesc; } s_boms[] =
+		{
+			{ { 0xFF, 0xFE, 0x00, 0x00 }, "UTF-32 LE (byte order mark FF FE 00 00)" },
+			{ { 0x00, 0x00, 0xFE, 0xFF }, "UTF-32 BE (byte order mark 00 00 FE FF)" },
+		};
+		for (const auto& b : s_boms)
+		{
+			if ((size >= 4) && (memcmp(pData, b.m_bom, 4) == 0))
+			{
+				err_msg = string_format("is %s: %s", b.m_pDesc, s_listing_formats);
+				return false;
+			}
+		}
+
+		if ((absorb_bom) && (size >= 3) && (pData[0] == 0xEF) && (pData[1] == 0xBB) && (pData[2] == 0xBF))
+			text_ofs = 3;
+
+		// Line by line, so the error names the line ('\n' is never part of a multi-byte sequence, so this checks the whole text).
+		uint32_t line = 1;
+		for (size_t ofs = text_ofs; ofs < size; line++)
+		{
+			const uint8_t* pEnd = static_cast<const uint8_t*>(memchr(pData + ofs, '\n', size - ofs));
+			const size_t end = pEnd ? (size_t)(pEnd - pData) : size;
+			if (memchr(pData + ofs, 0, end - ofs))
+			{
+				err_msg = string_format("contains NUL bytes (line %u; UTF-16 without a byte order mark, or UTF-32?): %s", line, s_listing_formats);
+				return false;
+			}
+			if (!is_valid_utf8(reinterpret_cast<const char*>(pData + ofs), end - ofs))
+			{
+				err_msg = string_format("isn't valid UTF-8 (line %u): %s", line, s_listing_formats);
+				return false;
+			}
+			// In valid UTF-8, EF BB BF is always U+FEFF.
+			for (size_t i = ofs; (i + 2) < end; i++)
+			{
+				if ((pData[i] == 0xEF) && (pData[i + 1] == 0xBB) && (pData[i + 2] == 0xBF))
+				{
+					err_msg = string_format("has a misplaced byte order mark (U+FEFF) on line %u: %s", line, s_listing_formats);
+					return false;
+				}
+			}
+			ofs = end + 1;
+		}
+		return true;
+	}
+
+	// UTF-16 (no BOM) -> UTF-8 in two passes, so the output can be allocated once, exactly sized: pOut nullptr validates the text and sets
+	// out_size to the UTF-8 byte count (errors are only reported here); otherwise the bytes are written to pOut (out_size of them, from the first pass).
+	static bool utf16_convert(const uint8_t* pData, size_t size, bool big_endian, uint8_t* pOut, size_t& out_size, std::string& err_msg)
+	{
+		err_msg.clear();
+		if (size & 1)
+		{
+			err_msg = string_format("is UTF-16 with an odd number of bytes (truncated?): %s", s_listing_formats);
+			return false;
+		}
+		size_t n = 0;
+		auto put = [&](uint32_t b) { if (pOut) pOut[n] = (uint8_t)b; n++; };
+		uint32_t line = 1;
+		for (size_t i = 0; i < size; i += 2)
+		{
+			uint32_t c = big_endian ? (((uint32_t)pData[i] << 8) | pData[i + 1]) : (pData[i] | ((uint32_t)pData[i + 1] << 8));
+			if ((c >= 0xD800) && (c <= 0xDBFF))
+			{
+				// A high surrogate needs a low surrogate right after it.
+				const uint32_t c2 = ((i + 3) < size) ? (big_endian ? (((uint32_t)pData[i + 2] << 8) | pData[i + 3]) : (pData[i + 2] | ((uint32_t)pData[i + 3] << 8))) : 0;
+				if ((c2 < 0xDC00) || (c2 > 0xDFFF))
+				{
+					err_msg = string_format("isn't valid UTF-16 (line %u: an unpaired high surrogate): %s", line, s_listing_formats);
+					return false;
+				}
+				c = 0x10000 + ((c - 0xD800) << 10) + (c2 - 0xDC00);
+				i += 2;
+			}
+			else if ((c >= 0xDC00) && (c <= 0xDFFF))
+			{
+				err_msg = string_format("isn't valid UTF-16 (line %u: an unpaired low surrogate): %s", line, s_listing_formats);
+				return false;
+			}
+			else if (!c)
+			{
+				err_msg = string_format("contains NUL characters (line %u): %s", line, s_listing_formats);
+				return false;
+			}
+
+			if (c < 0x80)
+				put(c);
+			else if (c < 0x800)
+			{
+				put(0xC0 | (c >> 6));
+				put(0x80 | (c & 0x3F));
+			}
+			else if (c < 0x10000)
+			{
+				put(0xE0 | (c >> 12));
+				put(0x80 | ((c >> 6) & 0x3F));
+				put(0x80 | (c & 0x3F));
+			}
+			else
+			{
+				put(0xF0 | (c >> 18));
+				put(0x80 | ((c >> 12) & 0x3F));
+				put(0x80 | ((c >> 6) & 0x3F));
+				put(0x80 | (c & 0x3F));
+			}
+			if (c == '\n')
+				line++;
+		}
+		BASISU_ASSERT((!pOut) || (n == out_size));
+		out_size = n;
+		return true;
+	}
+
+	bool utf16_to_utf8(const uint8_t* pData, size_t size, bool big_endian, std::string& out, std::string& err_msg)
+	{
+		out.clear();
+		size_t n = 0;
+		if (!utf16_convert(pData, size, big_endian, nullptr, n, err_msg))
+			return false;
+		if (n)
+		{
+			out.resize(n);
+			utf16_convert(pData, size, big_endian, reinterpret_cast<uint8_t*>(&out[0]), n, err_msg);
+		}
+		return true;
+	}
+
+	// A listing file's bytes -> its UTF-8 text without a BOM, [pText, pText + text_size): inside pData for ASCII/UTF-8, or (UTF-16 with a BOM)
+	// in conv, converted into an exactly sized buffer (try_resize(): out of memory is an error, not an abort). No copy of the text otherwise.
+	static bool decode_listing_text(const uint8_t* pData, size_t size, uint8_vec& conv, const uint8_t*& pText, size_t& text_size, std::string& err_msg)
+	{
+		conv.clear();
+		pText = pData;
+		text_size = size;
+		err_msg.clear();
+		if ((!pData) && (size))
+		{
+			err_msg = "can't be read (no data)";
+			return false;
+		}
+
+		// UTF-16 with a byte order mark (FF FE, but not FF FE 00 00: UTF-32 LE; or FE FF): converted to UTF-8, then checked like a UTF-8 file.
+		const bool utf16_le = (size >= 2) && (pData[0] == 0xFF) && (pData[1] == 0xFE) && !((size >= 4) && (!pData[2]) && (!pData[3]));
+		const bool utf16_be = (size >= 2) && (pData[0] == 0xFE) && (pData[1] == 0xFF);
+		if ((utf16_le) || (utf16_be))
+		{
+			size_t n = 0;
+			if (!utf16_convert(pData + 2, size - 2, utf16_be, nullptr, n, err_msg))
+				return false;
+			if (!conv.try_resize(n))
+			{
+				err_msg = "is too large (out of memory)";
+				return false;
+			}
+			if (n)
+				utf16_convert(pData + 2, size - 2, utf16_be, conv.data(), n, err_msg);
+			pText = conv.data();
+			text_size = n;
+		}
+
+		// One BOM only: after a UTF-16 BOM, a U+FEFF (e.g. iconv's FF FE FF FE ... from a UTF-8 file with a BOM) is a misplaced BOM (an error).
+		size_t ofs = 0;
+		if (!check_listing_file_text(pText, text_size, (!utf16_le) && (!utf16_be), ofs, err_msg))
+			return false;
+		if (ofs)
+		{
+			pText += ofs;
+			text_size -= ofs;
+		}
+		return true;
+	}
+
+	bool listing_file_text_to_utf8(const uint8_t* pData, size_t size, std::string& text, std::string& err_msg)
+	{
+		text.clear();
+		uint8_vec conv;
+		const uint8_t* pText = nullptr;
+		size_t text_size = 0;
+		if (!decode_listing_text(pData, size, conv, pText, text_size, err_msg))
+			return false;
+		if (text_size)
+			text.assign(reinterpret_cast<const char*>(pText), text_size);
+		return true;
+	}
+
+	const char* const cReadTextFileOpenError = "can't be opened";
+	const char* const cReadTextFileReadError = "can't be read (read error)";
+
+	bool read_text_file_lines(const char* pFilename, basisu::vector<std::string>& lines, std::string* pError)
+	{
+		lines.clear();
+		if (pError)
+			pError->clear();
+
+		// A stream read to EOF (no fseek()/ftell(): those fail on pipes), capped so @/dev/zero can't take all memory.
+		FILE* pFile = fopen_safe(pFilename, "rb");
+		if (!pFile)
+		{
+			if (pError)
+				*pError = cReadTextFileOpenError;
+			return false;
+		}
+		const size_t cMaxSize = (size_t)256 * 1024 * 1024, cChunk = 64 * 1024;
+		uint8_vec data;
+		for ( ; ; )
+		{
+			const size_t old_size = data.size();
+			if (old_size > cMaxSize)
+			{
+				fclose(pFile);
+				if (pError)
+					*pError = "is larger than 256 MB";
+				return false;
+			}
+			// Geometric growth, capped one chunk past the limit (enough to see that a file is larger), so a large file isn't reallocated once per chunk.
+			if ((old_size + cChunk > data.capacity()) &&
+				(!data.try_reserve(minimum<size_t>(maximum<size_t>(data.capacity() * 2, (size_t)1024 * 1024), cMaxSize + cChunk))))
+			{
+				fclose(pFile);
+				if (pError)
+					*pError = "is too large (out of memory)";
+				return false;
+			}
+			if (!data.try_resize(old_size + cChunk))
+			{
+				fclose(pFile);
+				if (pError)
+					*pError = "is too large (out of memory)";
+				return false;
+			}
+			const size_t n = fread(&data[old_size], 1, cChunk, pFile);
+			data.resize(old_size + n);
+			if (n < cChunk)
+			{
+				const bool read_error = ferror(pFile) != 0;
+				fclose(pFile);
+				if (read_error)
+				{
+					if (pError)
+						*pError = cReadTextFileReadError;
+					return false;
+				}
+				break;
+			}
+		}
+		if (data.size() > cMaxSize)
+		{
+			if (pError)
+				*pError = "is larger than 256 MB";
+			return false;
+		}
+
+		// ASCII, UTF-8 or UTF-16 with a byte order mark, as UTF-8 without a BOM: split straight from the file's bytes, or from the converted
+		// UTF-16 (the file's bytes are freed first).
+		uint8_vec conv;
+		const uint8_t* pText = nullptr;
+		size_t text_size = 0;
+		std::string enc_err;
+		if (!decode_listing_text(data.data(), data.size(), conv, pText, text_size, enc_err))
+		{
+			if (pError)
+				*pError = enc_err;
+			return false;
+		}
+		if (conv.size())
+			data.clear();		// the text is in conv
+
+		// Two passes: count the lines, reserve them (out of memory is an error, not an abort), then add them.
+		auto is_space = [](uint8_t c) { return (c == ' ') || (c == '\t') || (c == '\r') || (c == '\n') || (c == '\v') || (c == '\f'); };
+		for (uint32_t pass = 0; pass < 2; pass++)
+		{
+			size_t num_lines = 0;
+			for (size_t ofs = 0; ofs < text_size; )
+			{
+				const uint8_t* pEnd = static_cast<const uint8_t*>(memchr(pText + ofs, '\n', text_size - ofs));
+				const size_t end = pEnd ? (size_t)(pEnd - pText) : text_size;
+				size_t b0 = ofs, b1 = end;
+				while ((b0 < b1) && is_space(pText[b0]))
+					b0++;
+				while ((b1 > b0) && is_space(pText[b1 - 1]))
+					b1--;
+				if (b1 > b0)
+				{
+					if (pass)
+						lines.push_back(std::string(reinterpret_cast<const char*>(pText + b0), b1 - b0));
+					num_lines++;
+				}
+				ofs = end + 1;
+			}
+			if ((!pass) && (!lines.try_reserve(num_lines)))
+			{
+				if (pError)
+					*pError = "is too large (out of memory)";
+				return false;
+			}
+		}
+		return true;
+	}
+
 	bool read_file_to_vec(const char* pFilename, uint8_vec& data)
 	{
 		FILE* pFile = nullptr;
@@ -1295,34 +2120,80 @@ namespace basisu
 		return fclose(pFile) != EOF;
 	}
 		
-	bool image_resample(const image &src, image &dst, bool srgb,
-		const char *pFilter, float filter_scale, 
-		bool wrapping,
-		uint32_t first_comp, uint32_t num_comps, 
-		float filter_scale_y)
+	// Checks the Resamplers image_resample() just created (it must: a Resampler that failed to initialize has no contributor lists, and
+	// using it crashes). Returns 0 if they're usable. Otherwise deletes them all and returns -1 if the caller should give up (an unknown filter
+	// name, or any failure at a kernel scale >= 1.0), or 1 if it should retry with a kernel scale of 1.0.
+	// Why the retry: a kernel scale (filter_scale, e.g. basisu's -mip_scale) below 1.0 narrows the filter kernel. Narrowed far enough, no
+	// source sample under it gets a non-zero weight, and the Resampler can't build its contributor lists (make_clist() returns NULL and the
+	// status is STATUS_OUT_OF_MEMORY). When halving, the source samples nearest each output pixel are 0.5 texel away, so this happens below a
+	// scale of 0.25 / filter support: box < 0.5, tent < 0.25, kaiser (the default) < ~0.083, lanczos4 < 0.0625. Nothing proper can be produced
+	// with such a kernel; it's a rare, user-chosen setting, so we warn and fall back to the filter's natural size (scale 1.0), which always works.
+	// warn_on_retry false: the caller prints its own warning (it asked for the used scale).
+	static int check_image_resampler_status(Resampler::Status status, const char* pFilter, float filter_scale, float filter_scale_y,
+		uint32_t src_w, uint32_t src_h, uint32_t dst_w, uint32_t dst_h, bool warn_on_retry)
 	{
-		assert((first_comp + num_comps) <= 4);
+		if (status == Resampler::STATUS_OKAY)
+			return 0;
 
-		const int cMaxComps = 4;
-				
+		if (status == Resampler::STATUS_BAD_FILTER_NAME)
+		{
+			error_printf("image_resample: unknown filter \"%s\"\n", pFilter ? pFilter : "(null)");
+			return -1;
+		}
+
+		if ((filter_scale < 1.0f) || ((filter_scale_y >= 0.0f) && (filter_scale_y < 1.0f)))
+		{
+			if (warn_on_retry)
+				fmt_warning_printf("image_resample: filter \"{}\" with kernel scale {} is too narrow to resample {}x{} to {}x{} (no source pixels fall "
+					"under the kernel); retrying with kernel scale 1.0\n", pFilter ? pFilter : BASISU_RESAMPLER_DEFAULT_FILTER,
+					(filter_scale_y >= 0.0f) ? minimum(filter_scale, filter_scale_y) : filter_scale, src_w, src_h, dst_w, dst_h);
+			return 1;
+		}
+
+		error_printf("image_resample: the resampler failed to initialize (status %i)\n", (int)status);
+		return -1;
+	}
+
+	bool image_resample(const image &src, image &dst, bool srgb,
+		const char *pFilter, float filter_scale,
+		bool wrapping,
+		uint32_t first_comp, uint32_t num_comps,
+		float filter_scale_y, float* pUsed_filter_scale,
+		bool use_fast_resampler)
+	{
+		if (pUsed_filter_scale)
+			*pUsed_filter_scale = filter_scale;
+
+		const uint32_t cMaxComps = 4;
+
 		const uint32_t src_w = src.get_width(), src_h = src.get_height();
 		const uint32_t dst_w = dst.get_width(), dst_h = dst.get_height();
-				
+
 		if (maximum(src_w, src_h) > BASISU_RESAMPLER_MAX_DIMENSION)
 		{
-			printf("Image is too large!\n");
+			error_printf("Image is too large!\n");
 			return false;
 		}
 
 		if (!src_w || !src_h || !dst_w || !dst_h)
 			return false;
-				
-		if ((num_comps < 1) || (num_comps > cMaxComps))
+
+		if ((num_comps < 1) || (num_comps > cMaxComps) || (first_comp > cMaxComps) || ((first_comp + num_comps) > cMaxComps))
 			return false;
-				
+
 		if ((minimum(dst_w, dst_h) < 1) || (maximum(dst_w, dst_h) > BASISU_RESAMPLER_MAX_DIMENSION))
 		{
-			printf("Image is too large!\n");
+			error_printf("Image is too large!\n");
+			return false;
+		}
+
+		if (!std::isfinite(filter_scale) || !(filter_scale > 0.0f) || !std::isfinite(filter_scale_y) || (filter_scale_y == 0.0f))
+			return false;
+
+		const char *pEff_filter = pFilter ? pFilter : BASISU_RESAMPLER_DEFAULT_FILTER;
+		if (find_resample_filter(pEff_filter) < 0)
+		{
+			error_printf("image_resample: unknown filter \"%s\"\n", pFilter ? pFilter : "(null)");
 			return false;
 		}
 
@@ -1330,42 +2201,100 @@ namespace basisu
 			(filter_scale == 1.0f) &&
 			((filter_scale_y < 0.0f) || (filter_scale_y == 1.0f)) )
 		{
-			dst = src;
+			if (&src == &dst)
+				return true;
+			if ((first_comp == 0) && (num_comps == 4))
+			{
+				dst = src;
+			}
+			else
+			{
+				for (uint32_t y = 0; y < dst_h; ++y)
+				{
+					const color_rgba *pS = &src(0, y);
+					color_rgba *pD = &dst(0, y);
+					for (uint32_t x = 0; x < dst_w; ++x)
+						for (uint32_t c = 0; c < num_comps; ++c)
+							pD[x][first_comp + c] = pS[x][first_comp + c];
+				}
+			}
 			return true;
 		}
 
-		float srgb_to_linear_table[256];
-		if (srgb)
+		if (&src == &dst)
 		{
-			for (int i = 0; i < 256; ++i)
-				srgb_to_linear_table[i] = srgb_to_linear((float)i * (1.0f/255.0f));
+			image src_copy(src);
+			return image_resample(src_copy, dst, srgb, pFilter, filter_scale, wrapping, first_comp, num_comps, filter_scale_y, pUsed_filter_scale, use_fast_resampler);
 		}
 
-		const int LINEAR_TO_SRGB_TABLE_SIZE = 8192;
-		uint8_t linear_to_srgb_table[LINEAR_TO_SRGB_TABLE_SIZE];
+		ensure_resample_luts_initialized();
+		const int LINEAR_TO_SRGB_TABLE_SIZE = RESAMPLE_LINEAR_TO_SRGB_TABLE_SIZE;
+		const float* const srgb_to_linear_table = g_resample_srgb_to_linear_table;
+		const float* const u8_to_linear_table = g_resample_u8_to_linear_table;
+		const uint8_t* const linear_to_srgb_table = g_resample_linear_to_srgb_table;
 
-		if (srgb)
+		const float eff_scale_y = (filter_scale_y >= 0.0f) ? filter_scale_y : filter_scale;
+
+		static_assert(sizeof(color_rgba) == 4, "color_rgba must be 4 bytes");
+
+		// Fast pure-2D packed-RGBA SIMD resampler (100% bit-exact to classic scalar Resampler below).
+		if (use_fast_resampler && (first_comp == 0) && ((num_comps == 3) || (num_comps == 4)))
 		{
-			for (int i = 0; i < LINEAR_TO_SRGB_TABLE_SIZE; ++i)
-				linear_to_srgb_table[i] = (uint8_t)clamp<int>((int)(255.0f * linear_to_srgb((float)i * (1.0f / (LINEAR_TO_SRGB_TABLE_SIZE - 1))) + .5f), 0, 255);
+			const Resampler::Status st = fast_resample_rgba8(
+				(const uint8_t *)&src(0, 0), src_w, src_h, src.get_pitch(),
+				(uint8_t *)&dst(0, 0), dst_w, dst_h, dst.get_pitch(),
+				srgb, pEff_filter, filter_scale, eff_scale_y,
+				wrapping ? Resampler::BOUNDARY_WRAP : Resampler::BOUNDARY_CLAMP,
+				num_comps,
+				srgb_to_linear_table, u8_to_linear_table,
+				linear_to_srgb_table, LINEAR_TO_SRGB_TABLE_SIZE);
+
+			const int check = check_image_resampler_status(st, pFilter, filter_scale, filter_scale_y, src_w, src_h, dst_w, dst_h, !pUsed_filter_scale);
+			if (check == 0)
+				return true;
+			if (check < 0)
+				return false;
+			if (pUsed_filter_scale)
+				*pUsed_filter_scale = 1.0f;
+			return image_resample(src, dst, srgb, pFilter, 1.0f, wrapping, first_comp, num_comps, (filter_scale_y >= 0.0f) ? 1.0f : filter_scale_y, nullptr, use_fast_resampler);
 		}
 
+		// Classic scalar Resampler path (permanent oracle, and used for non-RGBA channel slices or when use_fast_resampler == false).
 		std::vector<float> samples[cMaxComps];
-		Resampler *resamplers[cMaxComps];
-		
-		resamplers[0] = new Resampler(src_w, src_h, dst_w, dst_h,
-			wrapping ? Resampler::BOUNDARY_WRAP : Resampler::BOUNDARY_CLAMP, 0.0f, 1.0f,
-			pFilter, nullptr, nullptr, 
-			filter_scale, (filter_scale_y >= 0.0f) ? filter_scale_y : filter_scale, 0, 0);
-		samples[0].resize(src_w);
+		std::unique_ptr<Resampler> resamplers[cMaxComps];
 
-		for (uint32_t i = 1; i < num_comps; ++i)
+		resamplers[0].reset(new Resampler(src_w, src_h, dst_w, dst_h,
+			wrapping ? Resampler::BOUNDARY_WRAP : Resampler::BOUNDARY_CLAMP, 0.0f, 1.0f,
+			pEff_filter, nullptr, nullptr, 
+			filter_scale, eff_scale_y, 0, 0));
+
+		Resampler::Status status = resamplers[0]->status();
+		if (status == Resampler::STATUS_OKAY)
 		{
-			resamplers[i] = new Resampler(src_w, src_h, dst_w, dst_h,
-				wrapping ? Resampler::BOUNDARY_WRAP : Resampler::BOUNDARY_CLAMP, 0.0f, 1.0f,
-				pFilter, resamplers[0]->get_clist_x(), resamplers[0]->get_clist_y(), 
-				filter_scale, (filter_scale_y >= 0.0f) ? filter_scale_y : filter_scale, 0, 0);
-			samples[i].resize(src_w);
+			samples[0].resize(src_w);
+			for (uint32_t i = 1; i < num_comps; ++i)
+			{
+				resamplers[i].reset(new Resampler(src_w, src_h, dst_w, dst_h,
+					wrapping ? Resampler::BOUNDARY_WRAP : Resampler::BOUNDARY_CLAMP, 0.0f, 1.0f,
+					pEff_filter, resamplers[0]->get_clist_x(), resamplers[0]->get_clist_y(),
+					filter_scale, eff_scale_y, 0, 0));
+				if (resamplers[i]->status() != Resampler::STATUS_OKAY)
+				{
+					status = resamplers[i]->status();
+					break;
+				}
+				samples[i].resize(src_w);
+			}
+		}
+
+		const int check = check_image_resampler_status(status, pFilter, filter_scale, filter_scale_y, src_w, src_h, dst_w, dst_h, !pUsed_filter_scale);
+		if (check < 0)
+			return false;
+		if (check > 0)
+		{
+			if (pUsed_filter_scale)
+				*pUsed_filter_scale = 1.0f;
+			return image_resample(src, dst, srgb, pFilter, 1.0f, wrapping, first_comp, num_comps, (filter_scale_y >= 0.0f) ? 1.0f : filter_scale_y, nullptr, use_fast_resampler);
 		}
 
 		uint32_t dst_y = 0;
@@ -1383,7 +2312,7 @@ namespace basisu
 					const uint32_t v = (*pSrc)[comp_index];
 
 					if (!srgb || (comp_index == 3))
-						samples[c][x] = v * (1.0f / 255.0f);
+						samples[c][x] = u8_to_linear_table[v];
 					else
 						samples[c][x] = srgb_to_linear_table[v];
 				}
@@ -1394,11 +2323,7 @@ namespace basisu
 			for (uint32_t c = 0; c < num_comps; ++c)
 			{
 				if (!resamplers[c]->put_line(&samples[c][0]))
-				{
-					for (uint32_t i = 0; i < num_comps; i++)
-						delete resamplers[i];
 					return false;
-				}
 			}
 
 			// Now retrieve any output lines
@@ -1441,62 +2366,135 @@ namespace basisu
 			}
 		}
 
-		for (uint32_t i = 0; i < num_comps; ++i)
-			delete resamplers[i];
-
 		return true;
 	}
 
 	bool image_resample(const imagef& src, imagef& dst, 
 		const char* pFilter, float filter_scale,
 		bool wrapping,
-		uint32_t first_comp, uint32_t num_comps)
+		uint32_t first_comp, uint32_t num_comps, float* pUsed_filter_scale,
+		bool use_fast_resampler)
 	{
-		assert((first_comp + num_comps) <= 4);
+		if (pUsed_filter_scale)
+			*pUsed_filter_scale = filter_scale;
 
-		const int cMaxComps = 4;
+		const uint32_t cMaxComps = 4;
 
 		const uint32_t src_w = src.get_width(), src_h = src.get_height();
 		const uint32_t dst_w = dst.get_width(), dst_h = dst.get_height();
 
 		if (maximum(src_w, src_h) > BASISU_RESAMPLER_MAX_DIMENSION)
 		{
-			printf("Image is too large!\n");
+			error_printf("Image is too large!\n");
 			return false;
 		}
 
 		if (!src_w || !src_h || !dst_w || !dst_h)
 			return false;
 
-		if ((num_comps < 1) || (num_comps > cMaxComps))
+		if ((num_comps < 1) || (num_comps > cMaxComps) || (first_comp > cMaxComps) || ((first_comp + num_comps) > cMaxComps))
 			return false;
 
 		if ((minimum(dst_w, dst_h) < 1) || (maximum(dst_w, dst_h) > BASISU_RESAMPLER_MAX_DIMENSION))
 		{
-			printf("Image is too large!\n");
+			error_printf("Image is too large!\n");
+			return false;
+		}
+
+		if (!std::isfinite(filter_scale) || !(filter_scale > 0.0f))
+			return false;
+
+		const char *pEff_filter = pFilter ? pFilter : BASISU_RESAMPLER_DEFAULT_FILTER;
+		if (find_resample_filter(pEff_filter) < 0)
+		{
+			error_printf("image_resample: unknown filter \"%s\"\n", pFilter ? pFilter : "(null)");
 			return false;
 		}
 
 		if ((src_w == dst_w) && (src_h == dst_h) && (filter_scale == 1.0f))
 		{
-			dst = src;
+			if (&src == &dst)
+				return true;
+			if ((first_comp == 0) && (num_comps == 4))
+			{
+				dst = src;
+			}
+			else
+			{
+				for (uint32_t y = 0; y < dst_h; ++y)
+				{
+					const vec4F *pS = &src(0, y);
+					vec4F *pD = &dst(0, y);
+					for (uint32_t x = 0; x < dst_w; ++x)
+						for (uint32_t c = 0; c < num_comps; ++c)
+							pD[x][first_comp + c] = pS[x][first_comp + c];
+				}
+			}
 			return true;
 		}
 
-		std::vector<float> samples[cMaxComps];
-		Resampler* resamplers[cMaxComps];
-
-		resamplers[0] = new Resampler(src_w, src_h, dst_w, dst_h,
-			wrapping ? Resampler::BOUNDARY_WRAP : Resampler::BOUNDARY_CLAMP, 1.0f, 0.0f, // no clamping
-			pFilter, nullptr, nullptr, filter_scale, filter_scale, 0, 0);
-		samples[0].resize(src_w);
-
-		for (uint32_t i = 1; i < num_comps; ++i)
+		if (&src == &dst)
 		{
-			resamplers[i] = new Resampler(src_w, src_h, dst_w, dst_h,
-				wrapping ? Resampler::BOUNDARY_WRAP : Resampler::BOUNDARY_CLAMP, 1.0f, 0.0f, // no clamping
-				pFilter, resamplers[0]->get_clist_x(), resamplers[0]->get_clist_y(), filter_scale, filter_scale, 0, 0);
-			samples[i].resize(src_w);
+			imagef src_copy(src);
+			return image_resample(src_copy, dst, pFilter, filter_scale, wrapping, first_comp, num_comps, pUsed_filter_scale, use_fast_resampler);
+		}
+
+		static_assert(sizeof(vec4F) == 4 * sizeof(float), "vec4F must be 4 contiguous floats");
+
+		// Fast pure-2D packed-RGBA float4 SIMD resampler (100% bit-exact to classic scalar Resampler below).
+		if (use_fast_resampler && (first_comp == 0) && ((num_comps == 3) || (num_comps == 4)))
+		{
+			const Resampler::Status st = fast_resample_rgba_f32(
+				&src(0, 0)[0], src_w, src_h, src.get_pitch(),
+				&dst(0, 0)[0], dst_w, dst_h, dst.get_pitch(),
+				pEff_filter, filter_scale, filter_scale,
+				wrapping ? Resampler::BOUNDARY_WRAP : Resampler::BOUNDARY_CLAMP,
+				num_comps);
+
+			const int check = check_image_resampler_status(st, pFilter, filter_scale, -1.0f, src_w, src_h, dst_w, dst_h, !pUsed_filter_scale);
+			if (check == 0)
+				return true;
+			if (check < 0)
+				return false;
+			if (pUsed_filter_scale)
+				*pUsed_filter_scale = 1.0f;
+			return image_resample(src, dst, pFilter, 1.0f, wrapping, first_comp, num_comps, nullptr, use_fast_resampler);
+		}
+
+		// Classic scalar Resampler path (permanent oracle, and used for non-RGBA channel slices or when use_fast_resampler == false).
+		std::vector<float> samples[cMaxComps];
+		std::unique_ptr<Resampler> resamplers[cMaxComps];
+
+		resamplers[0].reset(new Resampler(src_w, src_h, dst_w, dst_h,
+			wrapping ? Resampler::BOUNDARY_WRAP : Resampler::BOUNDARY_CLAMP, 1.0f, 0.0f, // no clamping
+			pEff_filter, nullptr, nullptr, filter_scale, filter_scale, 0, 0));
+
+		Resampler::Status status = resamplers[0]->status();
+		if (status == Resampler::STATUS_OKAY)
+		{
+			samples[0].resize(src_w);
+			for (uint32_t i = 1; i < num_comps; ++i)
+			{
+				resamplers[i].reset(new Resampler(src_w, src_h, dst_w, dst_h,
+					wrapping ? Resampler::BOUNDARY_WRAP : Resampler::BOUNDARY_CLAMP, 1.0f, 0.0f, // no clamping
+					pEff_filter, resamplers[0]->get_clist_x(), resamplers[0]->get_clist_y(), filter_scale, filter_scale, 0, 0));
+				if (resamplers[i]->status() != Resampler::STATUS_OKAY)
+				{
+					status = resamplers[i]->status();
+					break;
+				}
+				samples[i].resize(src_w);
+			}
+		}
+
+		const int check = check_image_resampler_status(status, pFilter, filter_scale, -1.0f, src_w, src_h, dst_w, dst_h, !pUsed_filter_scale);
+		if (check < 0)
+			return false;
+		if (check > 0)
+		{
+			if (pUsed_filter_scale)
+				*pUsed_filter_scale = 1.0f;
+			return image_resample(src, dst, pFilter, 1.0f, wrapping, first_comp, num_comps, nullptr, use_fast_resampler);
 		}
 
 		uint32_t dst_y = 0;
@@ -1522,11 +2520,7 @@ namespace basisu
 			for (uint32_t c = 0; c < num_comps; ++c)
 			{
 				if (!resamplers[c]->put_line(&samples[c][0]))
-				{
-					for (uint32_t i = 0; i < num_comps; i++)
-						delete resamplers[i];
 					return false;
-				}
 			}
 
 			// Now retrieve any output lines
@@ -1555,9 +2549,6 @@ namespace basisu
 				++dst_y;
 			}
 		}
-
-		for (uint32_t i = 0; i < num_comps; ++i)
-			delete resamplers[i];
 
 		return true;
 	}
@@ -1936,7 +2927,7 @@ namespace basisu
 		return (uint32_t)(m_total_bits - start_bits);
 	}
 
-	bool huffman_test(int rand_seed)
+	bool huffman_test(int rand_seed, uint32_t num_iters)
 	{
 		histogram h(19);
 
@@ -1950,6 +2941,7 @@ namespace basisu
 		huffman_encoding_table etab;
 		etab.init(h, 16);
 		
+		for (uint32_t q = 0; q < 1024; q++)
 		{
 			bitwise_coder c;
 			c.init(1024);
@@ -1984,20 +2976,54 @@ namespace basisu
 			}
 		}
 
+		// Exhaustive single-symbol incomplete prefix-tree test across code sizes 1..16
+		static const uint32_t s_single_sizes[] = { 1, 2, 16, 256 };
+		for (uint32_t total_syms : s_single_sizes)
+		{
+			uint8_vec code_sizes(total_syms);
+			const uint32_t sym = total_syms - 1;
+			for (uint32_t code_size = 1; code_size <= cHuffmanMaxSupportedCodeSize; code_size++)
+			{
+				code_sizes[sym] = static_cast<uint8_t>(code_size);
+				basist::huffman_decoding_table dtab;
+				if (!dtab.init(total_syms, code_sizes.data()) || ((dtab.get_tree().size() & 1U) != 0))
+				{
+					assert(0);
+					printf("Failure 6 (single-sym init)\n");
+					return false;
+				}
+				const uint32_t code_mask = (1U << code_size) - 1U;
+				for (uint32_t pat = 0; pat < 65536U; pat++)
+				{
+					uint8_t buf[4] = { static_cast<uint8_t>(pat & 0xFFU), static_cast<uint8_t>((pat >> 8) & 0xFFU), 0, 0 };
+					basist::bitwise_decoder dec;
+					dec.init(buf, sizeof(buf));
+					const uint32_t decoded = dec.decode_huffman(dtab);
+					const uint32_t expected = ((pat & code_mask) == 0U) ? sym : 0U;
+					if (decoded != expected)
+					{
+						assert(0);
+						printf("Failure 6 (single-sym decode)\n");
+						return false;
+					}
+				}
+			}
+		}
+
 		basisu::rand r;
 		r.seed(rand_seed);
 
-		for (int iter = 0; iter < 500000; iter++)
+		for (uint32_t iter = 0; iter < num_iters; iter++)
 		{
-			printf("%u\n", iter);
-
 			uint32_t max_sym = r.irand(0, 8193);
 			uint32_t num_codes = r.irand(1, 10000);
 			uint_vec syms(num_codes);
 
+			const bool all_gaussian = r.iprob(25);
+
 			for (uint32_t i = 0; i < num_codes; i++)
 			{
-				if (r.bit())
+				if ((!all_gaussian) && (r.bit()))
 					syms[i] = r.irand(0, max_sym);
 				else
 				{
@@ -2219,7 +3245,7 @@ namespace basisu
 					{
 						float fa = ca[first_chan + c], fb = cb[first_chan + c];
 
-						if ((fabs(fa) > basist::MAX_HALF_FLOAT) || (fabs(fb) > basist::MAX_HALF_FLOAT))
+						if ((fabsf(fa) > basist::MAX_HALF_FLOAT) || (fabsf(fb) > basist::MAX_HALF_FLOAT))
 							m_hf_mag_overflow = true;
 
 						if ((fa < 0.0f) || (fb < 0.0f))
@@ -2228,12 +3254,12 @@ namespace basisu
 						if (std::isinf(fa) || std::isinf(fb) || std::isnan(fa) || std::isnan(fb))
 							m_any_abnormal = true;
 												
-						const double delta = fabs(fa - fb);
+						const double delta = fabsf(fa - fb);
 						max_e = basisu::maximum<double>(max_e, delta);
 
 						if (log)
 						{
-							double log2_delta = log2f(basisu::maximum(0.0f, fa) + 1.0f) - log2f(basisu::maximum(0.0f, fb) + 1.0f);
+							double log2_delta = basisu::det_log2f(basisu::maximum(0.0f, fa) + 1.0f) - basisu::det_log2f(basisu::maximum(0.0f, fb) + 1.0f);
 
 							sum += fabs(log2_delta);
 							sum_sqr += log2_delta * log2_delta;
@@ -2251,7 +3277,7 @@ namespace basisu
 					{
 						float fa = ca[c], fb = cb[c];
 
-						if ((fabs(fa) > basist::MAX_HALF_FLOAT) || (fabs(fb) > basist::MAX_HALF_FLOAT))
+						if ((fabsf(fa) > basist::MAX_HALF_FLOAT) || (fabsf(fb) > basist::MAX_HALF_FLOAT))
 							m_hf_mag_overflow = true;
 
 						if ((fa < 0.0f) || (fb < 0.0f))
@@ -2324,7 +3350,7 @@ namespace basisu
 					if ((ca[i] < 0.0f) || (cb[i] < 0.0f))
 						m_has_neg = true;
 					
-					if ((fabs(ca[i]) > basist::MAX_HALF_FLOAT) || (fabs(cb[i]) > basist::MAX_HALF_FLOAT))
+					if ((fabsf(ca[i]) > basist::MAX_HALF_FLOAT) || (fabsf(cb[i]) > basist::MAX_HALF_FLOAT))
 						m_hf_mag_overflow = true;
 
 					if (std::isnan(ca[i]) || std::isnan(cb[i]) || std::isinf(ca[i]) || std::isinf(cb[i]))
@@ -2394,7 +3420,7 @@ namespace basisu
 					if ((ca[i] < 0.0f) || (cb[i] < 0.0f))
 						m_has_neg = true;
 
-					if ((fabs(ca[i]) > basist::MAX_HALF_FLOAT) || (fabs(cb[i]) > basist::MAX_HALF_FLOAT))
+					if ((fabsf(ca[i]) > basist::MAX_HALF_FLOAT) || (fabsf(cb[i]) > basist::MAX_HALF_FLOAT))
 						m_hf_mag_overflow = true;
 
 					if (std::isnan(ca[i]) || std::isnan(cb[i]) || std::isinf(ca[i]) || std::isinf(cb[i]))
@@ -2834,7 +3860,8 @@ namespace basisu
 
 		while (size >= sizeof(uint32_t))
 		{
-			*(uint32_t *)pDst = r.urand32();
+			const uint32_t v = r.urand32(); // materialized for byte-wise memcpy store below
+			memcpy(pDst, &v, sizeof(uint32_t)); // memcpy avoids misaligned uint32_t* store UB under -fsanitize=alignment when pBuf is not 4-byte aligned
 			pDst += sizeof(uint32_t);
 			size -= sizeof(uint32_t);
 		}
@@ -2846,6 +3873,10 @@ namespace basisu
 		}
 	}
 
+	// WARNING (determinism): Do NOT call from codec/encoder output paths. Uses STL <random>
+	// distributions (std::uniform_real_distribution, std::bernoulli_distribution, std::generate_canonical,
+	// and std::random_device when seed == 0), which produce different outputs across libstdc++, libc++,
+	// and MSVC STL. Use basisu::rand for deterministic sampling.
 	std::vector<float> bounded_samples(
 		size_t num_samples,
 		float half_span,
@@ -2996,614 +4027,11 @@ namespace basisu
 		return out;
 	}
 
-	job_pool::job_pool(uint32_t num_threads) : 
-		m_num_active_jobs(0)
-	{
-		m_kill_flag.store(false);
-		m_num_active_workers.store(0);
-
-		assert(num_threads >= 1U);
-
-		debug_printf("job_pool::job_pool: %u total threads\n", num_threads);
-
-		if (num_threads > 1)
-		{
-			m_threads.resize(num_threads - 1);
-
-			for (int i = 0; i < ((int)num_threads - 1); i++)
-			   m_threads[i] = std::thread([this, i] { job_thread(i); });
-		}
-	}
-
-	job_pool::~job_pool()
-	{
-		debug_printf("job_pool::~job_pool\n");
-		
-		// Notify all workers that they need to die right now.
-		{
-			std::lock_guard<std::mutex> lk(m_mutex);
-			m_kill_flag.store(true);
-		}
-		
-		m_has_work.notify_all();
-
-#ifdef __EMSCRIPTEN__
-		// Without this wait the join()'s aren't reliable, and I have no idea why. WASM threading in the browser is sometimes mysterious.
-		const uint32_t max_iterations = 90;
-
-		uint32_t iteration_index = 0;
-		for ( ; ; )
-		{
-			if (m_num_active_workers.load() <= 0)
-				break;
-			std::this_thread::sleep_for(std::chrono::milliseconds(50));
-
-			if (++iteration_index > max_iterations)
-			{
-				debug_printf("job_pool::~job_pool: wait timed out!\n");
-				break;
-			}
-		}
-		
-		// At this point all worker threads should be exiting or exited.
-		// We could call detach(), but this seems to just call join() anyway.
-#endif
-
-		// Wait for all worker threads to exit.
-		for (uint32_t i = 0; i < m_threads.size(); i++)
-			m_threads[i].join();
-
-		debug_printf("job_pool::~job_pool: joined OK\n");
-	}
-				
-	void job_pool::add_job(const std::function<void()>& job)
-	{
-		std::unique_lock<std::mutex> lock(m_mutex);
-
-		m_queue.emplace_back(job);
-
-		const size_t queue_size = m_queue.size();
-
-		lock.unlock();
-
-		if (queue_size > 1)
-			m_has_work.notify_one();
-	}
-
-	void job_pool::add_job(std::function<void()>&& job)
-	{
-		std::unique_lock<std::mutex> lock(m_mutex);
-
-		m_queue.emplace_back(std::move(job));
-						
-		const size_t queue_size = m_queue.size();
-
-		lock.unlock();
-
-		if (queue_size > 1)
-		{
-			m_has_work.notify_one();
-		}
-	}
-
-	void job_pool::wait_for_all()
-	{
-		std::unique_lock<std::mutex> lock(m_mutex);
-
-		// Drain the job queue on the calling thread.
-		while (!m_queue.empty())
-		{
-			std::function<void()> job(m_queue.back());
-			m_queue.pop_back();
-
-			lock.unlock();
-
-			job();
-
-			lock.lock();
-		}
-
-		// The queue is empty, now wait for all active jobs to finish up.
-#ifndef __EMSCRIPTEN__
-		m_no_more_jobs.wait(lock, [this]{ return !m_num_active_jobs; } );
-#else
-		// Avoid infinite blocking
-		for (; ; )
-		{
-			if (m_no_more_jobs.wait_for(lock, std::chrono::milliseconds(50), [this] { return !m_num_active_jobs; }))
-			{
-				break;
-			}
-		}
-#endif
-	}
-
-	void job_pool::job_thread(uint32_t index)
-	{
-		BASISU_NOTE_UNUSED(index);
-		//debug_printf("job_pool::job_thread: starting %u\n", index);
-
-		m_num_active_workers.fetch_add(1);
-		
-		while (!m_kill_flag)
-		{
-			std::unique_lock<std::mutex> lock(m_mutex);
-
-			// Wait for any jobs to be issued.
-#if 0
-			m_has_work.wait(lock, [this] { return m_kill_flag || m_queue.size(); } );
-#else
-			// For more safety vs. buggy RTL's. Worse case we stall for a second vs. locking up forever if something goes wrong.
-			m_has_work.wait_for(lock, std::chrono::milliseconds(1000), [this] {
-				return m_kill_flag || !m_queue.empty();
-				});
-#endif
-
-			// Check to see if we're supposed to exit.
-			if (m_kill_flag)
-				break;
-
-			if (m_queue.empty())
-				continue;
-
-			// Get the job and execute it.
-			std::function<void()> job(m_queue.back());
-			m_queue.pop_back();
-
-			++m_num_active_jobs;
-
-			lock.unlock();
-
-			job();
-
-			lock.lock();
-
-			--m_num_active_jobs;
-
-			// Now check if there are no more jobs remaining. 
-			const bool all_done = m_queue.empty() && !m_num_active_jobs;
-			
-			lock.unlock();
-
-			if (all_done)
-				m_no_more_jobs.notify_all();
-		}
-
-		m_num_active_workers.fetch_add(-1);
-
-		//debug_printf("job_pool::job_thread: exiting\n");
-	}
-
-	// .TGA image loading
-	#pragma pack(push)
-	#pragma pack(1)
-	struct tga_header
-	{
-		uint8_t			m_id_len;
-		uint8_t			m_cmap;
-		uint8_t			m_type;
-		packed_uint<2>	m_cmap_first;
-		packed_uint<2> m_cmap_len;
-		uint8_t			m_cmap_bpp;
-		packed_uint<2> m_x_org;
-		packed_uint<2> m_y_org;
-		packed_uint<2> m_width;
-		packed_uint<2> m_height;
-		uint8_t			m_depth;
-		uint8_t			m_desc;
-	};
-	#pragma pack(pop)
-
-	const uint32_t MAX_TGA_IMAGE_SIZE = 16384;
-
-	enum tga_image_type
-	{
-		cITPalettized = 1,
-		cITRGB = 2,
-		cITGrayscale = 3
-	};
-
-	uint8_t *read_tga(const uint8_t *pBuf, uint32_t buf_size, int &width, int &height, int &n_chans)
-	{
-		width = 0;
-		height = 0;
-		n_chans = 0;
-
-		if (buf_size <= sizeof(tga_header))
-			return nullptr;
-
-		const tga_header &hdr = *reinterpret_cast<const tga_header *>(pBuf);
-
-		if ((!hdr.m_width) || (!hdr.m_height) || (hdr.m_width > MAX_TGA_IMAGE_SIZE) || (hdr.m_height > MAX_TGA_IMAGE_SIZE))
-			return nullptr;
-
-		if (hdr.m_desc >> 6)
-			return nullptr;
-
-		// Simple validation
-		if ((hdr.m_cmap != 0) && (hdr.m_cmap != 1))
-			return nullptr;
-		
-		if (hdr.m_cmap)
-		{
-			if ((hdr.m_cmap_bpp == 0) || (hdr.m_cmap_bpp > 32))
-				return nullptr;
-
-			// Nobody implements CMapFirst correctly, so we're not supporting it. Never seen it used, either.
-			if (hdr.m_cmap_first != 0)
-				return nullptr;
-		}
-
-		const bool x_flipped = (hdr.m_desc & 0x10) != 0;
-		const bool y_flipped = (hdr.m_desc & 0x20) == 0;
-
-		bool rle_flag = false;
-		int file_image_type = hdr.m_type;
-		if (file_image_type > 8)
-		{
-			file_image_type -= 8;
-			rle_flag = true;
-		}
-
-		const tga_image_type image_type = static_cast<tga_image_type>(file_image_type);
-
-		switch (file_image_type)
-		{
-		case cITRGB:
-			if (hdr.m_depth == 8)
-				return nullptr;
-			break;
-		case cITPalettized:
-			if ((hdr.m_depth != 8) || (hdr.m_cmap != 1) || (hdr.m_cmap_len == 0))
-				return nullptr;
-			break;
-		case cITGrayscale:
-			if ((hdr.m_cmap != 0) || (hdr.m_cmap_len != 0))
-				return nullptr;
-			if ((hdr.m_depth != 8) && (hdr.m_depth != 16))
-				return nullptr;
-			break;
-		default:
-			return nullptr;
-		}
-
-		uint32_t tga_bytes_per_pixel = 0;
-
-		switch (hdr.m_depth)
-		{
-		case 32:
-			tga_bytes_per_pixel = 4;
-			n_chans = 4;
-			break;
-		case 24:
-			tga_bytes_per_pixel = 3;
-			n_chans = 3;
-			break;
-		case 16:
-		case 15:
-			tga_bytes_per_pixel = 2;
-			// For compatibility with stb_image_write.h
-			n_chans = ((file_image_type == cITGrayscale) && (hdr.m_depth == 16)) ? 4 : 3;
-			break;
-		case 8:
-			tga_bytes_per_pixel = 1;
-			// For palettized RGBA support, which both FreeImage and stb_image support.
-			n_chans = ((file_image_type == cITPalettized) && (hdr.m_cmap_bpp == 32)) ? 4 : 3;
-			break;
-		default:
-			return nullptr;
-		}
-
-		//const uint32_t bytes_per_line = hdr.m_width * tga_bytes_per_pixel;
-
-		const uint8_t *pSrc = pBuf + sizeof(tga_header);
-		uint32_t bytes_remaining = buf_size - sizeof(tga_header);
-
-		if (hdr.m_id_len)
-		{
-			if (bytes_remaining < hdr.m_id_len)
-				return nullptr;
-			pSrc += hdr.m_id_len;
-			bytes_remaining += hdr.m_id_len;
-		}
-
-		color_rgba pal[256];
-		for (uint32_t i = 0; i < 256; i++)
-			pal[i].set(0, 0, 0, 255);
-
-		if ((hdr.m_cmap) && (hdr.m_cmap_len))
-		{
-			if (image_type == cITPalettized)
-			{
-				// Note I cannot find any files using 32bpp palettes in the wild (never seen any in ~30 years).
-				if ( ((hdr.m_cmap_bpp != 32) && (hdr.m_cmap_bpp != 24) && (hdr.m_cmap_bpp != 15) && (hdr.m_cmap_bpp != 16)) || (hdr.m_cmap_len > 256) )
-					return nullptr;
-
-				if (hdr.m_cmap_bpp == 32)
-				{
-					const uint32_t pal_size = hdr.m_cmap_len * 4;
-					if (bytes_remaining < pal_size)
-						return nullptr;
-
-					for (uint32_t i = 0; i < hdr.m_cmap_len; i++)
-					{
-						pal[i].r = pSrc[i * 4 + 2];
-						pal[i].g = pSrc[i * 4 + 1];
-						pal[i].b = pSrc[i * 4 + 0];
-						pal[i].a = pSrc[i * 4 + 3];
-					}
-
-					bytes_remaining -= pal_size;
-					pSrc += pal_size;
-				}
-				else if (hdr.m_cmap_bpp == 24)
-				{
-					const uint32_t pal_size = hdr.m_cmap_len * 3;
-					if (bytes_remaining < pal_size)
-						return nullptr;
-
-					for (uint32_t i = 0; i < hdr.m_cmap_len; i++)
-					{
-						pal[i].r = pSrc[i * 3 + 2];
-						pal[i].g = pSrc[i * 3 + 1];
-						pal[i].b = pSrc[i * 3 + 0];
-						pal[i].a = 255;
-					}
-
-					bytes_remaining -= pal_size;
-					pSrc += pal_size;
-				}
-				else
-				{
-					const uint32_t pal_size = hdr.m_cmap_len * 2;
-					if (bytes_remaining < pal_size)
-						return nullptr;
-
-					for (uint32_t i = 0; i < hdr.m_cmap_len; i++)
-					{
-						const uint32_t v = pSrc[i * 2 + 0] | (pSrc[i * 2 + 1] << 8);
-
-						pal[i].r = (((v >> 10) & 31) * 255 + 15) / 31;
-						pal[i].g = (((v >> 5) & 31) * 255 + 15) / 31;
-						pal[i].b = ((v & 31) * 255 + 15) / 31;
-						pal[i].a = 255;
-					}
-
-					bytes_remaining -= pal_size;
-					pSrc += pal_size;
-				}
-			}
-			else
-			{
-				const uint32_t bytes_to_skip = (hdr.m_cmap_bpp >> 3) * hdr.m_cmap_len;
-				if (bytes_remaining < bytes_to_skip)
-					return nullptr;
-				pSrc += bytes_to_skip;
-				bytes_remaining += bytes_to_skip;
-			}
-		}
-		
-		width = hdr.m_width;
-		height = hdr.m_height;
-
-		const uint32_t source_pitch = width * tga_bytes_per_pixel;
-		const uint32_t dest_pitch = width * n_chans;
-		
-		uint8_t *pImage = (uint8_t *)malloc(dest_pitch * height);
-		if (!pImage)
-			return nullptr;
-
-		std::vector<uint8_t> input_line_buf;
-		if (rle_flag)
-			input_line_buf.resize(source_pitch);
-
-		int run_type = 0, run_remaining = 0;
-		uint8_t run_pixel[4];
-		memset(run_pixel, 0, sizeof(run_pixel));
-
-		for (int y = 0; y < height; y++)
-		{
-			const uint8_t *pLine_data;
-
-			if (rle_flag)
-			{
-				int pixels_remaining = width;
-				uint8_t *pDst = &input_line_buf[0];
-
-				do 
-				{
-					if (!run_remaining)
-					{
-						if (bytes_remaining < 1)
-						{
-							free(pImage);
-							return nullptr;
-						}
-
-						int v = *pSrc++;
-						bytes_remaining--;
-
-						run_type = v & 0x80;
-						run_remaining = (v & 0x7F) + 1;
-
-						if (run_type)
-						{
-							if (bytes_remaining < tga_bytes_per_pixel)
-							{
-								free(pImage);
-								return nullptr;
-							}
-
-							memcpy(run_pixel, pSrc, tga_bytes_per_pixel);
-							pSrc += tga_bytes_per_pixel;
-							bytes_remaining -= tga_bytes_per_pixel;
-						}
-					}
-
-					const uint32_t n = basisu::minimum<uint32_t>(pixels_remaining, run_remaining);
-					pixels_remaining -= n;
-					run_remaining -= n;
-
-					if (run_type)
-					{
-						for (uint32_t i = 0; i < n; i++)
-							for (uint32_t j = 0; j < tga_bytes_per_pixel; j++)
-								*pDst++ = run_pixel[j];
-					}
-					else
-					{
-						const uint32_t bytes_wanted = n * tga_bytes_per_pixel;
-
-						if (bytes_remaining < bytes_wanted)
-						{
-							free(pImage);
-							return nullptr;
-						}
-
-						memcpy(pDst, pSrc, bytes_wanted);
-						pDst += bytes_wanted;
-
-						pSrc += bytes_wanted;
-						bytes_remaining -= bytes_wanted;
-					}
-
-				} while (pixels_remaining);
-
-				assert((pDst - &input_line_buf[0]) == (int)(width * tga_bytes_per_pixel));
-
-				pLine_data = &input_line_buf[0];
-			}
-			else
-			{
-				if (bytes_remaining < source_pitch)
-				{
-					free(pImage);
-					return nullptr;
-				}
-
-				pLine_data = pSrc;
-				bytes_remaining -= source_pitch;
-				pSrc += source_pitch;
-			}
-
-			// Convert to 24bpp RGB or 32bpp RGBA.
-			uint8_t *pDst = pImage + (y_flipped ? (height - 1 - y) : y) * dest_pitch + (x_flipped ? (width - 1) * n_chans : 0);
-			const int dst_stride = x_flipped ? -((int)n_chans) : n_chans;
-
-			switch (hdr.m_depth)
-			{
-			case 32:
-				assert(tga_bytes_per_pixel == 4 && n_chans == 4);
-				for (int i = 0; i < width; i++, pLine_data += 4, pDst += dst_stride)
-				{
-					pDst[0] = pLine_data[2];
-					pDst[1] = pLine_data[1];
-					pDst[2] = pLine_data[0];
-					pDst[3] = pLine_data[3];
-				}
-				break;
-			case 24:
-				assert(tga_bytes_per_pixel == 3 && n_chans == 3);
-				for (int i = 0; i < width; i++, pLine_data += 3, pDst += dst_stride)
-				{
-					pDst[0] = pLine_data[2];
-					pDst[1] = pLine_data[1];
-					pDst[2] = pLine_data[0];
-				}
-				break;
-			case 16:
-			case 15:
-				if (image_type == cITRGB)
-				{
-					assert(tga_bytes_per_pixel == 2 && n_chans == 3);
-					for (int i = 0; i < width; i++, pLine_data += 2, pDst += dst_stride)
-					{
-						const uint32_t v = pLine_data[0] | (pLine_data[1] << 8);
-						pDst[0] = (((v >> 10) & 31) * 255 + 15) / 31;
-						pDst[1] = (((v >> 5) & 31) * 255 + 15) / 31;
-						pDst[2] = ((v & 31) * 255 + 15) / 31;
-					}
-				}
-				else
-				{
-					assert(image_type == cITGrayscale && tga_bytes_per_pixel == 2 && n_chans == 4);
-					for (int i = 0; i < width; i++, pLine_data += 2, pDst += dst_stride)
-					{
-						pDst[0] = pLine_data[0];
-						pDst[1] = pLine_data[0];
-						pDst[2] = pLine_data[0];
-						pDst[3] = pLine_data[1];
-					}
-				}
-				break;
-			case 8:
-				assert(tga_bytes_per_pixel == 1);
-				if (image_type == cITPalettized)
-				{
-					if (hdr.m_cmap_bpp == 32)
-					{
-						assert(n_chans == 4);
-						for (int i = 0; i < width; i++, pLine_data++, pDst += dst_stride)
-						{
-							const uint32_t c = *pLine_data;
-							pDst[0] = pal[c].r;
-							pDst[1] = pal[c].g;
-							pDst[2] = pal[c].b;
-							pDst[3] = pal[c].a;
-						}
-					}
-					else
-					{
-						assert(n_chans == 3);
-						for (int i = 0; i < width; i++, pLine_data++, pDst += dst_stride)
-						{
-							const uint32_t c = *pLine_data;
-							pDst[0] = pal[c].r;
-							pDst[1] = pal[c].g;
-							pDst[2] = pal[c].b;
-						}
-					}
-				}
-				else
-				{
-					assert(n_chans == 3);
-					for (int i = 0; i < width; i++, pLine_data++, pDst += dst_stride)
-					{
-						const uint8_t c = *pLine_data;
-						pDst[0] = c;
-						pDst[1] = c;
-						pDst[2] = c;
-					}
-				}
-				break;
-			default:
-				assert(0);
-				break;
-			}
-		} // y
-
-		return pImage;
-	}
-
-	uint8_t *read_tga(const char *pFilename, int &width, int &height, int &n_chans)
-	{
-		width = height = n_chans = 0;
-
-		uint8_vec filedata;
-		if (!read_file_to_vec(pFilename, filedata))
-			return nullptr;
-
-		if (!filedata.size() || (filedata.size() > UINT32_MAX))
-			return nullptr;
-		
-		return read_tga(&filedata[0], (uint32_t)filedata.size(), width, height, n_chans);
-	}
-
 	static inline void hdr_convert(const color_rgba& rgbe, vec4F& c)
 	{
 		if (rgbe[3] != 0)
 		{
-			float scale = ldexp(1.0f, rgbe[3] - 128 - 8);
+			float scale = ldexpf(1.0f, rgbe[3] - 128 - 8);
 			c.set((float)rgbe[0] * scale, (float)rgbe[1] * scale, (float)rgbe[2] * scale, 1.0f);
 		}
 		else
@@ -3621,15 +4049,799 @@ namespace basisu
 
 		if (str_len >= phrase_len)
 		{
-#ifdef _MSC_VER
-			if (_strnicmp(pPhrase, str.c_str(), phrase_len) == 0)
-#else
-			if (strncasecmp(pPhrase, str.c_str(), phrase_len) == 0)
-#endif
+			if (ascii_strncasecmp(pPhrase, str.c_str(), phrase_len) == 0)
 				return true;
 		}
 
 		return false;
+	}
+
+	std::string format_float_c_locale(double v, bool g_format, int precision)
+	{
+		std::string s;
+		if (precision < 0)
+			s = g_format ? string_format("%g", v) : string_format("%f", v);
+		else
+			s = g_format ? string_format("%.*g", precision, v) : string_format("%.*f", precision, v);
+
+		normalize_float_decimal_point_c_locale(s);
+		return s;
+	}
+
+	std::string format_float_c_locale(double v, bool g_format)
+	{
+		return format_float_c_locale(v, g_format, -1);
+	}
+
+	// Strict RFC 3629 / Unicode "well-formed UTF-8" (Table 3-7) check. Safe on any bytes: never reads past len, no asserts.
+	// 0x00 is accepted as U+0000 (a valid 1-byte code point): callers that pass the bytes on as a C string must check for embedded NULs themselves.
+	// nullptr with len 0 is the empty string (valid), nullptr with len > 0 is invalid.
+	bool is_valid_utf8(const char* pStr, size_t len)
+	{
+		if (!len)
+			return true;
+		if (!pStr)
+			return false;
+
+		const uint8_t* p = reinterpret_cast<const uint8_t*>(pStr);
+		size_t i = 0;
+		while (i < len)
+		{
+			const uint32_t c = p[i];
+			if (c < 0x80)
+			{
+				i++;
+				continue;
+			}
+
+			// n = continuation bytes; [lo, hi] = the allowed range of the first continuation byte (the others are always 80-BF).
+			size_t n;
+			uint32_t lo = 0x80, hi = 0xBF;
+			if (c < 0xC2)
+				return false;		// 80-BF: stray continuation byte, C0-C1: overlong 2-byte lead
+			else if (c < 0xE0)
+				n = 1;
+			else if (c < 0xF0)
+			{
+				n = 2;
+				if (c == 0xE0)
+					lo = 0xA0;		// E0 80-9F: overlong
+				else if (c == 0xED)
+					hi = 0x9F;		// ED A0-BF: UTF-16 surrogates U+D800-DFFF
+			}
+			else if (c < 0xF5)
+			{
+				n = 3;
+				if (c == 0xF0)
+					lo = 0x90;		// F0 80-8F: overlong
+				else if (c == 0xF4)
+					hi = 0x8F;		// F4 90-BF: above U+10FFFF
+			}
+			else
+				return false;		// F5-FF: above U+10FFFF or never valid
+
+			// i < len, so len - i - 1 can't underflow.
+			if ((len - i - 1) < n)
+				return false;		// truncated at the end of the buffer
+
+			const uint32_t c1 = p[i + 1];
+			if ((c1 < lo) || (c1 > hi))
+				return false;
+
+			for (size_t k = 2; k <= n; k++)
+				if ((p[i + k] & 0xC0) != 0x80)
+					return false;
+
+			i += n + 1;
+		}
+
+		return true;
+	}
+
+#ifdef _WIN32
+	// UTF-8 name -> UTF-16 for the W APIs (the tools assume the UTF-8 manifest on Windows). False for an empty name, an embedded NUL or invalid
+	// UTF-8 (MB_ERR_INVALID_CHARS): fail open.
+	static bool utf8_to_wide_path(const std::string& s, std::wstring& w)
+	{
+		w.clear();
+		if ((s.empty()) || (s.size() > (size_t)INT32_MAX) || (s.find('\0') != std::string::npos))
+			return false;
+		const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), (int)s.size(), nullptr, 0);
+		if (n <= 0)
+			return false;
+		w.resize((size_t)n);
+		return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), (int)s.size(), &w[0], n) == n;
+	}
+
+	// GetFullPathNameW() (absolute, '/' -> '\', "." and ".." resolved lexically). False on failure.
+	static bool get_full_path_wide(const std::string& filename, std::wstring& full)
+	{
+		std::wstring w;
+		if (!utf8_to_wide_path(filename, w))
+			return false;
+		const DWORD n = GetFullPathNameW(w.c_str(), 0, nullptr, nullptr);
+		if (!n)
+			return false;
+		full.assign((size_t)n, L'\0');
+		const DWORD m = GetFullPathNameW(w.c_str(), n, &full[0], nullptr);
+		if ((!m) || (m >= n))
+			return false;
+		full.resize(m);
+		return true;
+	}
+
+	// UTF-16 -> UTF-8; empty on failure.
+	static std::string wide_to_narrow(const std::wstring& w)
+	{
+		if (w.empty())
+			return std::string();
+		const int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+		if (n <= 0)
+			return std::string();
+		std::string s((size_t)n, ' ');
+		if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, w.c_str(), (int)w.size(), &s[0], n, nullptr, nullptr) != n)
+			return std::string();
+		return s;
+	}
+#endif
+
+	bool get_file_id(const std::string& filename, file_id& id)
+	{
+		id.m_dev = 0;
+		id.m_index = 0;
+		id.m_index_hi = 0;
+
+#ifdef _WIN32
+		std::wstring w;
+		if (!utf8_to_wide_path(filename, w))
+			return false;
+
+		// No access rights requested (metadata only), every share mode, directories too.
+		HANDLE h = CreateFileW(w.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+		if (h == INVALID_HANDLE_VALUE)
+			return false;
+
+		bool ok = false;
+#if defined(_WIN32_WINNT) && (_WIN32_WINNT >= 0x0602)
+		FILE_ID_INFO fid;
+		if (GetFileInformationByHandleEx(h, FileIdInfo, &fid, sizeof(fid)))
+		{
+			static_assert(sizeof(fid.FileId.Identifier) == 16, "FILE_ID_128");
+			id.m_dev = fid.VolumeSerialNumber;
+			memcpy(&id.m_index, &fid.FileId.Identifier[0], 8);
+			memcpy(&id.m_index_hi, &fid.FileId.Identifier[8], 8);
+			ok = !id.is_zero();		// an all-zero 128-bit ID: try the 64-bit index below
+		}
+#endif
+		if (!ok)
+		{
+			BY_HANDLE_FILE_INFORMATION info;
+			if (GetFileInformationByHandle(h, &info))
+			{
+				id.m_dev = info.dwVolumeSerialNumber;
+				id.m_index = ((uint64_t)info.nFileIndexHigh << 32) | info.nFileIndexLow;
+				id.m_index_hi = 0;
+				ok = true;
+			}
+		}
+
+		CloseHandle(h);
+#else
+		if ((filename.empty()) || (filename.find('\0') != std::string::npos))
+			return false;
+
+		struct stat st;
+		if (stat(filename.c_str(), &st) != 0)
+			return false;
+
+		id.m_dev = (uint64_t)st.st_dev;
+		id.m_index = (uint64_t)st.st_ino;
+		const bool ok = true;
+#endif
+		// Some file systems and runtimes (FUSE, network redirectors, some WASI hosts) report 0 for every file: that's no ID, not one shared ID.
+		return ok && (!id.is_zero());
+	}
+
+#ifndef _WIN32
+	// Lexical normalization of an absolute '/' path: no empty or "." components, ".." removes the previous one (none above the root).
+	static std::string normalize_path_lexically(const std::string& path)
+	{
+		basisu::vector<std::string> parts;
+		size_t i = 0;
+		while (i <= path.size())
+		{
+			size_t j = path.find('/', i);
+			if (j == std::string::npos)
+				j = path.size();
+			const std::string part(path, i, j - i);
+			if (part == "..")
+			{
+				if (parts.size())
+					parts.pop_back();
+			}
+			else if ((part.size()) && (part != "."))
+				parts.push_back(part);
+			i = j + 1;
+		}
+		std::string res;
+		for (uint32_t k = 0; k < parts.size(); k++)
+			res += "/" + parts[k];
+		return res.size() ? res : std::string("/");
+	}
+#endif
+
+	std::string get_full_path(const std::string& filename)
+	{
+#ifdef _WIN32
+		std::wstring full;
+		return get_full_path_wide(filename, full) ? wide_to_narrow(full) : std::string();
+#elif defined(__wasi__)
+		(void)filename;
+		return std::string();
+#else
+		if ((filename.empty()) || (filename.find('\0') != std::string::npos))
+			return std::string();
+		char r[PATH_MAX + 1];
+		return realpath(filename.c_str(), r) ? std::string(r) : std::string();
+#endif
+	}
+
+	std::string get_path_key(const std::string& filename)
+	{
+#ifdef _WIN32
+		std::wstring full;
+		if (!get_full_path_wide(filename, full))
+			return std::string();
+
+		// Case folded like the file system compares names (NTFS upcases).
+		const int len = LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, full.c_str(), (int)full.size(), nullptr, 0, nullptr, nullptr, 0);
+		if (len <= 0)
+			return std::string();
+		std::wstring folded((size_t)len, L'\0');
+		if (LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, full.c_str(), (int)full.size(), &folded[0], len, nullptr, nullptr, 0) != len)
+			return std::string();
+		return wide_to_narrow(folded);
+#else
+		if ((filename.empty()) || (filename.find('\0') != std::string::npos))
+			return std::string();
+
+#ifndef __wasi__
+		char r[PATH_MAX + 1];
+		if (realpath(filename.c_str(), r))
+			return std::string(r);
+
+		// Not there (yet): the real path of its directory + the name.
+		std::string dir, name;
+		const size_t slash = filename.find_last_of('/');
+		if (slash == std::string::npos)
+		{
+			dir = ".";
+			name = filename;
+		}
+		else
+		{
+			dir = slash ? filename.substr(0, slash) : std::string("/");
+			name = filename.substr(slash + 1);
+		}
+		if ((name.size()) && (name != ".") && (name != "..") && (realpath(dir.c_str(), r)))
+		{
+			const std::string d(r);
+			return ((d.size()) && (d.back() == '/')) ? (d + name) : (d + "/" + name);
+		}
+#endif
+
+		// Lexical: getcwd() + the name (symlinks in it aren't resolved).
+		if (filename[0] == '/')
+			return normalize_path_lexically(filename);
+		char cwd[4096];
+		if (!getcwd(cwd, sizeof(cwd)))
+			return std::string();
+		return normalize_path_lexically(std::string(cwd) + "/" + filename);
+#endif
+	}
+
+	bool is_same_file(const std::string& a, const std::string& b)
+	{
+		file_id id_a, id_b;
+		const bool have_a = get_file_id(a, id_a), have_b = get_file_id(b, id_b);
+		if ((have_a) && (have_b))
+			return id_a == id_b;
+		if ((have_a) || (have_b))
+			return false;		// one exists, the other doesn't
+		const std::string key_a(get_path_key(a));
+		return (key_a.size()) && (key_a == get_path_key(b));
+	}
+
+	size_t file_registry::string_hasher::operator()(const std::string& s) const
+	{
+		uint64_t h = 0xCBF29CE484222325ull;
+		for (size_t i = 0; i < s.size(); i++)
+			h = (h ^ (uint8_t)s[i]) * 0x100000001B3ull;
+		return (size_t)h;
+	}
+
+	void file_registry::add_entry(const std::string& key, const file_id* pId, int owner)
+	{
+		if ((pId) && (pId->is_zero()))
+			pId = nullptr;		// an all-zero ID is no ID
+		if (pId)
+		{
+			// The file exists now: its ID decides from here on. A key-only entry for it is switched to the ID with its first owner.
+			int id_owner = owner;
+			if (key.size())
+			{
+				const auto it = m_keys_no_id.find(key);
+				if (it != m_keys_no_id.end())
+				{
+					id_owner = it->second;
+					m_keys_no_id.erase(key);
+				}
+			}
+			m_ids.insert(*pId, id_owner);		// keeps an existing owner
+		}
+		else if (key.size())
+			m_keys_no_id.insert(key, owner);
+	}
+
+	int file_registry::find_entry(const std::string& key, const file_id* pId) const
+	{
+		if ((pId) && (!pId->is_zero()))
+		{
+			const auto it = m_ids.find(*pId);
+			if (it != m_ids.end())
+				return it->second;
+		}
+		if (key.size())
+		{
+			const auto it = m_keys_no_id.find(key);
+			if (it != m_keys_no_id.end())
+				return it->second;
+		}
+		return -1;
+	}
+
+	void file_registry::add(const std::string& filename, int owner)
+	{
+		file_id id;
+		const bool have_id = get_file_id(filename, id);
+		add_entry(get_path_key(filename), have_id ? &id : nullptr, owner);
+	}
+
+	void file_registry::add(const basisu::vector<std::string>& filenames)
+	{
+		for (uint32_t i = 0; i < filenames.size(); i++)
+			add(filenames[i], (int)i);
+	}
+
+	int file_registry::find(const std::string& filename) const
+	{
+		file_id id;
+		const bool have_id = get_file_id(filename, id);
+		if (have_id)
+		{
+			const int owner = find_entry(std::string(), &id);
+			if (owner >= 0)
+				return owner;
+		}
+		// The path key only matters for entries that had no ID (e.g. a file registered before it existed).
+		return find_entry(get_path_key(filename), nullptr);
+	}
+
+	bool check_output_not_input(const std::string& out_filename, const file_registry& inputs, const basisu::vector<std::string>& in_filenames, std::string* pMsg)
+	{
+		const int index = inputs.find(out_filename);
+		if (index < 0)
+			return true;
+		if ((uint32_t)index >= in_filenames.size())
+		{
+			BASISU_ASSERT_CALLER_ERROR();	// inputs wasn't built from in_filenames
+			return true;					// fail open
+		}
+		const std::string msg(string_format("Output file \"%s\" is the input file \"%s\": not overwriting an input (choose another output name)",
+			out_filename.c_str(), in_filenames[index].c_str()));
+		if (pMsg)
+			*pMsg = msg;
+		else
+			error_printf("%s\n", msg.c_str());
+		return false;
+	}
+
+	bool check_output_path_dir(const std::string& output_path)
+	{
+		const path_status st = get_path_status(output_path);
+		if ((st != path_status::cMissing) && (st != path_status::cNotDirectory))
+			return true;
+		error_printf("-output_path \"%s\" isn't an existing directory\n", output_path.c_str());
+		return false;
+	}
+
+	// Strict number parsing. Explicit character sets: the "C" locale's isspace() set and '0'-'9' (isspace()/isdigit() on a negative char is UB,
+	// and an assert in MSVC Debug builds).
+	static inline bool numparse_is_space(char c) { return (c == ' ') || (c == '\t') || (c == '\n') || (c == '\v') || (c == '\f') || (c == '\r'); }
+	static inline bool numparse_is_digit(char c) { return (c >= '0') && (c <= '9'); }
+
+	double parse_double_c_locale(const char* pStr, const char** ppEnd)
+	{
+		if (!pStr)
+		{
+			if (ppEnd)
+				*ppEnd = nullptr;
+			return 0.0;
+		}
+
+		// Scan the ASCII "C" decimal float prefix upfront so all platforms (fast-path _strtod_l/strtod_l and fallback)
+		// agree identically on grammar, whitespace, and rejecting inf/nan/hex floats.
+		const char* p = pStr;
+		while (numparse_is_space(*p))
+			p++;
+		const char* const pTokStart = p;
+		if ((*p == '+') || (*p == '-'))
+			p++;
+		uint32_t num_digits = 0;
+		for (; numparse_is_digit(*p); p++)
+			num_digits++;
+		const char* pDot = nullptr;
+		if (*p == '.')
+		{
+			pDot = p;
+			for (p++; numparse_is_digit(*p); p++)
+				num_digits++;
+		}
+		if (!num_digits)
+		{
+			if (ppEnd)
+				*ppEnd = pStr;
+			return 0.0;
+		}
+		if ((*p == 'e') || (*p == 'E'))
+		{
+			const char* pExp = p + 1;
+			if ((*pExp == '+') || (*pExp == '-'))
+				pExp++;
+			if (numparse_is_digit(*pExp))
+			{
+				while (numparse_is_digit(*pExp))
+					pExp++;
+				p = pExp;
+			}
+		}
+
+		const size_t tok_len = (size_t)(p - pTokStart);
+		char stack_buf[128];
+		std::string heap_buf;
+		const char* pNum = pTokStart;
+		if (*p != '\0')
+		{
+			if (tok_len < sizeof(stack_buf))
+			{
+				memcpy(stack_buf, pTokStart, tok_len);
+				stack_buf[tok_len] = '\0';
+				pNum = stack_buf;
+			}
+			else
+			{
+				heap_buf.assign(pTokStart, tok_len);
+				pNum = heap_buf.c_str();
+			}
+		}
+
+#if defined(_MSC_VER)
+		struct c_locale_holder
+		{
+			_locale_t m_loc;
+			c_locale_holder() : m_loc(_create_locale(LC_ALL, "C")) {}
+			~c_locale_holder() { if (m_loc) { _free_locale(m_loc); m_loc = nullptr; } }
+		};
+		static c_locale_holder s_c_locale;
+		if (s_c_locale.m_loc)
+		{
+			char* pEnd = nullptr;
+			const double v = _strtod_l(pNum, &pEnd, s_c_locale.m_loc);
+			if (ppEnd)
+				*ppEnd = (pEnd && (*pEnd == '\0') && (pEnd != pNum)) ? p : pStr;
+			return v;
+		}
+#elif (defined(__GLIBC__) && defined(_GNU_SOURCE)) || defined(__APPLE__) || defined(__FreeBSD__) || (defined(__ANDROID__) && defined(__ANDROID_API__) && (__ANDROID_API__ >= 26))
+		struct c_locale_holder
+		{
+			locale_t m_loc;
+			c_locale_holder() : m_loc(newlocale(LC_ALL_MASK, "C", (locale_t)0)) {}
+			~c_locale_holder() { if (m_loc) { freelocale(m_loc); m_loc = (locale_t)0; } }
+		};
+		static c_locale_holder s_c_locale;
+		if (s_c_locale.m_loc)
+		{
+			char* pEnd = nullptr;
+			const double v = strtod_l(pNum, &pEnd, s_c_locale.m_loc);
+			if (ppEnd)
+				*ppEnd = (pEnd && (*pEnd == '\0') && (pEnd != pNum)) ? p : pStr;
+			return v;
+		}
+#endif
+
+		// Portable fallback (e.g. WASI/Emscripten/MinGW/musl, or if newlocale/_create_locale failed):
+		// Rewrite '.' to the active locale's decimal_point if different, and parse the validated decimal token with strtod().
+		const struct lconv* pL = localeconv();
+		const char* pDP = (pL && pL->decimal_point && pL->decimal_point[0]) ? pL->decimal_point : ".";
+		std::string buf;
+		if (pDot && ((pDP[0] != '.') || (pDP[1] != '\0')))
+		{
+			buf.reserve(tok_len + 8);
+			buf.append(pTokStart, (size_t)(pDot - pTokStart));
+			buf.append(pDP);
+			buf.append(pDot + 1, (size_t)(p - (pDot + 1)));
+			pNum = buf.c_str();
+		}
+
+		char* pBufEnd = nullptr;
+		const double v = strtod(pNum, &pBufEnd);
+		if (ppEnd)
+			*ppEnd = (pBufEnd && (*pBufEnd == '\0') && (pBufEnd != pNum)) ? p : pStr;
+		return v;
+	}
+
+	// [ws*] [+|-] digit+ (base 10, or 16 with an optional 0x/0X) and nothing else, as a sign and a magnitude in a checked uint64 accumulator.
+	static bool numparse_magnitude(const char* p, uint32_t base, bool& neg, uint64_t& mag)
+	{
+		neg = false;
+		mag = 0;
+		while (numparse_is_space(*p))
+			p++;
+		if ((*p == '+') || (*p == '-'))
+			neg = (*p++ == '-');
+		if ((base == 16) && (p[0] == '0') && ((p[1] == 'x') || (p[1] == 'X')))
+			p += 2;
+		if (!*p)
+			return false;
+		for ( ; *p; p++)
+		{
+			uint32_t d;
+			if (numparse_is_digit(*p))
+				d = (uint32_t)(*p - '0');
+			else if ((base == 16) && (*p >= 'a') && (*p <= 'f'))
+				d = (uint32_t)(*p - 'a') + 10;
+			else if ((base == 16) && (*p >= 'A') && (*p <= 'F'))
+				d = (uint32_t)(*p - 'A') + 10;
+			else
+				return false;
+			if (mag > (UINT64_MAX - d) / base)
+				return false;		// overflow
+			mag = mag * base + d;
+		}
+		return true;
+	}
+
+	bool parse_int_strict(const char* pStr, int64_t lo, int64_t hi, int64_t& val)
+	{
+		if ((!pStr) || (lo > hi))
+		{
+			BASISU_ASSERT_CALLER_ERROR();
+			return false;
+		}
+		bool neg;
+		uint64_t mag;
+		if (!numparse_magnitude(pStr, 10, neg, mag))
+			return false;
+		const uint64_t cMaxNeg = (uint64_t)INT64_MAX + 1;
+		if (mag > (neg ? cMaxNeg : (uint64_t)INT64_MAX))
+			return false;
+		const int64_t v = !neg ? (int64_t)mag : ((mag == cMaxNeg) ? INT64_MIN : -(int64_t)mag);
+		if ((v < lo) || (v > hi))
+			return false;
+		val = v;
+		return true;
+	}
+
+	bool parse_uint_strict(const char* pStr, uint64_t lo, uint64_t hi, uint64_t& val, uint32_t base)
+	{
+		if ((!pStr) || (lo > hi) || ((base != 10) && (base != 16)))
+		{
+			BASISU_ASSERT_CALLER_ERROR();
+			return false;
+		}
+		bool neg;
+		uint64_t mag;
+		if ((!numparse_magnitude(pStr, base, neg, mag)) || (neg) || (mag < lo) || (mag > hi))
+			return false;
+		val = mag;
+		return true;
+	}
+
+	bool parse_float_strict(const char* pStr, double lo, double hi, double& val)
+	{
+		if ((!pStr) || (!(lo <= hi)))
+		{
+			BASISU_ASSERT_CALLER_ERROR();
+			return false;
+		}
+		// The grammar first, so parse_double_c_locale() never sees hex floats, inf, nan or a locale's other forms.
+		const char* p = pStr;
+		while (numparse_is_space(*p))
+			p++;
+		if ((*p == '+') || (*p == '-'))
+			p++;
+		uint32_t num_digits = 0;
+		for ( ; numparse_is_digit(*p); p++)
+			num_digits++;
+		if (*p == '.')
+			for (p++; numparse_is_digit(*p); p++)
+				num_digits++;
+		if (!num_digits)
+			return false;
+		if ((*p == 'e') || (*p == 'E'))
+		{
+			p++;
+			if ((*p == '+') || (*p == '-'))
+				p++;
+			if (!numparse_is_digit(*p))
+				return false;
+			while (numparse_is_digit(*p))
+				p++;
+		}
+		if (*p)
+			return false;
+
+		// No errno check: whether an underflow sets ERANGE differs between C libraries; the rounded result doesn't.
+		const char* pEnd = nullptr;
+		const double v = parse_double_c_locale(pStr, &pEnd);
+		if ((pEnd == pStr) || (*pEnd != '\0') || (!std::isfinite(v)) || (!((v >= lo) && (v <= hi))))
+			return false;
+		val = v;
+		return true;
+	}
+
+	bool parse_opt_int(const char* pOpt, const char* pStr, int lo, int hi, int& val, std::string& err)
+	{
+		if ((!pOpt) || (!pStr) || (lo > hi))
+		{
+			BASISU_ASSERT_CALLER_ERROR();
+			err = "internal error: bad number parse request";
+			return false;
+		}
+		int64_t v;
+		if (parse_int_strict(pStr, lo, hi, v))
+		{
+			val = (int)v;
+			return true;
+		}
+		err = ((lo == INT_MIN) && (hi == INT_MAX)) ? string_format("%s: expected an integer, got \"%s\"", pOpt, pStr) :
+			string_format("%s: expected an integer in [%i,%i], got \"%s\"", pOpt, lo, hi, pStr);
+		return false;
+	}
+
+	bool parse_opt_transcode_channels(const char* pOpt, const char* pC0, const char* pC1, int& c0, int& c1, std::string& err)
+	{
+		int v0 = -1, v1 = -1;
+		if ((!parse_opt_int(pOpt, pC0, -1, 3, v0, err)) || (!parse_opt_int(pOpt, pC1, -1, 3, v1, err)))
+			return false;
+		c0 = v0;
+		c1 = v1;
+		return true;
+	}
+
+	bool parse_opt_swizzle(const char* pOpt, const char* pStr, int swizzle[4], std::string& err)
+	{
+		if ((!pOpt) || (!pStr) || (!swizzle))
+		{
+			BASISU_ASSERT_CALLER_ERROR();
+			err = "internal error: bad swizzle parse request";
+			return false;
+		}
+		if (strlen(pStr) != 4)
+		{
+			err = string_format("%s: expected exactly 4 characters (the sources of output R,G,B,A: r g b a or x y z w, or 0/1 for the constants 0/255), got \"%s\"", pOpt, pStr);
+			return false;
+		}
+		int v[4];
+		bool rgba_set = false, xyzw_set = false;
+		for (uint32_t i = 0; i < 4; i++)
+		{
+			const char c = ascii_tolower(pStr[i]);
+			static const char s_rgba[] = "rgba", s_xyzw[] = "xyzw";
+			const char* pRGBA = c ? strchr(s_rgba, c) : nullptr;
+			const char* pXYZW = c ? strchr(s_xyzw, c) : nullptr;
+			if (pRGBA) { v[i] = (int)(pRGBA - s_rgba); rgba_set = true; }
+			else if (pXYZW) { v[i] = (int)(pXYZW - s_xyzw); xyzw_set = true; }
+			else if (c == '0') v[i] = 4;		// basist::cImageSwizzleZero: constant 0
+			else if (c == '1') v[i] = 5;		// basist::cImageSwizzleOne: constant 255
+			else
+			{
+				err = string_format("%s: invalid character '%c' in \"%s\" (expected r g b a or x y z w, or 0/1 for the constants 0/255)", pOpt, pStr[i], pStr);
+				return false;
+			}
+		}
+		if (rgba_set && xyzw_set)
+		{
+			err = string_format("%s: \"%s\" mixes the letter sets r g b a and x y z w: use one of them", pOpt, pStr);
+			return false;
+		}
+		for (uint32_t i = 0; i < 4; i++)
+			swizzle[i] = v[i];
+		return true;
+	}
+
+	bool parse_opt_uint32(const char* pOpt, const char* pStr, uint32_t lo, uint32_t hi, uint32_t& val, std::string& err, uint32_t base)
+	{
+		if ((!pOpt) || (!pStr) || (lo > hi) || ((base != 10) && (base != 16)))
+		{
+			BASISU_ASSERT_CALLER_ERROR();
+			err = "internal error: bad number parse request";
+			return false;
+		}
+		uint64_t v;
+		if (parse_uint_strict(pStr, lo, hi, v, base))
+		{
+			val = (uint32_t)v;
+			return true;
+		}
+		const bool full = (!lo) && (hi == UINT32_MAX);
+		if (base == 16)
+			err = full ? string_format("%s: expected a hex value, got \"%s\"", pOpt, pStr) :
+				string_format("%s: expected a hex value in [0x%X,0x%X], got \"%s\"", pOpt, lo, hi, pStr);
+		else
+			err = full ? string_format("%s: expected a non-negative integer, got \"%s\"", pOpt, pStr) :
+				string_format("%s: expected an integer in [%u,%u], got \"%s\"", pOpt, lo, hi, pStr);
+		return false;
+	}
+
+	bool parse_opt_float(const char* pOpt, const char* pStr, float lo, float hi, float& val, std::string& err)
+	{
+		if ((!pOpt) || (!pStr) || (!(lo <= hi)))
+		{
+			BASISU_ASSERT_CALLER_ERROR();
+			err = "internal error: bad number parse request";
+			return false;
+		}
+		// The range is checked on the value that's stored: the float. A double rounds to a finite float (so the cast is defined) iff
+		// |v| < FLT_MAX + half an ulp (2^103): e.g. "3.40282347e+38" (FLT_MAX printed with %.9g) rounds to FLT_MAX and is accepted.
+		static const double s_float_round_limit = (double)FLT_MAX + ldexp(1.0, 103);
+		double v;
+		if ((parse_float_strict(pStr, -DBL_MAX, DBL_MAX, v)) && (fabs(v) < s_float_round_limit))
+		{
+			const float f = (float)v;
+			if ((f >= lo) && (f <= hi))
+			{
+				val = f;
+				return true;
+			}
+		}
+		err = ((lo == -FLT_MAX) && (hi == FLT_MAX)) ? string_format("%s: expected a number, got \"%s\"", pOpt, pStr) :
+			string_format("%s: expected a number in [%s,%s], got \"%s\"", pOpt, format_float_c_locale((double)lo, true).c_str(), format_float_c_locale((double)hi, true).c_str(), pStr);
+		return false;
+	}
+
+	path_status get_path_status(const std::string& path)
+	{
+#ifdef _WIN32
+		if ((path.empty()) || (path.find('\0') != std::string::npos))
+			return path_status::cMissing;
+		std::wstring w;
+		if (!utf8_to_wide_path(path, w))
+			return path_status::cUnknown;	// invalid UTF-8: unknown, never "missing"
+
+		const DWORD attr = GetFileAttributesW(w.c_str());
+		if (attr == INVALID_FILE_ATTRIBUTES)
+		{
+			const DWORD err = GetLastError();
+			if ((err == ERROR_FILE_NOT_FOUND) || (err == ERROR_PATH_NOT_FOUND) || (err == ERROR_INVALID_NAME) || (err == ERROR_BAD_PATHNAME) ||
+				(err == ERROR_INVALID_DRIVE) || (err == ERROR_BAD_NETPATH) || (err == ERROR_BAD_NET_NAME) || (err == ERROR_DIRECTORY))
+				return path_status::cMissing;
+			return path_status::cUnknown;	// e.g. access denied, a sharing violation, a too long path
+		}
+		return (attr & FILE_ATTRIBUTE_DIRECTORY) ? path_status::cDirectory : path_status::cNotDirectory;
+#else
+		if ((path.empty()) || (path.find('\0') != std::string::npos))
+			return path_status::cMissing;
+
+		struct stat st;
+		if (stat(path.c_str(), &st) != 0)
+		{
+			if ((errno == ENOENT) || (errno == ENOTDIR) || (errno == ENAMETOOLONG) || (errno == ELOOP))
+				return path_status::cMissing;
+			return path_status::cUnknown;	// e.g. EACCES (a parent isn't searchable), EIO
+		}
+		return S_ISDIR(st.st_mode) ? path_status::cDirectory : path_status::cNotDirectory;
+#endif
 	}
 
 	// Radiance RGBE (.HDR) image reading.
@@ -3646,7 +4858,8 @@ namespace basisu
 	{
 		hdr_info.clear();
 
-		const uint32_t MAX_SUPPORTED_DIM = 65536;
+		// Also keeps width * height well within uint32_t (65536x65536 wrapped the image allocation size to 0).
+		const uint32_t MAX_SUPPORTED_DIM = 16384;
 
 		if (filedata.size() < 4)
 			return false;
@@ -3692,12 +4905,12 @@ namespace basisu
 				}
 				else if (string_begins_with(cur_line, "EXPOSURE=") && (cur_line.size() > 9))
 				{
-					hdr_info.m_exposure = atof(cur_line.c_str() + 9);
+					hdr_info.m_exposure = parse_double_c_locale(cur_line.c_str() + 9);
 					hdr_info.m_has_exposure = true;
 				}
 				else if (string_begins_with(cur_line, "GAMMA=") && (cur_line.size() > 6))
 				{
-					hdr_info.m_exposure = atof(cur_line.c_str() + 6);
+					hdr_info.m_gamma = parse_double_c_locale(cur_line.c_str() + 6);
 					hdr_info.m_has_gamma = true;
 				}
 				else if (cur_line == "FORMAT=32-bit_rle_rgbe")
@@ -3787,8 +5000,13 @@ namespace basisu
 				return false;
 		}
 				
+		// Every scanline takes at least 4 bytes in both the old and new formats, so reject files too small to hold major_dim scanlines before allocating.
+		if ((cur_ofs > filedata.size()) || (((filedata.size() - cur_ofs) / 4) < major_dim))
+			return false;
+
 		// temp image: width=minor, height=major
-		img.resize(minor_dim, major_dim);
+		if (!img.try_alloc(minor_dim, major_dim))
+			return false;
 
 		std::vector<color_rgba> temp_scanline(minor_dim);
 
@@ -3853,7 +5071,15 @@ namespace basisu
 						if ((!x) && (!y))
 							return false;
 
-						const uint32_t run_len = c[3] << rshift;
+						// Consecutive run records build the count 8 bits at a time (as in Radiance's oldreadcolrs()). A nonzero count shifted by
+						// 24 or more is far longer than any scanline (and would overflow), so reject it before shifting.
+						uint32_t run_len = 0;
+						if (c[3])
+						{
+							if (rshift >= 24)
+								return false;
+							run_len = (uint32_t)c[3] << rshift;
+						}
 						const vec4F run_color(pDst[-1]);
 
 						if ((x + run_len) > minor_dim)
@@ -3939,9 +5165,15 @@ namespace basisu
 		
 		imagef final_img;
 		if (comp[0] == 0) // if major axis is X
-			final_img.resize(major_dim, minor_dim);
+		{
+			if (!final_img.try_alloc(major_dim, minor_dim))
+				return false;
+		}
 		else // major axis is Y, minor is X
-			final_img.resize(minor_dim, major_dim);
+		{
+			if (!final_img.try_alloc(minor_dim, major_dim))
+				return false;
+		}
 
 		// TODO: optimize the identity case
 		for (uint32_t major_iter = 0; major_iter < major_dim; major_iter++)
@@ -4035,7 +5267,7 @@ namespace basisu
 		else 
 		{
 			int e;
-			const float scale = frexp(max_v, &e) * 256.0f / max_v;
+			const float scale = frexpf(max_v, &e) * 256.0f / max_v;
 			rgbe[0] = (uint8_t)(clamp<int>((int)(red * scale), 0, 255));
 			rgbe[1] = (uint8_t)(clamp<int>((int)(green * scale), 0, 255));
 			rgbe[2] = (uint8_t)(clamp<int>((int)(blue * scale), 0, 255));
@@ -4059,10 +5291,10 @@ namespace basisu
 		append_string(file_data, "#?RADIANCE\n");
 
 		if (hdr_info.m_has_exposure)
-			append_string(file_data, string_format("EXPOSURE=%g\n", hdr_info.m_exposure));
+			append_string(file_data, "EXPOSURE=" + format_float_c_locale(hdr_info.m_exposure, true) + "\n");	// "%g", always '.'
 
 		if (hdr_info.m_has_gamma)
-			append_string(file_data, string_format("GAMMA=%g\n", hdr_info.m_gamma));
+			append_string(file_data, "GAMMA=" + format_float_c_locale(hdr_info.m_gamma, true) + "\n");	// "%g", always '.'
 
 		append_string(file_data, "FORMAT=32-bit_rle_rgbe\n\n");
 		append_string(file_data, string_format("-Y %u +X %u\n", height, width));
@@ -4234,7 +5466,12 @@ namespace basisu
 			return false;
 		}
 
-		img.resize(width, height);
+		if (!img.try_alloc(width, height))
+		{
+			error_printf("Out of memory loading .EXR image \"%s\"!\n", pFilename);
+			free(out_rgba);
+			return false;
+		}
 
 		memcpy((void*)img.get_ptr(), out_rgba, static_cast<size_t>(sizeof(float) * 4 * img.get_total_pixels()));
 		
@@ -4306,8 +5543,22 @@ namespace basisu
 			return false;
 		}
 
-		img.resize(width, height);
-		memcpy((void *)img.get_ptr(), out_rgba, width * height * sizeof(float) * 4);
+		// Same limit as the .EXR file loader (TinyEXR itself allows up to 8M per dimension).
+		const uint32_t MAX_SUPPORTED_DIM = 32768;
+		if ((width < 1) || (height < 1) || (width > (int)MAX_SUPPORTED_DIM) || (height > (int)MAX_SUPPORTED_DIM))
+		{
+			error_printf("Invalid dimensions of .EXR image in memory!\n");
+			free(out_rgba);
+			return false;
+		}
+
+		if (!img.try_alloc(width, height))
+		{
+			error_printf("Out of memory loading .EXR image from memory!\n");
+			free(out_rgba);
+			return false;
+		}
+		memcpy((void *)img.get_ptr(), out_rgba, (size_t)width * height * sizeof(float) * 4);
 		free(out_rgba);
 
 		// TODO: detect luminance-only etc.
@@ -4329,6 +5580,10 @@ namespace basisu
 		if (!width || !height)
 			return false;
 		
+		// Check n_chans before anything is indexed by it (it sizes layers[], image_ptrs[] and header.channels below).
+		if ((n_chans != 1) && (n_chans != 3) && (n_chans != 4))
+			return false;
+
 		float_vec layers[4];
 		float* image_ptrs[4];
 		for (uint32_t c = 0; c < n_chans; c++)
@@ -4382,11 +5637,22 @@ namespace basisu
 
 		header.num_channels = n_chans;
 		
-		header.channels = (EXRChannelInfo*)calloc(header.num_channels, sizeof(EXRChannelInfo));
+		// At most 4 channels (checked above): fixed arrays instead of calloc(), so there's no allocation to check or free.
+		EXRChannelInfo channels[4];
+		int pixel_types[4], requested_pixel_types[4];
+		memset(channels, 0, sizeof(channels));
+		memset(pixel_types, 0, sizeof(pixel_types));
+		memset(requested_pixel_types, 0, sizeof(requested_pixel_types));
 
-		// Must be (A)BGR order, since most of EXR viewers expect this channel order.
-		for (uint32_t i = 0; i < n_chans; i++)
+		header.channels = channels;
+
+		// Must be (A)BGR order, since most of EXR viewers expect this channel order. (The constant loop bound plus the break, not
+		// i < n_chans, is for gcc 12: it otherwise warns -Wstringop-overflow about a channels[4] write it thinks is reachable.)
+		for (uint32_t i = 0; i < 4; i++)
 		{
+			if (i >= n_chans)
+				break;
+
 			char c = 'Y';
 			if (n_chans == 3)
 				c = "BGR"[i];
@@ -4399,8 +5665,8 @@ namespace basisu
 			header.channels[i].p_linear = linear_hint;
 		}
 		
-		header.pixel_types = (int*)calloc(header.num_channels, sizeof(int));
-		header.requested_pixel_types = (int*)calloc(header.num_channels, sizeof(int));
+		header.pixel_types = pixel_types;
+		header.requested_pixel_types = requested_pixel_types;
 		
 		if (!no_compression)
 			header.compression_type = TINYEXR_COMPRESSIONTYPE_ZIP;
@@ -4422,11 +5688,7 @@ namespace basisu
 			error_printf("Save EXR err: %s\n", pErr_msg);
 			FreeEXRErrorMessage(pErr_msg);
 		}
-				
-		free(header.channels);
-		free(header.pixel_types);
-		free(header.requested_pixel_types);
-
+		
 		return (ret == TINYEXR_SUCCESS);
 	}
 
@@ -4589,6 +5851,7 @@ namespace basisu
 		uint16_vec orig_half_img(width * 3 * height);
 		uint16_vec half_img(width * 3 * height);
 
+		// 32 = no nonzero value seen yet (see the all-black check after the loop).
 		int max_shift = 32;
 
 		for (uint32_t y = 0; y < height; y++)
@@ -4599,6 +5862,10 @@ namespace basisu
 
 				for (uint32_t i = 0; i < 3; i++)
 				{
+					// Fixed 2026-11-30 (clang static analysis): -0.0 and NaN (either sign) passed the < 0.0f check. float_to_half() keeps the
+					// sign, so h << 1 below became 0x1xxxx, lz was -1 (Debug assert, Release shift by -1 = UB). They're invalid input: return false.
+					if (std::isnan(p[i]) || std::signbit(p[i]))
+						return false;
 					if (p[i] < 0.0f)
 						return false;
 					if (p[i] > basist::MAX_HALF_FLOAT)
@@ -4629,6 +5896,10 @@ namespace basisu
 				} // i
 			} // x
 		} // y
+
+		// All-black image (every half value is 0, incl. tiny floats that round to half 0): no shift is needed. Fixed 2026-11-30 (clang static analysis): max_shift stayed 32, shift by 32 = UB.
+		if (max_shift == 32)
+			max_shift = 0;
 
 		//printf("tonemap_image_compressive: Max leading zeros: %i\n", max_shift);
 
@@ -5504,7 +6775,8 @@ namespace basisu
 		const float inv_par2 = 1.0f / (2.0f * sigma_par * sigma_par);
 		const float inv_perp2 = 1.0f / (2.0f * sigma_perp * sigma_perp);
 
-		return std::exp(-(u * u * inv_par2 + v * v * inv_perp2));
+		// Evaluate exp() in double and narrow to float so kernel weights are identically rounded across all libms.
+		return det_narrow_f32(std::exp(-static_cast<double>(u * u * inv_par2 + v * v * inv_perp2)));
 	}
 
 	DirectionalKernel make_directional_kernel(float angle_deg, float sigma_par, float sigma_perp)
@@ -5512,16 +6784,16 @@ namespace basisu
 		assert(sigma_par > 0.0f && "sigma_par must be positive");
 		assert(sigma_perp > 0.0f && "sigma_perp must be positive");
 
-		// Convert angle to radians
+		// Convert angle to radians; evaluate trig in double then narrow to float for cross-libm determinism.
 		const float angle_rad = angle_deg * (3.14159265358979323846f / 180.0f);
-		const float cos_t = std::cos(angle_rad);
-		const float sin_t = std::sin(angle_rad);
+		const float cos_t = det_cosf(angle_rad);
+		const float sin_t = det_sinf(angle_rad);
 
 		// Determine kernel half-size and total size
-		const float sigma_x = std::sqrt(sigma_par * sigma_par * cos_t * cos_t + sigma_perp * sigma_perp * sin_t * sin_t);
-		const float sigma_y = std::sqrt(sigma_par * sigma_par * sin_t * sin_t + sigma_perp * sigma_perp * cos_t * cos_t);
+		const float sigma_x = sqrtf(sigma_par * sigma_par * cos_t * cos_t + sigma_perp * sigma_perp * sin_t * sin_t);
+		const float sigma_y = sqrtf(sigma_par * sigma_par * sin_t * sin_t + sigma_perp * sigma_perp * cos_t * cos_t);
 		const float reach = 3.0f * basisu::maximum(sigma_x, sigma_y) + 0.5f;
-		int half = maximum(1, static_cast<int>(std::ceil(reach)));
+		int half = maximum(1, static_cast<int>(ceilf(reach)));
 
 		const int size = 2 * half + 1; // always odd
 		assert(size >= 3 && "kernel must be at least 3x3");
@@ -5551,7 +6823,7 @@ namespace basisu
 		for (float& v : kernel.m_data)
 			v *= inv_sum;
 
-#if defined(DEBUG) || defined(_DEBUG)
+#if BASISU_DEBUG_CHECKS
 		{
 			float check = 0.0f;
 			for (float v : kernel.m_data) check += v;
@@ -5564,7 +6836,7 @@ namespace basisu
 
 	void directional_gaussian_blur(const image& src_img, image& dst_img, float angle_deg, float sigma_par, float sigma_perp)
 	{
-		assert((sigma_par > 0.0f) && (sigma_par > 0.0f));
+		assert((sigma_par > 0.0f) && (sigma_perp > 0.0f));
 
 		dst_img.match_dimensions(src_img);
 
@@ -5619,7 +6891,12 @@ namespace basisu
 
 	void set_num_wasi_threads(uint32_t num_threads)
 	{
+#if defined(__wasi__) && !BASISU_WASI_THREADS
+		BASISU_NOTE_UNUSED(num_threads);
+		g_num_wasi_threads = 0;
+#else
 		g_num_wasi_threads = num_threads;
+#endif
 	}
 
 	int get_num_hardware_threads()
@@ -5647,9 +6924,18 @@ namespace basisu
 			blocks.get_width() * block_width - image_width,
 			blocks.get_height() * block_height - image_height);
 
-		image dec_image_srgb(image_width, image_height);
-		image dec_image_linear(image_width, image_height);
-		imagef dec_image_float(image_width, image_height);
+		// The decoded images are only for the verbose PNG/EXR dumps: skip them for huge images (a legal 32768x32768 file would need 16+ GiB).
+		// The blocks are still decoded below (that validates them).
+		const bool write_decoded_images = verbose && (((uint64_t)image_width * image_height) <= (8192ULL * 8192ULL));
+
+		image dec_image_srgb, dec_image_linear;
+		imagef dec_image_float;
+		if (write_decoded_images)
+		{
+			dec_image_srgb.resize(image_width, image_height);
+			dec_image_linear.resize(image_width, image_height);
+			dec_image_float.resize(image_width, image_height);
+		}
 
 		uint32_t cem_hist[16] = { };
 		uint32_t cem_dp_hist[16] = { };
@@ -5676,6 +6962,7 @@ namespace basisu
 		uint32_t total_suboptimal_cem_blocks = 0;
 		uint32_t total_unnecessary_suboptimal_cem_blocks = 0;
 		uint32_t total_useful_suboptimal_cem_blocks = 0;
+		uint32_t total_unrepackable_suboptimal_cem_blocks = 0; // should stay 0: repacking without the flag failed for another reason (a pack/unpack inconsistency)
 
 		int min_weight_grid_width = INT_MAX, min_weight_grid_height = INT_MAX;
 		int max_weight_grid_width = 0, max_weight_grid_height = 0;
@@ -5775,10 +7062,12 @@ namespace basisu
 					}
 					else
 					{
-						// the endpoint range should have changed, and be valid
-						assert(expected_endpoint_range != -1);
-						assert(expected_endpoint_range != log_blk.m_endpoint_ise_range);
-						total_useful_suboptimal_cem_blocks++;
+						// The endpoint range should have changed, and be valid (unpack only sets the flag when the extra CEM bits are redundant, so this always holds today);
+						// the block comes from a file (-peek_astc): count, don't assert.
+						if ((expected_endpoint_range != -1) && (expected_endpoint_range != log_blk.m_endpoint_ise_range))
+							total_useful_suboptimal_cem_blocks++;
+						else
+							total_unrepackable_suboptimal_cem_blocks++;
 					}
 				}
 
@@ -5808,15 +7097,14 @@ namespace basisu
 
 				bool is_hdr = log_blk.m_solid_color_flag_hdr;
 
+				// (total_ldr_blocks/total_hdr_blocks are counted once for every block by the is_hdr classification below.)
 				if (log_blk.m_solid_color_flag_ldr)
 				{
 					total_solid_blocks_ldr++;
-					total_ldr_blocks++;
 				}
 				else if (log_blk.m_solid_color_flag_hdr)
 				{
 					total_solid_blocks_hdr++;
-					total_hdr_blocks++;
 				}
 				else
 				{
@@ -5917,7 +7205,8 @@ namespace basisu
 						return false;
 					}
 
-					dec_image_srgb.set_block_clipped(block_pixels, bx * block_width, by * block_height, block_width, block_height);
+					if (write_decoded_images)
+						dec_image_srgb.set_block_clipped(block_pixels, bx * block_width, by * block_height, block_width, block_height);
 
 					// linear8 decode profile unpack
 					status = astc_helpers::decode_block(log_blk, block_pixels, block_width, block_height, astc_helpers::cDecodeModeLDR8);
@@ -5927,7 +7216,8 @@ namespace basisu
 						return false;
 					}
 
-					dec_image_linear.set_block_clipped(block_pixels, bx * block_width, by * block_height, block_width, block_height);
+					if (write_decoded_images)
+						dec_image_linear.set_block_clipped(block_pixels, bx * block_width, by * block_height, block_width, block_height);
 				}
 
 				// half float unpack
@@ -5941,12 +7231,15 @@ namespace basisu
 						return false;
 					}
 
-					vec4F block_pixels_float[astc_helpers::MAX_BLOCK_PIXELS];
-					for (uint32_t i = 0; i < total_block_pixels; i++)
-						for (uint32_t j = 0; j < 4; j++)
-							block_pixels_float[i][j] = basist::half_to_float(block_pixels_half[i][j]);
+					if (write_decoded_images)
+					{
+						vec4F block_pixels_float[astc_helpers::MAX_BLOCK_PIXELS];
+						for (uint32_t i = 0; i < total_block_pixels; i++)
+							for (uint32_t j = 0; j < 4; j++)
+								block_pixels_float[i][j] = basist::half_to_float(block_pixels_half[i][j]);
 
-					dec_image_float.set_block_clipped(block_pixels_float, bx * block_width, by * block_height, block_width, block_height);
+						dec_image_float.set_block_clipped(block_pixels_float, bx * block_width, by * block_height, block_width, block_height);
+					}
 				}
 
 			} // bx
@@ -5955,7 +7248,7 @@ namespace basisu
 
 		fmt_printf("Total LDR blocks: {}, total HDR blocks: {}\n", total_ldr_blocks, total_hdr_blocks);
 
-		if (verbose)
+		if (write_decoded_images)
 		{
 			save_png("astc_decoded_srgb8_ldr.png", dec_image_srgb);
 			fmt_printf("Wrote astc_decoded_srgb8_ldr.png\n");
@@ -5965,6 +7258,10 @@ namespace basisu
 
 			write_exr("astc_decoded_half.exr", dec_image_float, 4, 0);
 			fmt_printf("Wrote astc_decoded_half.exr\n");
+		}
+		else if (verbose)
+		{
+			fmt_printf("Decoded images not written (image larger than 8192x8192)\n");
 		}
 
 		fmt_printf("\nASTC file statistics:\n");
@@ -5977,23 +7274,35 @@ namespace basisu
 		fmt_printf("Total blocks using suboptimal CEM encodings: {} {3.2}%\n", total_suboptimal_cem_blocks, total_suboptimal_cem_blocks * 100.0f / (float)total_blocks);
 		fmt_printf("Total blocks using unnecessary suboptimal CEM encodings: {} {3.2}%\n", total_unnecessary_suboptimal_cem_blocks, total_unnecessary_suboptimal_cem_blocks * 100.0f / (float)total_blocks);
 		fmt_printf("Total blocks using useful suboptimal CEM encodings: {} {3.2}%\n", total_useful_suboptimal_cem_blocks, total_useful_suboptimal_cem_blocks * 100.0f / (float)total_blocks);
+		if (total_unrepackable_suboptimal_cem_blocks)
+			fmt_printf("Total blocks using suboptimal CEM encodings that failed to repack without it (unexpected, pack/unpack mismatch): {}\n", total_unrepackable_suboptimal_cem_blocks);
 
 		fmt_printf("Total subsets across all blocks: {}, Avg. subsets per block: {}\n", total_subsets, (float)total_subsets / (float)total_blocks);
 
-		fmt_printf("Min weight grid usage bounds: {}x{}\n", min_weight_grid_width, min_weight_grid_height);
-		fmt_printf("Max weight grid usage bounds: {}x{}\n", max_weight_grid_width, max_weight_grid_height);
+		if (total_normal_blocks)
+		{
+			fmt_printf("Min weight grid usage bounds: {}x{}\n", min_weight_grid_width, min_weight_grid_height);
+			fmt_printf("Max weight grid usage bounds: {}x{}\n", max_weight_grid_width, max_weight_grid_height);
+		}
+		else
+		{
+			fmt_printf("Min weight grid usage bounds: n/a (no normal blocks)\n");
+			fmt_printf("Max weight grid usage bounds: n/a (no normal blocks)\n");
+		}
 
 		fmt_printf("\nPartition usage histogram:\n");
 		for (uint32_t i = 0; i < 4; i++)
 			fmt_printf("{}: {} {3.2}%\n", i + 1, part_hist[i], (float)part_hist[i] * 100.0f / (float)total_blocks);
 
 		fmt_printf("\nCEM usage histogram (percentages relative to total overall subsets used in texture):\n");
+		// No subsets at all (e.g. every block is void extent): print 0%, not NaN.
+		const float subset_pct_scale = total_subsets ? (100.0f / (float)total_subsets) : 0.0f;
 		for (uint32_t i = 0; i < 15; i++)
 		{
 			fmt_printf("{}: {} {3.2}%, total BC: {} {3.2}%, total DP: {} {3.2}% (R:{} G:{} B:{} A:{}), parts: {} {} {} {})\n", i,
-				cem_hist[i], (float)cem_hist[i] * 100.0f / (float)total_subsets,
-				cem_used_bc_hist[i], (float)cem_used_bc_hist[i] * 100.0f / (float)total_subsets,
-				cem_dp_hist[i], (float)cem_dp_hist[i] * 100.0f / (float)total_subsets,
+				cem_hist[i], (float)cem_hist[i] * subset_pct_scale,
+				cem_used_bc_hist[i], (float)cem_used_bc_hist[i] * subset_pct_scale,
+				cem_dp_hist[i], (float)cem_dp_hist[i] * subset_pct_scale,
 				cem_ccs_hist[i][0], cem_ccs_hist[i][1], cem_ccs_hist[i][2], cem_ccs_hist[i][3],
 				cem_part_hist[i][0], cem_part_hist[i][1], cem_part_hist[i][2], cem_part_hist[i][3]);
 		}
@@ -6129,6 +7438,8 @@ namespace basisu
 		fmt_printf("OK\n");
 	}
 
+	// Dev-only API: reached only through the JS setConvar binding in webgl/transcoder/basis_wrappers.cpp.
+	// Uses strict locale-independent parsing and rejects non-finite / out-of-range / non-numeric values.
 	void set_convar(const std::string& name, const std::string& val)
 	{
 		convar* p = find_convar(name);
@@ -6146,14 +7457,121 @@ namespace basisu
 
 		if (p->get_type() == cConvarFloat)
 		{
-			p->set((float)atof(val.c_str()));
+			double v = 0.0;
+			if (!parse_float_strict(val.c_str(), -(double)FLT_MAX, (double)FLT_MAX, v))
+			{
+				fmt_printf("error: invalid float value \"{}\" for convar \"{}\"\n", val, name);
+				return;
+			}
+			p->set((float)v);
 		}
 		else
 		{
-			p->set(atoi(val.c_str()));
+			int64_t v = 0;
+			if (!parse_int_strict(val.c_str(), INT_MIN, INT_MAX, v))
+			{
+				fmt_printf("error: invalid integer value \"{}\" for convar \"{}\"\n", val, name);
+				return;
+			}
+			p->set((int)v);
 		}
 
 		fmt_printf("OK\n");
 	}
-									
+
+	bool basis_file_has_malformed_key_values(const void* pData, uint32_t data_size)
+	{
+		if ((!pData) || (data_size <= sizeof(basist::basis_file_header)))
+			return false;
+
+		const basist::basis_file_header* pHeader = static_cast<const basist::basis_file_header*>(pData);
+		if (!pHeader->m_extended_file_size)
+			return false;
+
+		basist::basisu_transcoder dec;
+
+		// get_total_images() is 0 only if the header fails the quick checks (get_key_values() fails on those too).
+		if (!dec.get_total_images(pData, data_size))
+			return false;
+
+		basist::key_value_vec key_values;
+		return !dec.get_key_values(pData, data_size, key_values);
+	}
+
+	bool check_and_dedup_key_values(basist::key_value_vec& key_values, bool sort_keys, std::string& err)
+	{
+		err.clear();
+
+		// The key for messages: at most 64 bytes (up to its terminator, or all of it if it has none), non-printable bytes (an embedded NUL too) as '?'.
+		const auto key_text = [](const basisu::uint8_vec& k) -> std::string
+		{
+			const size_t n = (k.size() && !k.back()) ? (k.size() - 1) : k.size();
+			std::string s;
+			for (size_t i = 0; (i < n) && (i < 64); i++)
+				s.push_back(((k[i] >= 32) && (k[i] < 127)) ? (char)k[i] : '?');
+			if (n > 64)
+				s += "...";
+			return s;
+		};
+
+		for (const basist::key_value& kv : key_values)
+		{
+			if ((kv.m_key.size() < 2) || (kv.m_key.back() != 0) || memchr(kv.m_key.data(), 0, kv.m_key.size() - 1))
+			{
+				err = string_format("invalid key/value key \"%s\" (%u bytes): a key must be at least 1 byte followed by its NUL terminator, with no other zero byte",
+					key_text(kv.m_key).c_str(), (uint32_t)kv.m_key.size());
+				return false;
+			}
+		}
+
+		const uint32_t n = key_values.size_u32();
+		if (n > 1)
+		{
+			// Sort the entry indices by (key, index) and compare each run of equal keys with its first entry. Each key's only NUL is its last byte
+			// (checked above), so strcmp() compares keys exactly.
+			basisu::vector<uint32_t> order(n);
+			for (uint32_t i = 0; i < n; i++)
+				order[i] = i;
+			basisu::sort(order.begin(), order.end(), [&key_values](uint32_t a, uint32_t b)
+			{
+				const int c = strcmp((const char*)key_values[a].m_key.data(), (const char*)key_values[b].m_key.data());
+				return (c < 0) || (!c && (a < b));
+			});
+
+			basisu::vector<uint8_t> drop(n);		// zero-initialized
+			uint32_t num_dropped = 0;
+			for (uint32_t i = 1; i < n; i++)
+			{
+				const basist::key_value& prev = key_values[order[i - 1]];
+				const basist::key_value& cur = key_values[order[i]];
+				if (strcmp((const char*)prev.m_key.data(), (const char*)cur.m_key.data()) != 0)
+					continue;
+				// prev is identical to its run's first entry (or it would have failed), so comparing with it compares with the first.
+				if ((prev.m_value.size() != cur.m_value.size()) || (cur.m_value.size() && memcmp(prev.m_value.data(), cur.m_value.data(), cur.m_value.size())))
+				{
+					err = string_format("key/value key \"%s\" appears more than once with different values (%u and %u bytes)", key_text(cur.m_key).c_str(),
+						prev.m_value.size_u32(), cur.m_value.size_u32());
+					return false;
+				}
+				drop[order[i]] = 1;
+				num_dropped++;
+			}
+
+			if (num_dropped)
+			{
+				basist::key_value_vec kept;
+				kept.reserve(n - num_dropped);
+				for (uint32_t i = 0; i < n; i++)
+					if (!drop[i])
+						kept.push_back(key_values[i]);
+				key_values.swap(kept);
+			}
+		}
+
+		if (sort_keys)
+			key_values.sort();
+
+		return true;
+	}
+
 } // namespace basisu

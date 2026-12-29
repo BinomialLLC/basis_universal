@@ -1,6 +1,8 @@
 // File: basisu_math.h
 #pragma once
 
+#include <cmath>
+
 // heavily uses static_assert, may not want this in regular builds
 #define BASISU_FIXED_TESTS
 
@@ -263,12 +265,19 @@ namespace bu_math
 			static_assert(index < N);
 			static_assert((sizeof(T) == sizeof(uint16_t)) || (sizeof(T) == sizeof(uint32_t)) || (sizeof(T) == sizeof(uint64_t)), "Unsupported type");
 
+			// memcpy, not pointer casts: T is usually a float type, and reading it through an integer pointer breaks strict aliasing.
 			if (sizeof(T) == sizeof(uint16_t))
-				return *reinterpret_cast<const uint16_t*>(&m_s[index]);
+			{
+				uint16_t v; memcpy(&v, &m_s[index], sizeof(v)); return v;
+			}
 			else if (sizeof(T) == sizeof(uint32_t))
-				return *reinterpret_cast<const uint32_t*>(&m_s[index]);
+			{
+				uint32_t v; memcpy(&v, &m_s[index], sizeof(v)); return v;
+			}
 			else if (sizeof(T) == sizeof(uint64_t))
-				return *reinterpret_cast<const uint64_t*>(&m_s[index]);
+			{
+				uint64_t v; memcpy(&v, &m_s[index], sizeof(v)); return v;
+			}
 			else
 			{
 				assert(0);
@@ -617,7 +626,7 @@ namespace bu_math
 
 		inline T length(void) const
 		{
-			return sqrt(norm());
+			return std::sqrt(norm());
 		}
 
 		inline T squared_distance(const vec& rhs) const
@@ -652,7 +661,7 @@ namespace bu_math
 				T d = m_s[i] - rhs.m_s[i];
 				dist2 += d * d;
 			}
-			return sqrt(dist2);
+			return std::sqrt(dist2);
 		}
 
 		inline vec inverse() const
@@ -671,7 +680,7 @@ namespace bu_math
 				n += m_s[i] * m_s[i];
 
 			if (n != 0)
-				*this *= static_cast<T>(1.0f / sqrt(n));
+				*this *= static_cast<T>(1.0 / std::sqrt(n));
 			else if (pDefaultVec)
 				*this = *pDefaultVec;
 			return n;
@@ -684,7 +693,7 @@ namespace bu_math
 			double n = m_s[0] * m_s[0] + m_s[1] * m_s[1] + m_s[2] * m_s[2];
 
 			if (n != 0)
-				*this *= static_cast<T>((1.0f / sqrt(n)));
+				*this *= static_cast<T>(1.0 / std::sqrt(n));
 			else if (pDefaultVec)
 				*this = *pDefaultVec;
 			return n;
@@ -755,11 +764,11 @@ namespace bu_math
 
 		inline uint32_t get_major_axis(void) const
 		{
-			T m = fabs(m_s[0]);
+			T m = std::fabs(m_s[0]);
 			uint32_t r = 0;
 			for (uint32_t i = 1; i < N; i++)
 			{
-				const T c = fabs(m_s[i]);
+				const T c = std::fabs(m_s[i]);
 				if (c > m)
 				{
 					m = c;
@@ -771,11 +780,11 @@ namespace bu_math
 
 		inline uint32_t get_minor_axis(void) const
 		{
-			T m = fabs(m_s[0]);
+			T m = std::fabs(m_s[0]);
 			uint32_t r = 0;
 			for (uint32_t i = 1; i < N; i++)
 			{
-				const T c = fabs(m_s[i]);
+				const T c = std::fabs(m_s[i]);
 				if (c < m)
 				{
 					m = c;
@@ -802,17 +811,17 @@ namespace bu_math
 
 		inline T get_absolute_minimum(void) const
 		{
-			T result = fabs(m_s[0]);
+			T result = std::fabs(m_s[0]);
 			for (uint32_t i = 1; i < N; i++)
-				result = basisu::minimum(result, fabs(m_s[i]));
+				result = basisu::minimum(result, std::fabs(m_s[i]));
 			return result;
 		}
 
 		inline T get_absolute_maximum(void) const
 		{
-			T result = fabs(m_s[0]);
+			T result = std::fabs(m_s[0]);
 			for (uint32_t i = 1; i < N; i++)
-				result = basisu::maximum(result, fabs(m_s[i]));
+				result = basisu::maximum(result, std::fabs(m_s[i]));
 			return result;
 		}
 
@@ -915,7 +924,7 @@ namespace bu_math
 		{
 			vec result;
 			for (uint32_t i = 0; i < N; i++)
-				result[i] = floor(m_s[i]);
+				result[i] = std::floor(m_s[i]);
 			return result;
 		}
 
@@ -923,7 +932,7 @@ namespace bu_math
 		{
 			vec result;
 			for (uint32_t i = 0; i < N; i++)
-				result[i] = ceil(m_s[i]);
+				result[i] = std::ceil(m_s[i]);
 			return result;
 		}
 
@@ -1100,8 +1109,8 @@ namespace bu_math
 
 	inline vec2F rotate_point_2D(const vec2F& p, float rad)
 	{
-		float c = cosf(rad);
-		float s = sinf(rad);
+		float c = basisu::det_cosf(rad);
+		float s = basisu::det_sinf(rad);
 
 		float x = p[0];
 		float y = p[1];
@@ -1721,7 +1730,7 @@ namespace bu_math
 				for (uint32_t j = 0; j < C; j++)
 					result += m_rows[i][j] * m_rows[i][j];
 
-			return static_cast<T>(sqrt(result));
+			return static_cast<T>(std::sqrt(result));
 		}
 
 		inline matrix get_power(T p) const
@@ -1730,7 +1739,7 @@ namespace bu_math
 
 			for (uint32_t i = 0; i < R; i++)
 				for (uint32_t j = 0; j < C; j++)
-					result[i][j] = static_cast<T>(pow(m_rows[i][j], p));
+					result[i][j] = static_cast<T>(std::pow(m_rows[i][j], p));
 
 			return result;
 		}
@@ -1763,7 +1772,7 @@ namespace bu_math
 			{
 				uint32_t max_r = c;
 				for (uint32_t r = c + 1; r < R; r++)
-					if (fabs(mat[r][c]) > fabs(mat[max_r][c]))
+					if (std::fabs(mat[r][c]) > std::fabs(mat[max_r][c]))
 						max_r = r;
 
 				if (mat[max_r][c] == 0.0f)
@@ -2086,10 +2095,10 @@ namespace bu_math
 
 			vec<3, T> norm_axis(axis.get_normalized());
 
-			double cos_a = cos(ang);
-			double inv_cos_a = 1.0f - cos_a;
+			double cos_a = std::cos((double)ang);
+			double inv_cos_a = 1.0 - cos_a;
 
-			double sin_a = sin(ang);
+			double sin_a = std::sin((double)ang);
 
 			const T x = norm_axis[0];
 			const T y = norm_axis[1];
@@ -2123,8 +2132,8 @@ namespace bu_math
 
 			matrix ret(basisu::cIdentity);
 
-			const T sin_a = static_cast<T>(sin(ang));
-			const T cos_a = static_cast<T>(cos(ang));
+			const T sin_a = static_cast<T>(std::sin(ang));
+			const T cos_a = static_cast<T>(std::cos(ang));
 
 			ret[0][0] = +cos_a;
 			ret[0][1] = -sin_a;
@@ -2217,32 +2226,31 @@ namespace bu_math
 
 		static T det_helper(const matrix& a, uint32_t n)
 		{
-			// Algorithm ported from Numerical Recipes in C.
-			T d;
-			matrix m;
+			// Recursive Laplace cofactor expansion along row 0.
+			if (n == 0)
+				return static_cast<T>(1);
+			if (n == 1)
+				return a(0, 0);
 			if (n == 2)
-				d = a(0, 0) * a(1, 1) - a(1, 0) * a(0, 1);
-			else
+				return a(0, 0) * a(1, 1) - a(1, 0) * a(0, 1);
+
+			T det = static_cast<T>(0);
+			matrix sub;
+			for (uint32_t col = 0; col < n; col++)
 			{
-				d = 0;
-				for (uint32_t j1 = 1; j1 <= n; j1++)
+				for (uint32_t row = 1; row < n; row++)
 				{
-					for (uint32_t i = 2; i <= n; i++)
+					uint32_t dst_col = 0;
+					for (uint32_t src_col = 0; src_col < n; src_col++)
 					{
-						int j2 = 1;
-						for (uint32_t j = 1; j <= n; j++)
-						{
-							if (j != j1)
-							{
-								m(i - 2, j2 - 1) = a(i - 1, j - 1);
-								j2++;
-							}
-						}
+						if (src_col != col)
+							sub(row - 1, dst_col++) = a(row, src_col);
 					}
-					d += (((1 + j1) & 1) ? -1.0f : 1.0f) * a(1 - 1, j1 - 1) * det_helper(m, n - 1);
 				}
+				const T term = a(0, col) * det_helper(sub, n - 1);
+				det = (col & 1u) ? (det - term) : (det + term);
 			}
-			return d;
+			return det;
 		}
 	};
 
@@ -2276,8 +2284,8 @@ namespace bu_math
 	// aspect: viewspace width/height
 	inline matrix44F matrix44F_make_perspective_fov_lh(float fov_y, float aspect, float nz, float fz)
 	{
-		double sin_fov = sin(0.5f * fov_y);
-		double cos_fov = cos(0.5f * fov_y);
+		double sin_fov = std::sin(0.5 * (double)fov_y);
+		double cos_fov = std::cos(0.5 * (double)fov_y);
 
 		float y_scale = static_cast<float>(cos_fov / sin_fov);
 		float x_scale = static_cast<float>(y_scale / aspect);
@@ -2354,9 +2362,9 @@ namespace bu_math
 				double f;
 
 				if (!k)
-					f = 1.0f / sqrt(float(N));
+					f = 1.0 / std::sqrt(double(N));
 				else
-					f = sqrt(2.0f / float(N)) * cos((basisu::cPiD * (2.0f * float(n) + 1.0f) * float(k)) / (2.0f * float(N)));
+					f = std::sqrt(2.0 / double(N)) * std::cos((basisu::cPiD * (2.0 * double(n) + 1.0) * double(k)) / (2.0 * double(N)));
 
 				result(k, n) = static_cast<typename R::scalar_type>(f);
 			}
@@ -2730,7 +2738,7 @@ namespace bu_math
 
 		inline T length() const
 		{
-			return sqrt(norm());
+			return std::sqrt(norm());
 		}
 
 		// Returns squared length. If zero length, optionally sets to default.
@@ -2741,7 +2749,7 @@ namespace bu_math
 				n += (double)m_v[i] * (double)m_v[i];
 
 			if (n != 0.0)
-				*this *= static_cast<T>(1.0 / sqrt(n));
+				*this *= static_cast<T>(1.0 / std::sqrt(n));
 			else if (pDefault)
 				*this = *pDefault;
 			return n;
@@ -2774,7 +2782,7 @@ namespace bu_math
 
 		inline T distance(const dynamic_vec& rhs) const
 		{
-			return sqrt(squared_distance(rhs));
+			return std::sqrt(squared_distance(rhs));
 		}
 
 		inline dynamic_vec& clamp(T lo, T hi)
@@ -3376,7 +3384,7 @@ namespace bu_math
 			T result = 0;
 			for (uint32_t i = 0; i < m_rows * m_cols; i++)
 				result += m_v[i] * m_v[i];
-			return static_cast<T>(sqrt(result));
+			return static_cast<T>(std::sqrt(result));
 		}
 
 		// ---- Trace ----
@@ -3432,7 +3440,7 @@ namespace bu_math
 				// Partial pivot
 				uint32_t max_r = c;
 				for (uint32_t r = c + 1; r < n; r++)
-					if (fabs(mat(r, c)) > fabs(mat(max_r, c)))
+					if (std::fabs(mat(r, c)) > std::fabs(mat(max_r, c)))
 						max_r = r;
 
 				if (mat(max_r, c) == 0.0f)
@@ -3576,7 +3584,7 @@ namespace basisu
 		inline float get_total2() const { return m_total2; }
 
 		inline float get_average() const { return m_num ? m_total / (float)m_num : 0.0f; };
-		inline float get_std_dev() const { return m_num ? sqrt((float)(m_num * m_total2 - m_total * m_total)) / m_num : 0.0f; }
+		inline float get_std_dev() const { return m_num ? sqrtf((float)(m_num * m_total2 - m_total * m_total)) / m_num : 0.0f; }
 		inline float get_variance() const { float s = get_std_dev(); return s * s; }
 
 	private:
@@ -3601,7 +3609,7 @@ namespace basisu
 		inline double get_total2() const { return m_total2; }
 
 		inline double get_average() const { return m_num ? m_total / (double)m_num : 0.0f; };
-		inline double get_std_dev() const { return m_num ? sqrt((double)(m_num * m_total2 - m_total * m_total)) / m_num : 0.0f; }
+		inline double get_std_dev() const { return m_num ? std::sqrt((double)(m_num * m_total2 - m_total * m_total)) / m_num : 0.0; }
 		inline double get_variance() const { double s = get_std_dev(); return s * s; }
 
 	private:
@@ -3685,8 +3693,10 @@ namespace basisu
 				vals[i].second = i;
 			}
 
-			std::sort(vals.begin(), vals.end(), [](const std::pair<T, uint32_t>& a, const std::pair<T, uint32_t>& b) {
-				return a.first < b.first;
+			basisu::sort(vals.begin(), vals.end(), [](const std::pair<T, uint32_t>& a, const std::pair<T, uint32_t>& b) {
+				if (a.first != b.first)
+					return a.first < b.first;
+				return a.second < b.second;
 				});
 
 			m_median = vals[n / 2].first;
@@ -3746,13 +3756,13 @@ namespace basisu
 
 			m_range = m_max - m_min;
 
-			m_len = sqrt(m_total_sq);
+			m_len = std::sqrt(m_total_sq);
 
 			const FloatType nd = (FloatType)n;
 
 			m_avg = m_total / nd;
 			m_avg_sq = m_total_sq / nd;
-			m_rms = sqrt(m_avg_sq);
+			m_rms = std::sqrt(m_avg_sq);
 			
 			for (uint32_t i = 0; i < n; i++)
 			{
@@ -3764,7 +3774,7 @@ namespace basisu
 				const FloatType d4 = d3 * d;
 
 				m_var += d2;
-				m_mad += fabs(d);
+				m_mad += std::fabs(d);
 				m_skewness += d3;
 				m_kurtosis += d4;
 			}
@@ -3772,9 +3782,9 @@ namespace basisu
 			m_var /= nd;
 			m_mad /= nd;
 
-			m_std_dev = sqrt(m_var);
+			m_std_dev = std::sqrt(m_var);
 
-			m_coeff_of_var = (m_avg != 0.0f) ? (m_std_dev / fabs(m_avg)) : 0.0f;
+			m_coeff_of_var = (m_avg != 0.0f) ? (m_std_dev / std::fabs(m_avg)) : 0.0f;
 
 			FloatType k3 = m_std_dev * m_std_dev * m_std_dev;
 			FloatType k4 = k3 * m_std_dev;
@@ -3815,7 +3825,7 @@ namespace basisu
 			}
 
 			m_var /= nd;
-			m_std_dev = sqrt(m_var);
+			m_std_dev = std::sqrt(m_var);
 		}
 
 		// Only compute average, variance and standard deviation.
@@ -3864,7 +3874,7 @@ namespace basisu
 			}
 
 			m_var /= nd;
-			m_std_dev = sqrt(m_var);
+			m_std_dev = std::sqrt(m_var);
 		}
 	};
 
@@ -3928,12 +3938,12 @@ namespace basisu
 								
 				if ((pA_stats->m_min >= 0.0f) && (pB_stats->m_min >= 0.0f))
 				{
-					const FloatType ld = log(fa + 1.0f) - log(fb + 1.0f);
+					const FloatType ld = std::log(fa + FloatType(1)) - std::log(fb + FloatType(1));
 					m_rmsle += ld * ld;
 				}
 
 				const FloatType diff = fa - fb;
-				const FloatType abs_diff = fabs(diff);
+				const FloatType abs_diff = std::fabs(diff);
 				
 				m_mse += diff * diff;
 				m_mae += abs_diff;
@@ -3950,10 +3960,10 @@ namespace basisu
 
 			const FloatType nd = (FloatType)n;
 			
-			m_euclidean_dist = sqrt(m_mse);
+			m_euclidean_dist = std::sqrt(m_mse);
 
 			m_mse /= nd;
-			m_rmse = sqrt(m_mse);
+			m_rmse = std::sqrt(m_mse);
 
 			m_mae /= nd;
 
@@ -3964,7 +3974,7 @@ namespace basisu
 				m_pearson = m_cov / dv;
 
 			if ((pA_stats->m_min >= 0.0) && (pB_stats->m_min >= 0.0f))
-				m_rmsle = sqrt(m_rmsle / nd);
+				m_rmsle = std::sqrt(m_rmsle / nd);
 
 			FloatType c = pA_stats->m_len * pB_stats->m_len;
 			if (c != 0.0f)
@@ -4011,10 +4021,10 @@ namespace basisu
 
 			const FloatType nd = (FloatType)n;
 
-			m_euclidean_dist = sqrt(m_mse);
+			m_euclidean_dist = std::sqrt(m_mse);
 
 			m_mse /= nd;
-			m_rmse = sqrt(m_mse);
+			m_rmse = std::sqrt(m_mse);
 
 			m_cov /= nd;
 
@@ -4061,10 +4071,10 @@ namespace basisu
 
 			const FloatType nd = (FloatType)n;
 
-			m_euclidean_dist = sqrt(m_mse);
+			m_euclidean_dist = std::sqrt(m_mse);
 
 			m_mse /= nd;
-			m_rmse = sqrt(m_mse);
+			m_rmse = std::sqrt(m_mse);
 						
 			m_cov /= nd;
 		}
@@ -4189,18 +4199,18 @@ namespace basisu
 			const double n = (double)m_samples.size();
 
 			s.m_avg = total / n;
-			s.m_std_dev = sqrt((n * total2 - total * total)) / n;
+			s.m_std_dev = std::sqrt((n * total2 - total * total)) / n;
 			s.m_var = (n * total2 - total * total) / (n * n);
 
 			double sc = 0;
 			for (size_t i = 0; i < m_samples.size(); i++)
 			{
 				const double v = m_samples[i];
-				s.m_mad += fabs(v - s.m_avg);
+				s.m_mad += std::fabs(v - s.m_avg);
 
 				sc += basisu::square(v - s.m_avg);
 			}
-			sc = sqrt(sc / n);
+			sc = std::sqrt(sc / n);
 
 			s.m_mad /= n;
 		}

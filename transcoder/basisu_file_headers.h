@@ -139,6 +139,36 @@ namespace basist
 
 		cXUBC7 = 33,
 
+		// Standard (non-Basis) BC block formats, only valid as the format of a KTX2 file read by ktx2_transcoder (vkFormat BC1-5/BC7, BC6H UFLOAT).
+		// They are never valid in a .basis file and the encoder can't produce them (basis_tex_format_is_encodable() is false).
+		cBC1 = 34,
+		cBC2 = 35,
+		cBC3 = 36,
+		cBC4 = 37,
+		cBC5 = 38,
+		cBC7 = 39,
+		cBC6H = 40,		// HDR (unsigned float, VK_FORMAT_BC6H_UFLOAT_BLOCK only)
+
+		// Standard (non-Basis) ASTC HDR 4x4, only valid as the format of a KTX2 file read by ktx2_transcoder (vkFormat ASTC_4x4_SFLOAT_BLOCK
+		// with DFD color model ASTC, not the UASTC HDR 4x4 DFD model). Never valid in a .basis file; the encoder can't produce it (not encodable).
+		cASTC_HDR_4x4 = 41,
+
+		// Standard (non-Basis) ASTC HDR at the remaining 2D block sizes (vkFormat ASTC_WxH_SFLOAT_BLOCK with DFD color model ASTC), only valid as the
+		// format of a KTX2 file read by ktx2_transcoder, like cASTC_HDR_4x4 above. Never valid in a .basis file; the encoder can't produce them (not encodable).
+		// The order is the ASTC LDR order above (by total # of samples), without 4x4 and 6x6 (cASTC_HDR_4x4 = 41; ASTC HDR 6x6 is cASTC_HDR_6x6 = 3).
+		cASTC_HDR_5x4 = 42,
+		cASTC_HDR_5x5 = 43,
+		cASTC_HDR_6x5 = 44,
+		cASTC_HDR_8x5 = 45,
+		cASTC_HDR_8x6 = 46,
+		cASTC_HDR_10x5 = 47,
+		cASTC_HDR_10x6 = 48,
+		cASTC_HDR_8x8 = 49,
+		cASTC_HDR_10x8 = 50,
+		cASTC_HDR_10x10 = 51,
+		cASTC_HDR_12x10 = 52,
+		cASTC_HDR_12x12 = 53,
+
 		cTotalFormats
 	};
 		
@@ -158,7 +188,22 @@ namespace basist
 	{
 		return (uint32_t)tex_fmt == (uint32_t)basis_tex_format::cXUBC7;
 	}
-		
+
+	// True if the basis_tex_format is one of the standard BC block formats a KTX2 file can contain (cBC1-cBC5, cBC7, cBC6H): KTX2-read-only.
+	// cBC6H is the only HDR one (basis_tex_format_is_hdr()).
+	inline bool basis_tex_format_is_bc(basis_tex_format tex_fmt)
+	{
+		return ((uint32_t)tex_fmt >= (uint32_t)basis_tex_format::cBC1) && ((uint32_t)tex_fmt <= (uint32_t)basis_tex_format::cBC6H);
+	}
+
+	// True if the basis_tex_format is standard (non-Basis) ASTC HDR, KTX2-read-only (DFD color model ASTC 162): cASTC_HDR_4x4 or cASTC_HDR_5x4-cASTC_HDR_12x12.
+	// Not cASTC_HDR_6x6 (3), which is also a Basis (.basis/KTX2) format with its own rules, and not UASTC HDR 4x4.
+	inline bool basis_tex_format_is_std_astc_hdr(basis_tex_format tex_fmt)
+	{
+		return ((uint32_t)tex_fmt == (uint32_t)basis_tex_format::cASTC_HDR_4x4) ||
+			(((uint32_t)tex_fmt >= (uint32_t)basis_tex_format::cASTC_HDR_5x4) && ((uint32_t)tex_fmt <= (uint32_t)basis_tex_format::cASTC_HDR_12x12));
+	}
+
 	inline void get_basis_tex_format_block_size(basis_tex_format tex_fmt, uint32_t &width, uint32_t &height)
 	{
 		switch (tex_fmt)
@@ -197,8 +242,28 @@ namespace basist
 		case basis_tex_format::cASTC_LDR_12x10: width = 12; height = 10; break;
 		case basis_tex_format::cASTC_LDR_12x12: width = 12; height = 12; break;
 		case basis_tex_format::cXUBC7: width = 4; height = 4; break;
+		case basis_tex_format::cBC1:
+		case basis_tex_format::cBC2:
+		case basis_tex_format::cBC3:
+		case basis_tex_format::cBC4:
+		case basis_tex_format::cBC5:
+		case basis_tex_format::cBC7:
+		case basis_tex_format::cBC6H: width = 4; height = 4; break;
+		case basis_tex_format::cASTC_HDR_4x4: width = 4; height = 4; break;
+		case basis_tex_format::cASTC_HDR_5x4: width = 5; height = 4; break;
+		case basis_tex_format::cASTC_HDR_5x5: width = 5; height = 5; break;
+		case basis_tex_format::cASTC_HDR_6x5: width = 6; height = 5; break;
+		case basis_tex_format::cASTC_HDR_8x5: width = 8; height = 5; break;
+		case basis_tex_format::cASTC_HDR_8x6: width = 8; height = 6; break;
+		case basis_tex_format::cASTC_HDR_10x5: width = 10; height = 5; break;
+		case basis_tex_format::cASTC_HDR_10x6: width = 10; height = 6; break;
+		case basis_tex_format::cASTC_HDR_8x8: width = 8; height = 8; break;
+		case basis_tex_format::cASTC_HDR_10x8: width = 10; height = 8; break;
+		case basis_tex_format::cASTC_HDR_10x10: width = 10; height = 10; break;
+		case basis_tex_format::cASTC_HDR_12x10: width = 12; height = 10; break;
+		case basis_tex_format::cASTC_HDR_12x12: width = 12; height = 12; break;
 		default:
-			assert(0);
+			BASIST_ASSERT(0);
 			width = 0;
 			height = 0;
 			break;

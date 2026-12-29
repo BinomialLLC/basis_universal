@@ -2,15 +2,18 @@
 <Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup>
     <ClCompile Include="basisu_tool.cpp" />
-    <ClCompile Include="basisu_text_image.cpp" />
+    <ClCompile Include="basisu_tool_gen_astc.cpp" />
+    <ClCompile Include="basisu_determinism_test.cpp" />
   </ItemGroup>
   <ItemGroup>
     <Manifest Include="basisu.manifest" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="basisu_tool_help.h" />
-    <ClInclude Include="basisu_text_image.h" />
+    <ClInclude Include="basisu_tool_gen_astc.h" />
     <ClInclude Include="basisu_tool_test_codecs.inl" />
+    <ClInclude Include="basisu_tool_etc2_test.inl" />
+    <ClInclude Include="basisu_determinism_goldens.inl" />
   </ItemGroup>
   <ItemGroup>
     <Natvis Include="bu_math_fixed.natvis" />

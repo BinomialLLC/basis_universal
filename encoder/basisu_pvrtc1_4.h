@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #pragma once
+#include <string>
 #include "basisu_gpu_texture.h"
 
 namespace basisu
@@ -463,5 +464,19 @@ namespace basisu
 
 		bool m_uses_alpha;
 	};
+
+	// ---- PVRTC1 2bpp decoding -------------------------------------------------------------------------------------------------------------------
+	// PVRTC version 1, 2 bits per texel (GL_COMPRESSED_RGB(A)_PVRTC_2BPPV1_IMG, VK_FORMAT_PVRTC1_2BPP_*_BLOCK_IMG, PVR v3 pixel formats 0/1),
+	// following the Khronos Data Format Specification's PVRTC chapter (checked against PVRTexLib). It reuses
+	// the 4bpp word layout (pvrtc4_block, get_endpoint_5554()) and Morton word order (pvrtc4_swizzle_uv()) unchanged.
+
+	// Words per dimension of a PVRTC1 2bpp image: max(ceil(width / 8), 2) x max(ceil(height / 4), 2), 8 bytes each.
+	void get_pvrtc1_2bpp_grid(uint32_t width, uint32_t height, uint32_t& words_x, uint32_t& words_y);
+
+	// Decodes a PVRTC1 2bpp image of width x height texels from its words (words_x * words_y * 8 bytes, Morton order, as stored in every
+	// container) into img (resized to width x height only when its size differs; the caller may pre-allocate it to keep allocations
+	// failable). rgb: the RGB variant, whose alpha is always 255. The word grid must be a power of 2 in each dimension. Returns false with
+	// error_msg on a size the decoder can't handle (never asserts on the data); every word pattern is a valid PVRTC1 2bpp word.
+	bool unpack_pvrtc1_2bpp(const void* pWords, size_t data_size, uint32_t width, uint32_t height, bool rgb, image& img, std::string& error_msg);
 
 } // namespace basisu
