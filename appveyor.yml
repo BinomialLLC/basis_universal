@@ -2,8 +2,8 @@
 
 image:
   - macos
-  - Ubuntu2004
-  - Visual Studio 2019
+  - Ubuntu2404
+  - Visual Studio 2026
 
 configuration: Release
 
@@ -26,7 +26,7 @@ build_script:
           exit $LASTEXITCODE
       }
 
-      cmake --build . --config $env:CONFIGURATION
+      cmake --build . --config $env:CONFIGURATION --parallel
       if ($LASTEXITCODE -ne 0) {
           Write-Host "ERROR: Build failed"
           exit $LASTEXITCODE
@@ -50,7 +50,7 @@ build_script:
           exit 1
       fi
 
-      cmake --build . --config ${CONFIGURATION}
+      cmake --build . --config ${CONFIGURATION} --parallel
       if [ $? -ne 0 ]; then
           echo "ERROR: Build failed"
           exit 1
@@ -64,4 +64,4 @@ artifacts:
   # MacOS
   - path: bin/basisu
   # Windows
-  - path: bin\$(CONFIGURATION)\basisu.exe
+  - path: bin\basisu.exe
