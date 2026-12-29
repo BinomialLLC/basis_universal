@@ -3,6 +3,8 @@
 
 # Basis Universal v3.0
 
+[![Build status](https://img.shields.io/appveyor/build/BinomialLLC/basis-universal/master.svg)](https://ci.appveyor.com/project/BinomialLLC/basis-universal)
+
 Basis Universal™ v3.0 is an open-source [supercompressed](http://gamma.cs.unc.edu/GST/gst.pdf) LDR and HDR GPU compressed texture interchange and transcoding system from Binomial LLC targeting the [Khronos `.KTX2`](https://registry.khronos.org/KTX/specs/2.0/ktxspec.v2.html), `.basis`, and [Microsoft `.DDS`](https://learn.microsoft.com/en-us/windows/win32/direct3ddds/dx-graphics-dds-pguide) container formats.
 
 **GPU Textures as Infrastructure:** Our goal is to simplify the encoding and efficient distribution of *portable* LDR and HDR GPU textures, images, and short [animated texture videos](https://github.com/BinomialLLC/basis_universal/wiki/Encoding-ETC1S-and-XUASTC-LDR-Texture-Video) across any GPU, graphics API, or platform — including native desktop/mobile and plain WebAssembly — with rapid transcoding to virtually any GPU texture format released over the past quarter century.
