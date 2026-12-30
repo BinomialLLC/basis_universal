@@ -976,6 +976,7 @@ add_library(basisu_encoder_core OBJECT ${ENCODER_LIB_CORE_SRC_LIST})
 target_link_libraries(basisu_encoder_core PUBLIC basisu_encoder_deps)
 add_library(basisu_encoder STATIC ${ENCODER_LIB_HOOKABLE_SRC_LIST} $<TARGET_OBJECTS:basisu_encoder_core>)
 target_link_libraries(basisu_encoder PUBLIC basisu_encoder_deps)
+target_compile_features(basisu_encoder PUBLIC cxx_std_17)
 
 # The library's own compile definitions (on top of the global flags). basisu_api_test compiles its own copy of the transcoder with
 # exactly these (linked against basisu_encoder_core), so keep them in this one list.
