@@ -54,9 +54,13 @@
 //
 // UASTC RDO m_max_allowed_rms_increase_ratio clamping ([1.0, 100.0]), Debug assert boundary at 1.0f, and no-RMS-increase invariant (Issue #213).
 // Case id: util/uastc_rdo_rms_increase_ratio.
+//
+// etc1_optimizer::init() 64-bit integer pixel color summation (avoids float32 running-sum drift past 2^24 / stall past 2^32, Issue #476).
+// Case id: util/etc1_optimizer_large_cluster_avg.
 #include "api_test.h"
 #include "../encoder/basisu_astc_ldr_common.h"
 #include "../encoder/basisu_astc_ldr_gencode.h"
+#include "../encoder/basisu_etc.h"
 #include "../transcoder/basisu_astc_helpers.h"
 #include "../zstd/zstd.h"
 #include <memory>
@@ -3726,6 +3730,91 @@ namespace at
 				case_fail("basis_compressor(UASTC RDO, ratio=0.5) did not match ratio=1.0 bit-for-bit");
 			if ((ktx_over.size() != ktx_max.size()) || (!ktx_max.empty() && memcmp(ktx_over.data(), ktx_max.data(), ktx_max.size()) != 0))
 				case_fail("basis_compressor(UASTC RDO, ratio=250.0) did not match ratio=100.0 bit-for-bit");
+
+			case_end();
+		}
+
+		// Issue #476: etc1_optimizer::init() must accumulate pixel RGB sums in 64-bit integers so large clusters
+		// (sum > 2^24) do not suffer float32 running-sum precision drift or stall past 2^32.
+		if (case_begin("util/etc1_optimizer_large_cluster_avg"))
+		{
+			const uint32_t kNumPixels = 400000; // ~6.8 MB peak in etc1_optimizer (fast in Debug and ASan/UBSan); sum > 2^24.
+			basisu::vector<basisu::color_rgba> pixels(kNumPixels);
+			basisu::vector<uint8_t> selectors(kNumPixels);
+			basisu::etc1_optimizer opt;
+
+			auto run_opt = [&](bool use_color4, bool refinement, basisu::etc1_optimizer::results& res) -> bool
+			{
+				static const int s_zero_delta[1] = { 0 };
+				basisu::etc1_optimizer::params p;
+				p.m_num_src_pixels = kNumPixels;
+				p.m_pSrc_pixels = pixels.data();
+				p.m_use_color4 = use_color4;
+				p.m_cluster_fit = false;
+				p.m_refinement = refinement;
+				p.m_quality = basisu::cETCQualityMedium;
+				p.m_perceptual = false;
+				p.m_pScan_deltas = s_zero_delta;
+				p.m_scan_delta_size = 1;
+
+				res = {};
+				res.m_pSelectors = selectors.data();
+				opt.init(p, res);
+				return opt.compute();
+			};
+
+			// 1. 5-bit base color (limit=31): (127, 210, 251) -> exact quantized (15, 26, 31).
+			//    A float32 running sum drifts to (127.67, 208.80, 250.33) -> (16, 25, 30) on all 3 channels.
+			for (uint32_t i = 0; i < kNumPixels; i++)
+				pixels[i].set(127, 210, 251, 255);
+			{
+				basisu::etc1_optimizer::results res;
+				if (!run_opt(false, false, res))
+					case_fail("5-bit etc1_optimizer::compute() failed");
+				else if ((res.m_block_color_unscaled.r != 15) || (res.m_block_color_unscaled.g != 26) || (res.m_block_color_unscaled.b != 31) || res.m_block_color4 || (res.m_n != kNumPixels))
+					case_fail("5-bit quantized average got (%u,%u,%u) color4=%d n=%u (expected (15,26,31) color4=0 n=%u)",
+						res.m_block_color_unscaled.r, res.m_block_color_unscaled.g, res.m_block_color_unscaled.b, (int)res.m_block_color4, res.m_n, kNumPixels);
+			}
+
+			// 2. 4-bit base color (limit=15): (127, 196, 246) -> exact quantized (7, 12, 14).
+			//    A float32 running sum drifts to (127.67, 195.42, 247.32) -> (8, 11, 15) on all 3 channels.
+			for (uint32_t i = 0; i < kNumPixels; i++)
+				pixels[i].set(127, 196, 246, 255);
+			{
+				basisu::etc1_optimizer::results res;
+				if (!run_opt(true, false, res))
+					case_fail("4-bit etc1_optimizer::compute() failed");
+				else if ((res.m_block_color_unscaled.r != 7) || (res.m_block_color_unscaled.g != 12) || (res.m_block_color_unscaled.b != 14) || !res.m_block_color4 || (res.m_n != kNumPixels))
+					case_fail("4-bit quantized average got (%u,%u,%u) color4=%d n=%u (expected (7,12,14) color4=1 n=%u)",
+						res.m_block_color_unscaled.r, res.m_block_color_unscaled.g, res.m_block_color_unscaled.b, (int)res.m_block_color4, res.m_n, kNumPixels);
+			}
+
+			// 3. Order-independent exact average on mixed cluster: 200k*(255,255,255) + 200k*(247,247,247) -> exact avg 251 -> base5 (31,31,31) with 0 error.
+			for (uint32_t i = 0; i < kNumPixels / 2; i++)
+				pixels[i].set(255, 255, 255, 255);
+			for (uint32_t i = kNumPixels / 2; i < kNumPixels; i++)
+				pixels[i].set(247, 247, 247, 255);
+			basisu::etc1_optimizer::results res_a;
+			if (!run_opt(false, true, res_a))
+				case_fail("mixed cluster (order A) etc1_optimizer::compute() failed");
+
+			for (uint32_t i = 0; i < kNumPixels / 2; i++)
+				pixels[i].set(247, 247, 247, 255);
+			for (uint32_t i = kNumPixels / 2; i < kNumPixels; i++)
+				pixels[i].set(255, 255, 255, 255);
+			basisu::etc1_optimizer::results res_b;
+			if (!run_opt(false, true, res_b))
+				case_fail("mixed cluster (order B) etc1_optimizer::compute() failed");
+
+			if ((res_a.m_error != 0) || (res_b.m_error != 0) ||
+				(res_a.m_block_color_unscaled.r != 31) || (res_a.m_block_color_unscaled.g != 31) || (res_a.m_block_color_unscaled.b != 31) ||
+				(res_b.m_block_color_unscaled.r != 31) || (res_b.m_block_color_unscaled.g != 31) || (res_b.m_block_color_unscaled.b != 31) ||
+				(res_a.m_block_inten_table != res_b.m_block_inten_table))
+			{
+				case_fail("mixed cluster expected (31,31,31) err=0 in both orders; got A=(%u,%u,%u) tbl=%u err=%llu, B=(%u,%u,%u) tbl=%u err=%llu",
+					res_a.m_block_color_unscaled.r, res_a.m_block_color_unscaled.g, res_a.m_block_color_unscaled.b, res_a.m_block_inten_table, (unsigned long long)res_a.m_error,
+					res_b.m_block_color_unscaled.r, res_b.m_block_color_unscaled.g, res_b.m_block_color_unscaled.b, res_b.m_block_inten_table, (unsigned long long)res_b.m_error);
+			}
 
 			case_end();
 		}
