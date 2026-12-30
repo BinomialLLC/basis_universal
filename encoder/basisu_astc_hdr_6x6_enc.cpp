@@ -2220,6 +2220,7 @@ struct smooth_map_params
 	}
 };
 
+// Intentionally process-lifetime global lookup table (3,168 bytes allocated once in basisu_encoder_init() and reclaimed by the OS on exit; Valgrind reports it as "still reachable", not a leak).
 Resampler::Contrib_List* g_contrib_lists[7]; // 1-6
 
 static void init_contrib_lists()
