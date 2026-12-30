@@ -27989,15 +27989,23 @@ namespace basist
 		level_info.m_total_blocks = num_blocks_x * num_blocks_y;
 		level_info.m_alpha_flag = m_has_alpha;
 		level_info.m_iframe_flag = false;
-		
-		if (m_etc1s_image_descs.size())
-		{
-			const uint32_t etc1s_image_index =
-				(level_index * basisu::maximum<uint32_t>(m_header.m_layer_count, 1) * m_header.m_face_count) +
-				layer_index * m_header.m_face_count +
-				face_index;
 
-			level_info.m_iframe_flag = (m_etc1s_image_descs[etc1s_image_index].m_image_flags & KTX2_IMAGE_IS_P_FRAME) == 0;
+		if (m_format == basis_tex_format::cETC1S)
+		{
+			if (m_etc1s_image_descs.size())
+			{
+				const uint32_t etc1s_image_index =
+					(level_index * basisu::maximum<uint32_t>(m_header.m_layer_count, 1) * m_header.m_face_count) +
+					layer_index * m_header.m_face_count +
+					face_index;
+
+				level_info.m_iframe_flag = (m_etc1s_image_descs[etc1s_image_index].m_image_flags & KTX2_IMAGE_IS_P_FRAME) == 0;
+			}
+		}
+		else
+		{
+			// All non-ETC1S formats (UASTC LDR/HDR, ASTC LDR/HDR, XUASTC LDR, XUBC7, BC) have independent frames.
+			level_info.m_iframe_flag = m_is_video;
 		}
 
 		return true;

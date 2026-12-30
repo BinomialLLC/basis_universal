@@ -2526,6 +2526,238 @@ namespace at
 			}
 			case_end();
 		}
+
+		// Issue #259: KTX2 m_iframe_flag semantics across ETC1S & non-ETC1S videos (with KTXanimData) and non-ETC1S still textures.
+		if (case_begin("quiet/ktx2_video_iframe_flag"))
+		{
+			auto make_frame = [](uint32_t w, uint32_t h, uint32_t frame_idx) -> basisu::image
+			{
+				basisu::image img(w, h);
+				for (uint32_t y = 0; y < h; y++)
+				{
+					for (uint32_t x = 0; x < w; x++)
+					{
+						const uint32_t r = ((x * 13u + frame_idx * 53u) ^ (y * 7u)) & 255u;
+						const uint32_t g = ((y * 17u + frame_idx * 37u) + x * 3u) & 255u;
+						const uint32_t b = (((x + y) * 11u) + frame_idx * 71u) & 255u;
+						img(x, y).set((uint8_t)r, (uint8_t)g, (uint8_t)b, 255);
+					}
+				}
+				return img;
+			};
+
+			auto encode_ktx2 = [&](basis_tex_format fmt, basist::basis_texture_type tex_type, uint32_t num_layers, bool zstd, bool add_anim_data, bytes& out_ktx2) -> bool
+			{
+				basisu::job_pool jpool(1);
+				basisu::basis_compressor_params params;
+				const int quality = (fmt == basis_tex_format::cETC1S) ? 75 : -1;
+				params.set_format_mode_and_quality_effort(fmt, quality, 0);
+				params.m_status_output = false;
+				params.m_create_ktx2_file = true;
+				params.m_ktx2_uastc_supercompression = zstd ? basist::KTX2_SS_ZSTANDARD : basist::KTX2_SS_NONE;
+				params.m_tex_type = tex_type;
+				params.m_mip_gen = false;
+				params.m_multithreading = false;
+				params.m_pJob_pool = &jpool;
+
+				for (uint32_t i = 0; i < num_layers; i++)
+					params.m_source_images.push_back(make_frame(16, 16, i));
+
+				if (add_anim_data)
+				{
+					basist::key_value kv;
+					const char* pKey = "KTXanimData";
+					kv.m_key.resize(strlen(pKey) + 1);
+					memcpy(kv.m_key.data(), pKey, kv.m_key.size());
+					basist::ktx2_animdata ad;
+					ad.m_duration = 1;
+					ad.m_timescale = 24;
+					ad.m_loopcount = 0;
+					kv.m_value.resize(sizeof(ad));
+					memcpy(kv.m_value.data(), &ad, sizeof(ad));
+					params.m_key_values.push_back(kv);
+				}
+
+				basisu::basis_compressor comp;
+				if ((!comp.init(params)) || (comp.process() != basisu::basis_compressor::cECSuccess))
+					return false;
+
+				out_ktx2 = comp.get_output_ktx2_file();
+				return !out_ktx2.empty();
+			};
+
+			// 1) 4-frame ETC1S KTX2 video (with KTXanimData):
+			//    Before start_transcoding(): m_iframe_flag == false on all frames (0..3).
+			//    After  start_transcoding(): frame 0 == true, frames 1..3 == false (both C++ & C API).
+			{
+				bytes ktx2;
+				if (!encode_ktx2(basis_tex_format::cETC1S, basist::cBASISTexTypeVideoFrames, 4, false, true, ktx2))
+					case_fail("ETC1S 4-frame video encode failed");
+				else
+				{
+					ktx2_transcoder kt;
+					const uint64_t ch = bt_ktx2_open(capi_ptr(ktx2.data()), ktx2.size_u32());
+					if ((!kt.init(ktx2.data(), ktx2.size_u32())) || (!ch))
+						case_fail("ETC1S 4-frame video open/init failed");
+					else
+					{
+						if ((!kt.is_video()) || (!bt_ktx2_is_video(ch)))
+							case_fail("ETC1S 4-frame video: is_video() false before start_transcoding()");
+
+						for (uint32_t f = 0; f < 4; f++)
+						{
+							ktx2_image_level_info li;
+							if (!kt.get_image_level_info(li, 0, f, 0))
+								case_fail("ETC1S video frame %u: get_image_level_info failed before start_transcoding()", f);
+							else if (li.m_iframe_flag)
+								case_fail("ETC1S video frame %u: m_iframe_flag was true before start_transcoding()", f);
+
+							if (bt_ktx2_get_level_iframe_flag(ch, 0, f, 0) != 0)
+								case_fail("ETC1S video frame %u: bt_ktx2_get_level_iframe_flag was true before start_transcoding()", f);
+						}
+
+						if ((!kt.start_transcoding()) || (!bt_ktx2_start_transcoding(ch)))
+							case_fail("ETC1S 4-frame video start_transcoding() failed");
+						else
+						{
+							for (uint32_t f = 0; f < 4; f++)
+							{
+								const bool expected = (f == 0);
+								ktx2_image_level_info li;
+								if (!kt.get_image_level_info(li, 0, f, 0))
+									case_fail("ETC1S video frame %u: get_image_level_info failed after start_transcoding()", f);
+								else if (li.m_iframe_flag != expected)
+									case_fail("ETC1S video frame %u: m_iframe_flag=%u, expected %u", f, (uint32_t)li.m_iframe_flag, (uint32_t)expected);
+
+								const bool c_flag = (bt_ktx2_get_level_iframe_flag(ch, 0, f, 0) != 0);
+								if (c_flag != expected)
+									case_fail("ETC1S video frame %u: bt_ktx2_get_level_iframe_flag=%u, expected %u", f, (uint32_t)c_flag, (uint32_t)expected);
+							}
+						}
+					}
+					bt_ktx2_close(ch);
+				}
+			}
+
+			// 2) 4-frame non-ETC1S KTX2 videos (UASTC LDR 4x4 plain & Zstd, XUASTC LDR, XUBC7, with KTXanimData):
+			//    is_video() == true, every frame 0..3 reports m_iframe_flag == true (C++ & C API), and random-access seek [3,1,2,0] is 0-bit identical to [0,1,2,3].
+			struct video_case { const char* m_pName; basis_tex_format m_fmt; bool m_zstd; };
+			static const video_case s_video_cases[] =
+			{
+				{ "uastc_ldr_4x4_plain", basis_tex_format::cUASTC_LDR_4x4, false },
+				{ "uastc_ldr_4x4_zstd",  basis_tex_format::cUASTC_LDR_4x4, true  },
+				{ "xuastc_ldr_4x4",      basis_tex_format::cXUASTC_LDR_4x4, false },
+				{ "xubc7",               basis_tex_format::cXUBC7,         false },
+			};
+
+			for (const video_case& vc : s_video_cases)
+			{
+				bytes ktx2;
+				if (!encode_ktx2(vc.m_fmt, basist::cBASISTexTypeVideoFrames, 4, vc.m_zstd, true, ktx2))
+				{
+					case_fail("%s 4-frame video encode failed", vc.m_pName);
+					continue;
+				}
+
+				ktx2_transcoder kt_seq, kt_seek;
+				const uint64_t ch = bt_ktx2_open(capi_ptr(ktx2.data()), ktx2.size_u32());
+				if ((!kt_seq.init(ktx2.data(), ktx2.size_u32())) || (!kt_seq.start_transcoding()) || (!ch) || (!bt_ktx2_start_transcoding(ch)))
+				{
+					case_fail("%s 4-frame video open/start_transcoding failed", vc.m_pName);
+					bt_ktx2_close(ch);
+					continue;
+				}
+
+				if ((!kt_seq.is_video()) || (!bt_ktx2_is_video(ch)))
+					case_fail("%s 4-frame video: is_video() returned false", vc.m_pName);
+
+				bytes seq_frames[4];
+				const uint32_t pixels = 16u * 16u;
+				for (uint32_t f = 0; f < 4; f++)
+				{
+					ktx2_image_level_info li;
+					if (!kt_seq.get_image_level_info(li, 0, f, 0))
+						case_fail("%s video frame %u: get_image_level_info failed", vc.m_pName, f);
+					else if (!li.m_iframe_flag)
+						case_fail("%s video frame %u: m_iframe_flag=false, expected true", vc.m_pName, f);
+
+					if (bt_ktx2_get_level_iframe_flag(ch, 0, f, 0) == 0)
+						case_fail("%s video frame %u: bt_ktx2_get_level_iframe_flag=false, expected true", vc.m_pName, f);
+
+					seq_frames[f].resize(pixels * 4u);
+					if (!kt_seq.transcode_image_level(0, f, 0, seq_frames[f].data(), pixels, transcoder_texture_format::cTFRGBA32))
+						case_fail("%s video frame %u: sequential RGBA32 transcode failed", vc.m_pName, f);
+				}
+				bt_ktx2_close(ch);
+
+				// Random-access seek verification on a fresh transcoder: [3, 1, 2, 0] must be 0-bit identical to [0, 1, 2, 3].
+				if ((!kt_seek.init(ktx2.data(), ktx2.size_u32())) || (!kt_seek.start_transcoding()))
+					case_fail("%s 4-frame video fresh seek transcoder init/start failed", vc.m_pName);
+				else
+				{
+					static const uint32_t s_seek_order[4] = { 3, 1, 2, 0 };
+					for (uint32_t idx = 0; idx < 4; idx++)
+					{
+						const uint32_t f = s_seek_order[idx];
+						bytes seek_buf(pixels * 4u);
+						if (!kt_seek.transcode_image_level(0, f, 0, seek_buf.data(), pixels, transcoder_texture_format::cTFRGBA32))
+							case_fail("%s video frame %u: random-access seek transcode failed", vc.m_pName, f);
+						else if ((seek_buf.size() != seq_frames[f].size()) || (memcmp(seek_buf.data(), seq_frames[f].data(), seek_buf.size()) != 0))
+							case_fail("%s video frame %u: random-access seek output differed from sequential transcode", vc.m_pName, f);
+					}
+				}
+			}
+
+			// 3) Non-ETC1S still KTX2 textures (UASTC LDR 4x4, XUASTC LDR, XUBC7; 2D & 2D array without KTXanimData):
+			//    is_video() == false and m_iframe_flag == false on every layer (0 change vs master).
+			struct still_case { const char* m_pName; basis_tex_format m_fmt; basist::basis_texture_type m_type; uint32_t m_layers; };
+			static const still_case s_still_cases[] =
+			{
+				{ "uastc_2d",        basis_tex_format::cUASTC_LDR_4x4,   basist::cBASISTexType2D,      1 },
+				{ "uastc_2d_array",  basis_tex_format::cUASTC_LDR_4x4,   basist::cBASISTexType2DArray, 3 },
+				{ "xuastc_2d",       basis_tex_format::cXUASTC_LDR_4x4,  basist::cBASISTexType2D,      1 },
+				{ "xuastc_2d_array", basis_tex_format::cXUASTC_LDR_4x4,  basist::cBASISTexType2DArray, 3 },
+				{ "xubc7_2d",        basis_tex_format::cXUBC7,           basist::cBASISTexType2D,      1 },
+				{ "xubc7_2d_array",  basis_tex_format::cXUBC7,           basist::cBASISTexType2DArray, 3 },
+			};
+
+			for (const still_case& sc : s_still_cases)
+			{
+				bytes ktx2;
+				if (!encode_ktx2(sc.m_fmt, sc.m_type, sc.m_layers, false, false, ktx2))
+				{
+					case_fail("%s still encode failed", sc.m_pName);
+					continue;
+				}
+
+				ktx2_transcoder kt;
+				const uint64_t ch = bt_ktx2_open(capi_ptr(ktx2.data()), ktx2.size_u32());
+				if ((!kt.init(ktx2.data(), ktx2.size_u32())) || (!kt.start_transcoding()) || (!ch) || (!bt_ktx2_start_transcoding(ch)))
+				{
+					case_fail("%s still open/start_transcoding failed", sc.m_pName);
+					bt_ktx2_close(ch);
+					continue;
+				}
+
+				if (kt.is_video() || bt_ktx2_is_video(ch))
+					case_fail("%s still: is_video() returned true", sc.m_pName);
+
+				for (uint32_t layer = 0; layer < sc.m_layers; layer++)
+				{
+					ktx2_image_level_info li;
+					if (!kt.get_image_level_info(li, 0, layer, 0))
+						case_fail("%s still layer %u: get_image_level_info failed", sc.m_pName, layer);
+					else if (li.m_iframe_flag)
+						case_fail("%s still layer %u: m_iframe_flag=true, expected false", sc.m_pName, layer);
+
+					if (bt_ktx2_get_level_iframe_flag(ch, 0, layer, 0) != 0)
+						case_fail("%s still layer %u: bt_ktx2_get_level_iframe_flag=true, expected false", sc.m_pName, layer);
+				}
+				bt_ktx2_close(ch);
+			}
+
+			case_end();
+		}
 	}
 
 	// ---------------------------------------------------------------------------------------------------------------------------------------

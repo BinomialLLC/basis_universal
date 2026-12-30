@@ -1807,7 +1807,7 @@ namespace basist
 		// true if the file has alpha data (the file-level flag: KTX2 DFD, or DDS format; the same for every level/layer/face)
 		bool m_alpha_flag;
 
-		// true if the image is an I-Frame. Currently, for ETC1S textures, the first frame will always be an I-Frame, and subsequent frames will always be P-Frames.
+		// true if the image is an I-Frame. Non-ETC1S KTX2 videos report true for every frame (independent frames), while ETC1S reports true for I-frames and false for P-frames (valid after start_transcoding()).
 		bool m_iframe_flag;
 	};
 

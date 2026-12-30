@@ -19699,7 +19699,7 @@ namespace basist
 		// true if the file has alpha data (the file-level flag: KTX2 DFD, or DDS format; the same for every level/layer/face)
 		bool m_alpha_flag;
 
-		// true if the image is an I-Frame. Currently, for ETC1S textures, the first frame will always be an I-Frame, and subsequent frames will always be P-Frames.
+		// true if the image is an I-Frame. Non-ETC1S KTX2 videos report true for every frame (independent frames), while ETC1S reports true for I-frames and false for P-frames (valid after start_transcoding()).
 		bool m_iframe_flag;
 	};
 
@@ -57869,15 +57869,23 @@ namespace basist
 		level_info.m_total_blocks = num_blocks_x * num_blocks_y;
 		level_info.m_alpha_flag = m_has_alpha;
 		level_info.m_iframe_flag = false;
-		
-		if (m_etc1s_image_descs.size())
-		{
-			const uint32_t etc1s_image_index =
-				(level_index * basisu::maximum<uint32_t>(m_header.m_layer_count, 1) * m_header.m_face_count) +
-				layer_index * m_header.m_face_count +
-				face_index;
 
-			level_info.m_iframe_flag = (m_etc1s_image_descs[etc1s_image_index].m_image_flags & KTX2_IMAGE_IS_P_FRAME) == 0;
+		if (m_format == basis_tex_format::cETC1S)
+		{
+			if (m_etc1s_image_descs.size())
+			{
+				const uint32_t etc1s_image_index =
+					(level_index * basisu::maximum<uint32_t>(m_header.m_layer_count, 1) * m_header.m_face_count) +
+					layer_index * m_header.m_face_count +
+					face_index;
+
+				level_info.m_iframe_flag = (m_etc1s_image_descs[etc1s_image_index].m_image_flags & KTX2_IMAGE_IS_P_FRAME) == 0;
+			}
+		}
+		else
+		{
+			// All non-ETC1S formats (UASTC LDR/HDR, ASTC LDR/HDR, XUASTC LDR, XUBC7, BC) have independent frames.
+			level_info.m_iframe_flag = m_is_video;
 		}
 
 		return true;
