@@ -7,9 +7,8 @@ layered on the library's plain C API (`bu_*` compression, `bt_*` transcoding,
 see the wiki's "Pure C API" pages), using either:
 
 - native modules (`basisu_python` / `basisu_transcoder_python`, `.so` on
-  Linux/macOS, `.pyd` on Windows, built for one Python version — prebuilt
-  native wheels for Python 3.11+ are published on PyPI via `pip install basisu`,
-  or build from source), or
+  Linux/macOS, `.pyd` on Windows, built locally from source for your Python
+  3.11+ version via CMake or `python/build_wheel.py`), or
 - the WASM fallback: the single threaded WASI modules in `wasm/`
   (`basisu_module_st.wasm`, `basisu_transcoder_module_st.wasm`), run with the
   `wasmtime` package. Slower, and single threaded (no encoder threads, no

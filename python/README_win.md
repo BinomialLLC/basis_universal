@@ -4,9 +4,9 @@ Windows Native Python Build Instructions
 This project uses pybind11 to build Python .pyd extension modules on Windows.
 Because Windows installs multiple Python versions, and a .pyd only loads into the
 Python version it was built for, you must follow these steps exactly. The steps
-below use Python 3.12 as an example (for prebuilt Python 3.11+ native wheels on
-Windows, use `pip install basisu`); for another version, substitute it
-everywhere and use a pybind11 release that supports it.
+below use Python 3.12 as an example (or build/install a local wheel for any
+Python 3.11+ version with `python/build_wheel.py`; see `WHEELS.md`); for another
+version, substitute it everywhere and use a pybind11 release that supports it.
 
 Requirements
 ------------
@@ -82,10 +82,13 @@ PowerShell:
     $env:BASISU_PY_REQUIRE_BACKENDS="native,wasm"
     py -3.12 -m pytest tests -rs
 
-Requiring wasm also needs the wasmtime command line tool (wasmtime.exe) version 39.0.0
-on PATH (or in ~/tools), for tests/test_wasm_mt_modules.py; without a usable one those 3
-tests fail. 40-46 also work; 47 and later dropped the wasi-threads support the *_mt.wasm
-modules need (see readme_wasi.md section 1). Get wasmtime-v39.0.0-x86_64-windows.zip from
+In source-tree runs where you have also built the optional `*_mt.wasm` modules
+into `basisu_py/wasm/`, requiring wasm also needs the wasmtime command line tool
+(wasmtime.exe) version 39.0.0 on PATH (or in ~/tools), for
+tests/test_wasm_mt_modules.py; without a usable one those 3 tests fail (on a
+clean checkout without `*_mt.wasm`, those 3 tests skip). 40-46 also work; 47 and
+later dropped the wasi-threads support the *_mt.wasm modules need (see
+readme_wasi.md section 1). Get wasmtime-v39.0.0-x86_64-windows.zip from
 https://github.com/bytecodealliance/wasmtime/releases/tag/v39.0.0 (this is the command line
 tool; the pip package below is wasmtime-py, the Python WASM backend's runtime).
 

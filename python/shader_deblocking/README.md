@@ -36,7 +36,7 @@ pip install numpy Pillow glfw PyOpenGL
 
 You also need the **Basis Universal Python bindings** (`basisu_py`), which provide the transcoder used to load `.KTX2` files. This sample lives in `python/shader_deblocking/` inside the Basis Universal repo so that `basisu_py` (in `python/`) can be found; `testbed.py` adds the package to `sys.path` automatically by searching upward from its own location, so you can run it from its directory.
 
-When no native module is installed or built for your platform and Python version (e.g., via `pip install basisu` or a source build), `basisu_py` falls back to its WebAssembly backend, which requires the `wasmtime` Python package:
+If you haven't built the native C++ transcoder module into `python/basisu_py/` for your platform and Python version (see `python/README.md` and `python/README_win.md`), `basisu_py` automatically falls back to its bundled WebAssembly backend, which requires the `wasmtime` Python package:
 ```
 pip install wasmtime
 ```

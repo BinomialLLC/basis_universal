@@ -178,7 +178,7 @@ dotnet test BasisUniversal.sln -c Release
 
 - **WebGL / Emscripten** (prebuilt `.wasm`/`.js` already in `webgl/*/build/` for local demos; rebuilding tested with Emscripten 6.0.10 on Linux/macOS/WSL 2): `cd webgl && ./build.sh && ./test_node.sh` (or `./test_node.sh --st-only` for a fast 4-module check; see [`BUILDING.md`](BUILDING.md#3-webgl--emscripten-wasm--local-demos) and [`webgl/README.md`](webgl/README.md)).
 - **WASM / WASI** (WASI SDK 29.0 / 33.0): see [`BUILDING.md`](BUILDING.md#4-wasm-wasi) and [`readme_wasi.md`](readme_wasi.md).
-- **Python** (Python 3.11+): `pip install basisu`, or build from source — see [`BUILDING.md`](BUILDING.md#5-rust-c-python--companion-demos) and [`python/README.md`](python/README.md).
+- **Python** (Python 3.11+): build from source or build/install a local wheel with `python/build_wheel.py` (not yet published on PyPI) — see [`BUILDING.md`](BUILDING.md#5-rust-c-python--companion-demos) and [`python/README.md`](python/README.md).
 - **Single-file transcoder**: see [`contrib/single_file_transcoder/README.md`](contrib/single_file_transcoder/README.md).
 
 ---

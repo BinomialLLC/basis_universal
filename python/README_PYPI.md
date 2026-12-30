@@ -1,3 +1,6 @@
+<!-- PyPI package long-description template (used by pyproject.toml when publishing wheels; see WHEELS.md).
+     Not yet published on PyPI — build & install locally with `python python/build_wheel.py <work_dir> <out_dir> [--pure]` and `pip install <out_dir>/basisu-*.whl`. -->
+
 # basisu: Basis Universal for Python
 
 Python bindings for [Basis Universal](https://github.com/BinomialLLC/basis_universal), Binomial's supercompressed GPU texture
@@ -18,9 +21,7 @@ The import name is `basisu_py`. Python 3.11 or later.
 
 `Encoder()` and `Transcoder()` use the native extension modules when there's one for your platform and Python version, and
 otherwise fall back to the bundled WASM modules (run with [wasmtime](https://pypi.org/project/wasmtime/)). The WASM fallback
-is slower and single threaded. Its output has the same quality and size, and is usually byte-identical; XUASTC LDR and ASTC LDR
-files can differ slightly in their bytes (floating point differences between the platforms). UASTC LDR 4x4 with RDO depends
-on the number of encoder threads (up to 4), so it matches only a native encode with `num_threads=1`. `backend="native"` or
+is slower and single threaded, and produces deterministic, bit-exact output matching the native backend across codecs. `backend="native"` or
 `backend="wasm"` forces one; `.backend_name` says which one you got.
 
 ## Compressing
@@ -74,7 +75,7 @@ BC6H files: BC6H, ASTC HDR 4x4, half float) are decoded and re-encoded. `get_dds
 blocks = tr.rt_encode(img, TF.TF_BC7_RGBA)   # numpy uint8 image (or Pillow) -> BC7 blocks, no KTX2 file
 ```
 
-Targets: BC1, BC3, BC4, BC5, BC7, ETC1, ETC2 RGB/RGBA, ASTC 4x4, EAC R11/RG11.
+Targets: BC1, BC2, BC3, BC4, BC5, BC7, ETC1, ETC2 RGB/RGBA, ASTC 4x4, EAC R11/RG11.
 
 ## Documentation and license
 

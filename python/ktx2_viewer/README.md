@@ -20,7 +20,7 @@ test/development tool, not an end-user application.
 
 ## Running it
 
-Install `basisu` (`pip install basisu` for prebuilt Python 3.11+ native wheels) or build the native modules from source; on Windows, use `py` (matching the Python 3.11+ interpreter with `basisu` / your `.pyd` modules) in place of `python`.
+When run from inside a repo checkout, `ktx2_viewer.py` loads the in-tree `python/basisu_py/` package (using native `.so`/`.pyd` modules you built into `python/basisu_py/`, or falling back to the bundled WASM modules via `wasmtime`). To use an installed local wheel built with `python/build_wheel.py`, run a copy of the script outside the repo. On Windows, use `py` (matching your Python 3.11+ interpreter) in place of `python`.
 
 ```
 pip install glfw PyOpenGL numpy Pillow

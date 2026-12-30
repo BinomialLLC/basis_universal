@@ -170,9 +170,20 @@ Details: [`csharp/README.md`](csharp/README.md).
 
 ### Python (`python/`, Python 3.11+)
 
-To install prebuilt wheels from PyPI: `pip install basisu`.
+The Python package (`basisu`, import name `basisu_py`) is not yet published on PyPI. You can build and install a local wheel or build the native extensions directly in-tree:
 
-To build native extensions from a source checkout (written into `python/basisu_py/`):
+- **Zero-build WASM fallback:** Run `pip install numpy wasmtime` and use `basisu_py` directly from `python/` (automatically uses the bundled single-threaded WASI `.wasm` modules with no build step or C++ compiler needed).
+- **Build & install a local wheel** (requires `pip install setuptools wheel`, plus `pybind11` and a C++17 compiler for native wheels; see [`python/WHEELS.md`](python/WHEELS.md)):
+  ```sh
+  # Native wheel (multithreaded C++ extension + bundled WASM fallback):
+  python python/build_wheel.py build_wheel_work dist
+  pip install dist/basisu-*.whl
+
+  # Or pure-Python WASM wheel (no C++ compiler needed; uses bundled WASI modules via wasmtime):
+  python python/build_wheel.py build_wheel_work dist --pure
+  pip install dist/basisu-*.whl
+  ```
+- **Or build native extensions directly in-tree** (written into `python/basisu_py/`):
 
 - **Linux / macOS** (install `pybind11` and Python headers first, e.g. `sudo apt install pybind11-dev python3-dev` on Ubuntu or `brew install pybind11` on macOS):
   ```sh

@@ -4,15 +4,17 @@ image per encode, KTX2 and .DDS transcoding); the native and WASM modules also e
 the plain C `bu_*` (encoder) and `bt_*` (transcoder) APIs underneath. Not
 everything the C++ API or the command line tool can do is reachable from Python
 yet (e.g. arrays/cubemaps/video from the high-level `Encoder`, .basis
-transcoding). Install it with `pip install basisu` (wheels: see [README_PYPI.md](README_PYPI.md); building them:
-[WHEELS.md](WHEELS.md)).
+transcoding). The package (`basisu`, import name `basisu_py`) is not yet
+published on PyPI — build the native extensions in-tree (below), use the
+bundled single-threaded WASM fallback directly from the repo (`pip install numpy
+wasmtime`), or build & install a local wheel with `python/build_wheel.py` (see
+[WHEELS.md](WHEELS.md); PyPI package template: [README_PYPI.md](README_PYPI.md)).
 
 The Python integration first tries to use native `.so` (Linux/macOS) or `.pyd`
 (Windows) modules in `basisu_py/`. If they aren't built/installed for your Python
 version, it falls back to the slower, single-threaded WASM modules under
 `basisu_py/wasm/` (which require `wasmtime`). Native modules must match the
-Python version you run (the package needs Python 3.11 or later; prebuilt native
-wheels are published on PyPI via `pip install basisu`). Backend
+Python version you run (the package needs Python 3.11 or later). Backend
 selection messages go to the `basisu_py.*` loggers at DEBUG level, the AUTO
 mode fallback to WASM (with the reason) at INFO level (nothing is printed to
 stdout).
@@ -129,12 +131,14 @@ BASISU_PY_REQUIRE_BACKENDS=native,wasm python3 -m pytest tests -rs
 ```
 
 A required backend must also be current: a test that would skip because the
-backend's library predates a feature fails for it instead. In the source tree,
-requiring `wasm` also needs the `wasmtime` command line tool, version 39.0.0
-(40-46 also work; 47 and later dropped the wasi-threads support the `*_mt.wasm`
-modules need, see readme_wasi.md section 1), on PATH or in `~/tools` (it checks
-the `*_mt.wasm` modules, tests/test_wasm_mt_modules.py); without a usable one
-those 3 tests fail.
+backend's library predates a feature fails for it instead. In source-tree runs
+where you have also built the optional `*_mt.wasm` modules into
+`basisu_py/wasm/`, requiring `wasm` also needs the `wasmtime` command line tool,
+version 39.0.0 (40-46 also work; 47 and later dropped the wasi-threads support
+the `*_mt.wasm` modules need, see readme_wasi.md section 1), on PATH or in
+`~/tools` (for `tests/test_wasm_mt_modules.py`); without a usable one those 3
+tests fail (when `*_mt.wasm` are absent, as on a clean checkout, those 3 tests
+skip).
 
 To test the package as installed rather than the source tree,
 `test_installed_wheel.py` builds the wheel, checks that every package file is
