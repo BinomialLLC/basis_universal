@@ -293,7 +293,7 @@ rt-pack never parses or inspects the input file's bytes itself. The format is ch
 name's extension, like basisu (never by sniffing the contents); `image::Limits` cap the size at 16384 x 16384 (basisu's
 limit) and the decoder's allocations at about 3 GiB; a panic inside the library is caught and reported as an error with
 no output. Pixels come from `image`'s stock conversions (`into_luma8`, `into_luma_alpha8`, `into_rgb8`,
-`into_rgba8`), keeping 1-4 channels (gray, gray+alpha, RGB, RGBA). No colour management. basisu decodes with Wuffs, so
+`into_rgba8`), keeping 1-4 channels (gray, gray+alpha, RGB, RGBA). No colour management. basisu decodes with [Wuffs](https://github.com/google/wuffs), so
 **loader differences from basisu are expected** and not bugs: which files are accepted or rejected (truncated or
 malformed files, TGA variants, valid files Wuffs rejects), and some pixels (lossy JPEG / WebP, 16-bit samples rounded
 instead of truncated, PNG colour-key pixels, 16-bit BMP). They can also change the RGBA mark of an ASTC `.ktx2` file (a

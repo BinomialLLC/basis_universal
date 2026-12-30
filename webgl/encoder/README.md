@@ -10,7 +10,7 @@ Requires a recent Emscripten: the build uses the standard `-pthread` and `-m64` 
 
 ### Image file input (`ImageFile`)
 
-The `ImageFile` API (`BASISU_IMAGE_INPUT`) and the vendored **Wuffs** file decoders (`BASISU_IMAGE_DECODER_WUFFS`) are **ON by default** (`transcoderSupportsImageInput()` is true; `-DBASISU_IMAGE_INPUT=OFF` disables Wuffs and makes `ImageFile` a stub; `-DBASISU_IMAGE_DECODER_WUFFS=OFF` keeps raw RGBA `ImageFile.fromRGBA32()` without file decoders). Use `isImageInputSupported(format)` to query which file formats are compiled in. See
+The `ImageFile` API (`BASISU_IMAGE_INPUT`) and the vendored **[Wuffs](https://github.com/google/wuffs)** file decoders (`BASISU_IMAGE_DECODER_WUFFS`) are **ON by default** (`transcoderSupportsImageInput()` is true; `-DBASISU_IMAGE_INPUT=OFF` disables Wuffs and makes `ImageFile` a stub; `-DBASISU_IMAGE_DECODER_WUFFS=OFF` keeps raw RGBA `ImageFile.fromRGBA32()` without file decoders). Use `isImageInputSupported(format)` to query which file formats are compiled in. See
 [../README.md](../README.md#image-file-input-imagefile) for the API and how libjpeg-turbo is fetched and built (once per variant,
 with that variant's flags; offline: `-DFETCHCONTENT_SOURCE_DIR_LIBJPEG_TURBO=<checkout>`). Decoder options (`BASISU_IMAGE_DECODER_WUFFS` is ON by default; `BASISU_SUPPORT_WEBP` and `LIBJPEG` are OFF by default; JPEG XL is transcoder-only):
 

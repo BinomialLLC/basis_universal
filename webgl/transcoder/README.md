@@ -21,7 +21,7 @@ The build makes the same variants as `webgl/encoder` plus a single-threaded SIMD
 | `basis_transcoder_threads_wasm64` | + threads, WASM memory64 | 1,816,467 (728,500) |
 | `basis_transcoder_threads_wasm64_simd` | + threads, memory64, WASM SIMD | 2,159,948 (807,142) |
 
-(emsdk 6.0.10, Release `-O3`, default options: Wuffs + WebP + HDR image input.) `basis_transcoder` and `basis_transcoder_simd` are unchanged by the threaded variants.
+(emsdk 6.0.10, Release `-O3`, default options: [Wuffs](https://github.com/google/wuffs) + WebP + HDR image input.) `basis_transcoder` and `basis_transcoder_simd` are unchanged by the threaded variants.
 
 The threaded modules have the same global job pool API as the threaded encoder modules: `initializeBasisMT(n)` / `setGlobalJobPoolThreads(n)`
 (n extra worker threads, at most `BASISU_WASM_PTHREAD_POOL_SIZE` = 16) and `getGlobalJobPoolThreads()`. **Shut the pool down before your page exits**

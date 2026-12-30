@@ -70,7 +70,7 @@ c++ -O2 -DNDEBUG -std=c++17 -fno-strict-aliasing -ffp-contract=off \
 - On **MSVC**, compile `zstd/zstddeclib.c` as C and `transcoder/basisu_transcoder.cpp` with `/O2 /DNDEBUG /std:c++17` (`/fp:precise` is already the default) and `/DBASISD_SUPPORT_SSE=1` on x86/x64 (or `/DBASISD_SUPPORT_NEON=1` on ARM64).
 - Call `basist::basisu_transcoder_init(true);` once at startup before transcoding (pass `false` to disable SIMD; the old 0-argument overload was removed in v3.0).
 - To drop Zstd (and `zstddeclib.c`), define `-DBASISD_SUPPORT_KTX2_ZSTD=0` (disables Zstd-supercompressed KTX2 and Zstd XUASTC/XUBC7).
-- To enable Wuffs image-file decoding (`basist::image_transcoder`) in a standalone non-CMake build, also pass `-DBASISD_SUPPORT_IMAGE_DECODER_WUFFS=1 -I3rdparty/wuffs` and compile `3rdparty/wuffs/basisu_wuffs.cpp`.
+- To enable [Wuffs](https://github.com/google/wuffs) image-file decoding (`basist::image_transcoder`) in a standalone non-CMake build, also pass `-DBASISD_SUPPORT_IMAGE_DECODER_WUFFS=1 -I3rdparty/wuffs` and compile `3rdparty/wuffs/basisu_wuffs.cpp`.
 - Prefer a single amalgamated source file? Use [`contrib/single_file_transcoder/`](contrib/single_file_transcoder/README.md).
 
 ### C++ Encoder

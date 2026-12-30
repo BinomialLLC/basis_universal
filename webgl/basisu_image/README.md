@@ -7,7 +7,7 @@ A lightweight WebGL test page for the transcoder's `ImageFile` (`basist::image_t
 
 ## Build the modules
 
-The page loads image-enabled transcoder modules from `webgl/basisu_image/build/`. Build with [`webgl/build.sh`](../build.sh) (Wuffs + WebP are ON by default; `libjpeg-turbo` and `libjxl` are opt-in):
+The page loads image-enabled transcoder modules from `webgl/basisu_image/build/`. Build with [`webgl/build.sh`](../build.sh) ([Wuffs](https://github.com/google/wuffs) + WebP are ON by default; `libjpeg-turbo` and `libjxl` are opt-in):
 
 ```bash
 cd webgl

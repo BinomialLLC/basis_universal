@@ -14,7 +14,7 @@
 
 Requires WebAssembly and WebGL support. The WebGL demos are hosted live [here](https://binomial.biz/). For sample image, texture, 3D model, HDRI, and video asset attributions and licenses across all demos, see [`image_license.txt`](image_license.txt).
 
-To build the WebAssembly modules (transcoder, encoder, `basisu_image`, and `basisu_exr`) with [Emscripten](https://emscripten.org/) on Linux, WSL 2, or macOS, run [`webgl/build.sh`](build.sh) (Wuffs image decoders are ON by default; `libjpeg-turbo` and `libjxl` are opt-in):
+To build the WebAssembly modules (transcoder, encoder, `basisu_image`, and `basisu_exr`) with [Emscripten](https://emscripten.org/) on Linux, WSL 2, or macOS, run [`webgl/build.sh`](build.sh) ([Wuffs](https://github.com/google/wuffs) image decoders are ON by default; `libjpeg-turbo` and `libjxl` are opt-in):
 
 ```bash
 cd webgl
