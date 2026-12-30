@@ -2220,14 +2220,49 @@ struct smooth_map_params
 	}
 };
 
-// Intentionally process-lifetime global lookup table (3,168 bytes allocated once in basisu_encoder_init() and reclaimed by the OS on exit; Valgrind reports it as "still reachable", not a leak).
-Resampler::Contrib_List* g_contrib_lists[7]; // 1-6
+// Process-lifetime global lookup table (indices 1..6; 0 unused).
+// Constant-initialized to all-null (zero dynamic init / zero SIOF) and freed automatically at process exit / DLL unload via Resampler::free_clist().
+struct contrib_lists_table
+{
+	Resampler::Contrib_List* m_lists[7]; // 1-6
+
+	constexpr contrib_lists_table() noexcept : m_lists{} {}
+	~contrib_lists_table() noexcept { clear(); }
+
+	contrib_lists_table(const contrib_lists_table&) = delete;
+	contrib_lists_table& operator=(const contrib_lists_table&) = delete;
+
+	void init()
+	{
+		for (uint32_t dst_width = 1; dst_width <= 6; dst_width++)
+		{
+			if (!m_lists[dst_width])
+				//m_lists[dst_width] = Resampler::make_clist(6, 6, basisu::Resampler::BOUNDARY_CLAMP, gaussian_filter, BASISU_GAUSSIAN_FILTER_SUPPORT, 6.0f / (float)dst_width, 0.0f);
+				m_lists[dst_width] = Resampler::make_clist(6, 6, basisu::Resampler::BOUNDARY_CLAMP, gaussian_filter, BASISU_BELL_FILTER_SUPPORT, 6.0f / (float)dst_width, 0.0f);
+		}
+	}
+
+	void clear() noexcept
+	{
+		for (uint32_t i = 0; i < 7; i++)
+		{
+			Resampler::free_clist(m_lists[i]);
+			m_lists[i] = nullptr;
+		}
+	}
+
+	Resampler::Contrib_List* operator[](uint32_t idx) const
+	{
+		assert(idx < 7);
+		return m_lists[idx];
+	}
+};
+
+static contrib_lists_table g_contrib_lists;
 
 static void init_contrib_lists()
 {
-	for (uint32_t dst_width = 1; dst_width <= 6; dst_width++)
-		//g_contrib_lists[dst_width] = Resampler::make_clist(6, 6, basisu::Resampler::BOUNDARY_CLAMP, gaussian_filter, BASISU_GAUSSIAN_FILTER_SUPPORT, 6.0f / (float)dst_width, 0.0f);
-		g_contrib_lists[dst_width] = Resampler::make_clist(6, 6, basisu::Resampler::BOUNDARY_CLAMP, gaussian_filter, BASISU_BELL_FILTER_SUPPORT, 6.0f / (float)dst_width, 0.0f);
+	g_contrib_lists.init();
 }
 
 #if 0
