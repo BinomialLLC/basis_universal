@@ -335,6 +335,7 @@ namespace basisu
 
 		T operator= (T v)
 		{
+			// TODO: For floating-point T (e.g., param<float>), clamp<T>() passes NaN through unclamped; guard std::isnan(v) -> m_def.
 			m_value = clamp<T>(v, m_min, m_max);
 			m_changed = true;
 			return m_value;

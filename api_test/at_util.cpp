@@ -3757,7 +3757,8 @@ namespace at
 				p.m_pScan_deltas = s_zero_delta;
 				p.m_scan_delta_size = 1;
 
-				res = {};
+				res.clear();
+				res.m_n = kNumPixels;
 				res.m_pSelectors = selectors.data();
 				opt.init(p, res);
 				return opt.compute();
@@ -3814,6 +3815,38 @@ namespace at
 				case_fail("mixed cluster expected (31,31,31) err=0 in both orders; got A=(%u,%u,%u) tbl=%u err=%llu, B=(%u,%u,%u) tbl=%u err=%llu",
 					res_a.m_block_color_unscaled.r, res_a.m_block_color_unscaled.g, res_a.m_block_color_unscaled.b, res_a.m_block_inten_table, (unsigned long long)res_a.m_error,
 					res_b.m_block_color_unscaled.r, res_b.m_block_color_unscaled.g, res_b.m_block_color_unscaled.b, res_b.m_block_inten_table, (unsigned long long)res_b.m_error);
+			}
+
+			// 4. Defensive check on etc1_optimizer::results default init, clear(), null-pointer operator=, and self-assignment.
+			{
+				basisu::etc1_optimizer::results r_empty;
+				if ((r_empty.m_error != 0) || (r_empty.m_n != 0) || (r_empty.m_pSelectors != nullptr) || r_empty.m_block_color4)
+					case_fail("default-constructed etc1_optimizer::results was not zero-initialized");
+
+				uint8_t dst_sel[4] = { 1, 2, 3, 4 };
+				basisu::etc1_optimizer::results r_dst;
+				r_dst.m_n = 4;
+				r_dst.m_pSelectors = dst_sel;
+
+				basisu::etc1_optimizer::results r_null_src;
+				r_null_src.m_n = 4; // non-zero count with null pointer must not dereference or call memmove
+				r_null_src.m_pSelectors = nullptr;
+				r_null_src.m_error = 42;
+				r_dst = r_null_src;
+				if ((r_dst.m_error != 42) || (dst_sel[0] != 1) || (dst_sel[3] != 4))
+					case_fail("results::operator= with null rhs.m_pSelectors misbehaved");
+
+				r_null_src = r_dst; // null destination pointer must not dereference
+				r_dst = *(&r_dst);  // self-assignment must be a no-op
+
+				uint8_t src_sel[4] = { 9, 8, 7, 6 };
+				basisu::etc1_optimizer::results r_src;
+				r_src.m_n = 4;
+				r_src.m_pSelectors = src_sel;
+				r_src.m_error = 7;
+				r_dst = r_src;
+				if ((r_dst.m_error != 7) || (dst_sel[0] != 9) || (dst_sel[3] != 6))
+					case_fail("results::operator= valid selector copy failed");
 			}
 
 			case_end();

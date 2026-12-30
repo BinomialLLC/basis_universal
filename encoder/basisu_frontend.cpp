@@ -2787,6 +2787,7 @@ namespace basisu
 			etc1_optimizer::results cluster_optimizer_results[2];
 			bool results_valid[2] = { false, false };
 
+			// Redundant with etc1_optimizer::results default member initializers, kept conservatively to also zero padding bytes.
 			clear_obj(cluster_optimizer_results);
 
 			basisu::vector<uint8_t> cluster_selectors[2];

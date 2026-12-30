@@ -873,6 +873,7 @@ namespace basisu
 			const uint8_t* pSelectors = &m_best_solution.m_selectors[0];
 			const int* pInten_table = g_etc1_inten_tables[m_best_solution.m_coords.m_inten_table];
 
+			// TODO: delta_sum_r/g/b are 32-bit int and can overflow on clusters > ~11.7M pixels (2^31 / 183); widen to int64_t.
 			int delta_sum_r = 0, delta_sum_g = 0, delta_sum_b = 0;
 			const color_rgba base_color(m_best_solution.m_coords.get_scaled_color());
 			for (uint32_t r = 0; r < n; r++)
