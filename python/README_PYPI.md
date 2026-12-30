@@ -1,7 +1,7 @@
-<!-- PyPI package long-description template (used by pyproject.toml when publishing wheels; see WHEELS.md).
-     Not yet published on PyPI — build & install locally with `python python/build_wheel.py <work_dir> <out_dir> [--pure]` and `pip install <out_dir>/basisu-*.whl`. -->
-
 # basisu: Basis Universal for Python
+
+> [!NOTE]
+> **Not yet published on PyPI.** This file is the PyPI package description template (`pyproject.toml`). Until wheels are uploaded to PyPI, install locally from a repo checkout using `python/build_wheel.py` (below), or run directly from `python/` with `pip install numpy wasmtime`. See [`python/README.md`](README.md) and [`python/WHEELS.md`](WHEELS.md).
 
 Python bindings for [Basis Universal](https://github.com/BinomialLLC/basis_universal), Binomial's supercompressed GPU texture
 codec. Encode images to KTX2 files (ETC1S, UASTC LDR/HDR, XUASTC LDR, ASTC LDR/HDR, XUBC7) and transcode KTX2 files to the GPU
@@ -9,8 +9,10 @@ formats every platform uses (BC1-BC7, ASTC, ETC1/ETC2, PVRTC, uncompressed RGBA 
 and uncompressed) and transcodes them to the same formats, reads standard KTX2 files (e.g. from Khronos KTX-Software) holding BC1-BC7,
 BC6H, ASTC LDR or ASTC HDR (every 2D block size, 4x4 to 12x12) blocks, and real-time encodes plain images straight to GPU block formats.
 
-```
-pip install basisu
+```sh
+# Build and install a local wheel from a repo checkout (add --pure for a zero-compiler WASM wheel):
+python python/build_wheel.py build_wheel_work dist
+pip install dist/basisu-*.whl
 ```
 
 The import name is `basisu_py`. Python 3.11 or later.
