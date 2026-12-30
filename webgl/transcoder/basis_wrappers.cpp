@@ -6307,8 +6307,6 @@ EMSCRIPTEN_BINDINGS(basis_codec) {
     constant("cPackUASTCLevelSlower", static_cast<uint32_t>(cPackUASTCLevelSlower));
     constant("cPackUASTCLevelVerySlow", static_cast<uint32_t>(cPackUASTCLevelVerySlow));
     constant("cPackUASTCLevelMask", static_cast<uint32_t>(cPackUASTCLevelMask));
-    constant("cPackUASTCFavorUASTCError", static_cast<uint32_t>(cPackUASTCFavorUASTCError));
-    constant("cPackUASTCFavorBC7Error", static_cast<uint32_t>(cPackUASTCFavorBC7Error));
     constant("cPackUASTCETC1FasterHints", static_cast<uint32_t>(cPackUASTCETC1FasterHints));
     constant("cPackUASTCETC1FastestHints", static_cast<uint32_t>(cPackUASTCETC1FastestHints));
     constant("cPackUASTCETC1DisableFlipAndIndividual", static_cast<uint32_t>(cPackUASTCETC1DisableFlipAndIndividual));

@@ -48,6 +48,9 @@
 // basisu::det_*f / det_narrow_f32 (cross-libm deterministic binary32 transcendentals): exact bit-pattern values (including N=12 cos
 // 0x3EC3EEFB and 1888-nit forwardPQ 0x3F444B20 -> 0x3F5236DF, det_exp2f vs det_powf(2, x), typed_sqrt), special-value edges,
 // 10k-input FNV-1a golden checksums across all 10 helpers, and out-of-line Win32 x86 ST(0) precision-seal checks. Case ids: util/det_math/<name>.
+//
+// UASTC pack flag clamping & mask invariants (encode_uastc, uastc_rdo / uastc_recompute_hints, ASTC HDR 6x6 4-bit user effort levels).
+// Case id: util/uastc_pack_flags_clamping.
 #include "api_test.h"
 #include "../encoder/basisu_astc_ldr_common.h"
 #include "../encoder/basisu_astc_ldr_gencode.h"
@@ -3281,6 +3284,247 @@ namespace at
 							break;
 					}
 				}
+			}
+			case_end();
+		}
+
+		if (case_begin("util/uastc_pack_flags_clamping"))
+		{
+			// Verify every remaining cPackUASTC* option bit is disjoint from cPackUASTCLevelMask (bits 0..3),
+			// and that all UASTC LDR 4x4 levels and ASTC HDR 6x6 user effort levels fit inside cPackUASTCLevelMask (0xF).
+			static_assert((basisu::cPackUASTCETC1FasterHints & basisu::cPackUASTCLevelMask) == 0, "cPackUASTCETC1FasterHints overlaps cPackUASTCLevelMask");
+			static_assert((basisu::cPackUASTCETC1FastestHints & basisu::cPackUASTCLevelMask) == 0, "cPackUASTCETC1FastestHints overlaps cPackUASTCLevelMask");
+			static_assert((basisu::cPackUASTCETC1DisableFlipAndIndividual & basisu::cPackUASTCLevelMask) == 0, "cPackUASTCETC1DisableFlipAndIndividual overlaps cPackUASTCLevelMask");
+			static_assert((basisu::cPackUASTCFavorSimplerModes & basisu::cPackUASTCLevelMask) == 0, "cPackUASTCFavorSimplerModes overlaps cPackUASTCLevelMask");
+			static_assert(basisu::cPackUASTCLevelVerySlow <= basisu::cPackUASTCLevelMask, "cPackUASTCLevelVerySlow exceeds cPackUASTCLevelMask");
+			static_assert(basisu::cPackUASTCLevelMask >= ::astc_6x6_hdr::ASTC_HDR_6X6_MAX_USER_COMP_LEVEL, "cPackUASTCLevelMask too narrow for ASTC HDR 6x6 user effort levels");
+			static_assert(basisu::cPackUASTCLevelMask == 0xF, "cPackUASTCLevelMask must stay 0xF (4 bits)");
+
+			// 1. encode_uastc(): every out-of-range nibble 5..15 must clamp to cPackUASTCLevelVerySlow (4) bit-for-bit,
+			// never wrapping around (e.g. 8 & 7 == 0 == cPackUASTCLevelFastest); reserved bit 4 (16) must be ignored;
+			// remaining option flags (e.g. cPackUASTCFavorSimplerModes, cPackUASTCETC1FasterHints) must combine cleanly.
+			basisu::color_rgba block_a[16], block_b[16];
+			for (uint32_t y = 0; y < 4; y++)
+			{
+				for (uint32_t x = 0; x < 4; x++)
+				{
+					const uint32_t i = y * 4 + x;
+					block_a[i].set(
+						(uint8_t)(20 + x * 60 + y * 15),
+						(uint8_t)(230 - y * 55 + x * 7),
+						(uint8_t)(((x ^ y) * 73) & 255),
+						(uint8_t)(40 + x * 45 + y * 25));
+					block_b[i].set(
+						(uint8_t)(250 - x * 50 - y * 20),
+						(uint8_t)(30 + y * 55 + ((x & 1) ? 40 : 0)),
+						(uint8_t)(100 + x * 35 - y * 20),
+						255);
+				}
+			}
+
+			const basisu::color_rgba* test_blocks[2] = { block_a, block_b };
+			bool any_diff_from_fastest = false;
+			for (uint32_t bi = 0; bi < 2; bi++)
+			{
+				basist::uastc_block out_vs{}, out_def{}, out_fast{};
+				basisu::encode_uastc(reinterpret_cast<const uint8_t*>(test_blocks[bi]), out_vs, basisu::cPackUASTCLevelVerySlow);
+				basisu::encode_uastc(reinterpret_cast<const uint8_t*>(test_blocks[bi]), out_def, basisu::cPackUASTCLevelDefault);
+				basisu::encode_uastc(reinterpret_cast<const uint8_t*>(test_blocks[bi]), out_fast, basisu::cPackUASTCLevelFastest);
+
+				for (uint32_t lvl = 5; lvl <= 15; lvl++)
+				{
+					basist::uastc_block out_lvl{};
+					basisu::encode_uastc(reinterpret_cast<const uint8_t*>(test_blocks[bi]), out_lvl, lvl);
+					if (memcmp(&out_lvl, &out_vs, sizeof(out_vs)) != 0)
+						case_fail("encode_uastc(block %u, flags=%u) did not match cPackUASTCLevelVerySlow bit-for-bit", bi, lvl);
+				}
+
+				// Reserved bit 4 (16, former cPackUASTCFavorBC7Error) must have no effect.
+				basist::uastc_block out_16{}, out_def_16{};
+				basisu::encode_uastc(reinterpret_cast<const uint8_t*>(test_blocks[bi]), out_16, 16);
+				basisu::encode_uastc(reinterpret_cast<const uint8_t*>(test_blocks[bi]), out_def_16, basisu::cPackUASTCLevelDefault | 16);
+				if (memcmp(&out_16, &out_fast, sizeof(out_fast)) != 0)
+					case_fail("encode_uastc(block %u, flags=16) did not match cPackUASTCLevelFastest bit-for-bit", bi);
+				if (memcmp(&out_def_16, &out_def, sizeof(out_def)) != 0)
+					case_fail("encode_uastc(block %u, flags=Default|16) did not match cPackUASTCLevelDefault bit-for-bit", bi);
+
+				// Out-of-range level combined with remaining option bits must match VerySlow | option bit-for-bit.
+				const uint32_t opt_combo[2] = { basisu::cPackUASTCFavorSimplerModes, basisu::cPackUASTCETC1FasterHints };
+				for (uint32_t opt : opt_combo)
+				{
+					basist::uastc_block out_vs_opt{}, out_8_opt{};
+					basisu::encode_uastc(reinterpret_cast<const uint8_t*>(test_blocks[bi]), out_vs_opt, basisu::cPackUASTCLevelVerySlow | opt);
+					basisu::encode_uastc(reinterpret_cast<const uint8_t*>(test_blocks[bi]), out_8_opt, 8 | opt);
+					if (memcmp(&out_8_opt, &out_vs_opt, sizeof(out_vs_opt)) != 0)
+						case_fail("encode_uastc(block %u, flags=8|0x%X) did not match VerySlow|0x%X bit-for-bit", bi, opt, opt);
+				}
+
+				if (memcmp(&out_vs, &out_fast, sizeof(out_vs)) != 0)
+					any_diff_from_fastest = true;
+			}
+			if (!any_diff_from_fastest)
+				case_fail("encode_uastc test blocks did not distinguish VerySlow from Fastest");
+
+			// 2. uastc_rdo() (and uastc_recompute_hints()): out-of-range level bits 5, 8, and 15 must match VerySlow bit-for-bit.
+			// Include low-contrast blocks (subset channel range <= 51) so compute_etc1_hints()'s
+			// `(level == cPackUASTCLevelVerySlow) ? 8 : ...` branch is genuinely exercised and distinguishes clamped VerySlow from Slower/unclamped.
+			const uint32_t kNumRdoBlocks = 24;
+			basisu::vector<basisu::color_rgba> rdo_pixels(kNumRdoBlocks * 16);
+			basisu::vector<basist::uastc_block> orig_blocks(kNumRdoBlocks);
+			for (uint32_t b = 0; b < kNumRdoBlocks; b++)
+			{
+				for (uint32_t p = 0; p < 16; p++)
+				{
+					const uint32_t x = p & 3, y = p >> 2;
+					if (b < 8)
+					{
+						// High-contrast slightly perturbed copies with varying alpha.
+						const int delta = (int)(b & 3) * 2 - 3;
+						const int r = basisu::clamp<int>((int)(30 + x * 52 + y * 12) + delta, 0, 255);
+						const int g = basisu::clamp<int>((int)(210 - y * 48 + x * 8) - delta, 0, 255);
+						const int bl = basisu::clamp<int>((int)(60 + x * 32 + y * 36) + ((b & 1) ? 3 : -2), 0, 255);
+						const int a = basisu::clamp<int>((int)(90 + x * 36 + y * 18) + (int)(b * 2), 0, 255);
+						rdo_pixels[b * 16 + p].set(r, g, bl, a);
+					}
+					else
+					{
+						// Low-contrast subtle gradients (channel span <= 24, so subset range <= 51 in compute_etc1_hints()).
+						const int grp = (int)((b - 8) & 3);
+						const int var = (int)((b - 8) >> 2);
+						const int base_r = 96 + grp * 12;
+						const int base_g = 128 - grp * 8;
+						const int base_b = 112 + grp * 6;
+						const int step_r = (int)(x * 4 + y * 2) + ((var & 1) ? 1 : 0);
+						const int step_g = (int)(y * 5 - x * 2) + ((var & 2) ? 2 : 0);
+						const int step_b = (int)((x ^ y) * 3) + var;
+						rdo_pixels[b * 16 + p].set(
+							basisu::clamp<int>(base_r + step_r, 0, 255),
+							basisu::clamp<int>(base_g + step_g, 0, 255),
+							basisu::clamp<int>(base_b + step_b, 0, 255),
+							255);
+					}
+				}
+				basisu::encode_uastc(reinterpret_cast<const uint8_t*>(&rdo_pixels[b * 16]), orig_blocks[b], basisu::cPackUASTCLevelDefault);
+			}
+
+			basisu::uastc_rdo_params rdo_params;
+			rdo_params.m_lambda = 8.0f;
+			rdo_params.m_max_allowed_rms_increase_ratio = 20.0f;
+			rdo_params.m_skip_block_rms_thresh = 32.0f;
+			rdo_params.m_smooth_block_max_error_scale = 1.0f;
+
+			basisu::vector<basist::uastc_block> rdo_vs = orig_blocks;
+			basisu::vector<basist::uastc_block> rdo_5 = orig_blocks;
+			basisu::vector<basist::uastc_block> rdo_8 = orig_blocks;
+			basisu::vector<basist::uastc_block> rdo_15 = orig_blocks;
+			basisu::vector<basist::uastc_block> rdo_slower = orig_blocks;
+			basisu::vector<basist::uastc_block> rdo_fast = orig_blocks;
+
+			if (!basisu::uastc_rdo(kNumRdoBlocks, rdo_vs.data(), rdo_pixels.data(), rdo_params, basisu::cPackUASTCLevelVerySlow))
+				case_fail("uastc_rdo(cPackUASTCLevelVerySlow) failed");
+			if (!basisu::uastc_rdo(kNumRdoBlocks, rdo_5.data(), rdo_pixels.data(), rdo_params, 5))
+				case_fail("uastc_rdo(flags=5) failed");
+			if (!basisu::uastc_rdo(kNumRdoBlocks, rdo_8.data(), rdo_pixels.data(), rdo_params, 8))
+				case_fail("uastc_rdo(flags=8) failed");
+			if (!basisu::uastc_rdo(kNumRdoBlocks, rdo_15.data(), rdo_pixels.data(), rdo_params, 15))
+				case_fail("uastc_rdo(flags=15) failed");
+			if (!basisu::uastc_rdo(kNumRdoBlocks, rdo_slower.data(), rdo_pixels.data(), rdo_params, basisu::cPackUASTCLevelSlower))
+				case_fail("uastc_rdo(cPackUASTCLevelSlower) failed");
+			if (!basisu::uastc_rdo(kNumRdoBlocks, rdo_fast.data(), rdo_pixels.data(), rdo_params, basisu::cPackUASTCLevelFastest))
+				case_fail("uastc_rdo(cPackUASTCLevelFastest) failed");
+
+			if (memcmp(rdo_vs.data(), orig_blocks.data(), kNumRdoBlocks * sizeof(basist::uastc_block)) == 0)
+				case_fail("uastc_rdo() did not modify any block (uastc_recompute_hints() not exercised)");
+			if (memcmp(rdo_5.data(), rdo_vs.data(), kNumRdoBlocks * sizeof(basist::uastc_block)) != 0)
+				case_fail("uastc_rdo(flags=5) did not match cPackUASTCLevelVerySlow bit-for-bit");
+			if (memcmp(rdo_8.data(), rdo_vs.data(), kNumRdoBlocks * sizeof(basist::uastc_block)) != 0)
+				case_fail("uastc_rdo(flags=8) did not match cPackUASTCLevelVerySlow bit-for-bit");
+			if (memcmp(rdo_15.data(), rdo_vs.data(), kNumRdoBlocks * sizeof(basist::uastc_block)) != 0)
+				case_fail("uastc_rdo(flags=15) did not match cPackUASTCLevelVerySlow bit-for-bit");
+			if (memcmp(rdo_vs.data(), rdo_fast.data(), kNumRdoBlocks * sizeof(basist::uastc_block)) == 0)
+				case_fail("uastc_rdo() output did not distinguish VerySlow from Fastest hints");
+			if (memcmp(rdo_vs.data() + 8, rdo_slower.data() + 8, (kNumRdoBlocks - 8) * sizeof(basist::uastc_block)) == 0)
+				case_fail("uastc_rdo() low-contrast blocks did not distinguish VerySlow from Slower ETC1 hints");
+
+			// 3. Regression guard: basis_compress() with ASTC HDR 6x6 user effort levels 0, 8, and 12
+			// (verifies bit 3 of cPackUASTCLevelMask = 0xF reaches set_user_level() and does not alias level 8 to 0).
+			basisu::vector<basisu::imagef> hdr_imgs(1);
+			hdr_imgs[0].resize(12, 12);
+			for (uint32_t y = 0; y < 12; y++)
+			{
+				for (uint32_t x = 0; x < 12; x++)
+				{
+					hdr_imgs[0](x, y).set(
+						0.05f + 3.5f * (float)x / 11.0f + 0.4f * (float)((x * 3 + y * 5) & 7),
+						0.10f + 2.0f * (float)y / 11.0f + 0.25f * (float)((x ^ y) & 3),
+						0.25f + 0.75f * (float)((x + y * 2) & 7) / 7.0f,
+						1.0f);
+				}
+			}
+			const uint32_t hdr_levels[3] = { 0, 8, 12 };
+			basisu::uint8_vec hdr_bytes[3];
+			for (uint32_t li = 0; li < 3; li++)
+			{
+				const uint32_t lvl = hdr_levels[li];
+				size_t comp_size = 0;
+				void* pComp = basisu::basis_compress(
+					basist::basis_tex_format::cASTC_HDR_6x6,
+					hdr_imgs,
+					(uint64_t)(basisu::cFlagKTX2 | lvl),
+					0.0f,
+					&comp_size);
+				if ((!pComp) || (!comp_size))
+				{
+					case_fail("basis_compress(cASTC_HDR_6x6, level=%u) failed", lvl);
+				}
+				else
+				{
+					hdr_bytes[li].assign(static_cast<const uint8_t*>(pComp), static_cast<const uint8_t*>(pComp) + comp_size);
+					basist::ktx2_transcoder ktx2;
+					if (!ktx2.init(pComp, (uint32_t)comp_size))
+						case_fail("basis_compress(cASTC_HDR_6x6, level=%u): ktx2_transcoder::init() failed", lvl);
+					else if ((ktx2.get_width() != 12) || (ktx2.get_height() != 12))
+						case_fail("basis_compress(cASTC_HDR_6x6, level=%u): unexpected dimensions %ux%u", lvl, ktx2.get_width(), ktx2.get_height());
+					basisu::basis_free_data(pComp);
+				}
+			}
+			if ((hdr_bytes[0].size() == hdr_bytes[1].size()) && !hdr_bytes[0].empty() &&
+				(memcmp(hdr_bytes[0].data(), hdr_bytes[1].data(), hdr_bytes[0].size()) == 0))
+			{
+				case_fail("basis_compress(cASTC_HDR_6x6, level=8) matched level=0 bit-for-bit (bit 3 of cPackUASTCLevelMask dropped?)");
+			}
+
+			// 4. basis_compressor end-to-end UASTC LDR 4x4 clamping guard: level 8 must match VerySlow (4) bit-for-bit.
+			{
+				basisu::vector<basisu::image> ldr_imgs(1);
+				ldr_imgs[0].resize(8, 8);
+				for (uint32_t y = 0; y < 8; y++)
+				{
+					for (uint32_t x = 0; x < 8; x++)
+					{
+						const basisu::color_rgba& src = ((x < 4) ? block_a : block_b)[(y & 3) * 4 + (x & 3)];
+						ldr_imgs[0](x, y) = src;
+					}
+				}
+				size_t sz_vs = 0, sz_8 = 0;
+				void* p_vs = basisu::basis_compress(
+					basist::basis_tex_format::cUASTC_LDR_4x4,
+					ldr_imgs,
+					(uint64_t)(basisu::cFlagKTX2 | basisu::cPackUASTCLevelVerySlow),
+					0.0f,
+					&sz_vs);
+				void* p_8 = basisu::basis_compress(
+					basist::basis_tex_format::cUASTC_LDR_4x4,
+					ldr_imgs,
+					(uint64_t)(basisu::cFlagKTX2 | 8u),
+					0.0f,
+					&sz_8);
+				if ((!p_vs) || (!sz_vs) || (!p_8) || (!sz_8))
+					case_fail("basis_compress(cUASTC_LDR_4x4) failed for VerySlow or level=8");
+				else if ((sz_vs != sz_8) || (memcmp(p_vs, p_8, sz_vs) != 0))
+					case_fail("basis_compress(cUASTC_LDR_4x4, level=8) did not match cPackUASTCLevelVerySlow bit-for-bit");
+				if (p_vs) basisu::basis_free_data(p_vs);
+				if (p_8) basisu::basis_free_data(p_8);
 			}
 			case_end();
 		}

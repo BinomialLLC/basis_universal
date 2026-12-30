@@ -1134,12 +1134,21 @@ namespace basisu
 			else
 			{
 				// UASTC LDR 4x4
+				uint32_t uastc_level = m_params.m_pack_uastc_ldr_4x4_flags & cPackUASTCLevelMask;
+				if (uastc_level > cPackUASTCLevelVerySlow)
+				{
+					warning_printf("UASTC LDR 4x4 effort level %u is out of range [0,%u]; clamping to %u\n",
+						uastc_level, (uint32_t)cPackUASTCLevelVerySlow, (uint32_t)cPackUASTCLevelVerySlow);
+					uastc_level = cPackUASTCLevelVerySlow;
+					m_params.m_pack_uastc_ldr_4x4_flags = (m_params.m_pack_uastc_ldr_4x4_flags & ~cPackUASTCLevelMask) | uastc_level;
+				}
+
 				if (m_params.m_status_output)
 				{
 					if (m_params.m_rdo_uastc_ldr_4x4)
-						fmt_printf("Mode: UASTC LDR 4x4 Effort Level (0-4): {}, using RDO lambda: {}\n", m_params.m_pack_uastc_ldr_4x4_flags & cPackUASTCLevelMask, m_params.m_rdo_uastc_ldr_4x4_quality_scalar);
+						fmt_printf("Mode: UASTC LDR 4x4 Effort Level (0-4): {}, using RDO lambda: {}\n", uastc_level, m_params.m_rdo_uastc_ldr_4x4_quality_scalar);
 					else
-						printf("Mode: UASTC LDR 4x4 Effort Level (0-4): %u\n", m_params.m_pack_uastc_ldr_4x4_flags & cPackUASTCLevelMask);
+						printf("Mode: UASTC LDR 4x4 Effort Level (0-4): %u\n", uastc_level);
 				}
 
 				ec = encode_slices_to_uastc_4x4_ldr();

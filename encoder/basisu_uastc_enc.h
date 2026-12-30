@@ -47,12 +47,8 @@ namespace basisu
 		// Avg. 48.24 dB
 		cPackUASTCLevelVerySlow = 4,
 
+		// Bits 0..3 belong to cPackUASTCLevelMask (also shared with ASTC HDR 6x6 user effort levels 0..12); bits 4..5 are reserved.
 		cPackUASTCLevelMask = 0xF,
-
-		// By default the encoder tries to strike a balance between UASTC and transcoded BC7 quality.
-		// These flags allow you to favor only optimizing for lowest UASTC error, or lowest BC7 error.
-		cPackUASTCFavorUASTCError = 8,
-		cPackUASTCFavorBC7Error = 16,
 
 		cPackUASTCETC1FasterHints = 64,
 		cPackUASTCETC1FastestHints = 128,

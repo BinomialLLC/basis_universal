@@ -3223,9 +3223,14 @@ namespace basisu
 			return;
 		}
 		
-		int level = flags & 7;
+		int level = static_cast<int>(flags & cPackUASTCLevelMask);
+#if 0
 		const bool favor_uastc_error = (flags & cPackUASTCFavorUASTCError) != 0;
 		const bool favor_bc7_error = !favor_uastc_error && ((flags & cPackUASTCFavorBC7Error) != 0);
+#else
+		const bool favor_uastc_error = false;
+		const bool favor_bc7_error = false;
+#endif
 		//const bool etc1_perceptual = true;
 		
 		// TODO: This uses 64KB of stack space!
@@ -3714,7 +3719,7 @@ namespace basisu
 		bool bc1_hints = true;
 		uint32_t eac_a8_mul_search_rad = 3;
 		uint32_t eac_a8_table_mask = UINT32_MAX;
-		const uint32_t level = flags & cPackUASTCLevelMask;
+		const int level = clampi(static_cast<int>(flags & cPackUASTCLevelMask), cPackUASTCLevelFastest, cPackUASTCLevelVerySlow);
 		switch (level)
 		{
 		case cPackUASTCLevelFastest:
