@@ -61483,7 +61483,7 @@ namespace basist
 		// Note: these fast half<->float helpers handle half denormals via float math. Under flush-to-zero / denormals-are-zero FP modes (e.g. gcc/clang -ffast-math, which links crtfastmath.o and sets FTZ/DAZ) half denormals flush to 0. A compiler-flags issue: build without FTZ/DAZ for exact results.
 		static BASISU_FORCE_INLINE basist::half_float fast_float_to_half_no_clamp_neg_nan_or_inf(float f)
 		{
-			BASIST_ASSERT(!isnan(f) && !isinf(f));
+			BASIST_ASSERT(!std::isnan(f) && !std::isinf(f));
 			BASIST_ASSERT((f >= 0.0f) && (f <= basist::MAX_HALF_FLOAT));
 
 			// Sutract 112 from the exponent, to change the bias from 127 to 15.
