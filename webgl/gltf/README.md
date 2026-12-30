@@ -84,6 +84,11 @@ const hdrTex  = await imageLoader.parsePixels(hdrFloat32, w, h, { channels: 3 })
 
 ## Encoding glTF 2.0 Textures with `basisu` CLI
 
+> [!NOTE]
+> **Standard `KHR_texture_basisu` interop vs. extended Basis Universal v3.0 codecs:**
+> - **Broad third-party glTF interoperability:** The ratified Khronos [`KHR_texture_basisu`](https://github.com/KhronosGroup/glTF/blob/main/extensions/2.0/Khronos/KHR_texture_basisu/README.md) specification covers **ETC1S** (`-etc1s`) and **UASTC LDR 4×4** (`-uastc`). Use those two codecs when targeting stock third-party glTF viewers and engines (such as Blender, Babylon.js, Filament, or stock Three.js `KTX2Loader`).
+> - **Extended Basis Universal v3.0 capabilities:** When pairing your `.glb`/`.gltf` assets with the drop-in Apache 2.0 `BasisV3KTX2Loader` in this folder (or any Basis Universal v3.0 transcoder), you can also use **XUASTC LDR**, **XUBC7**, **UASTC HDR 4×4 / 6×6i**, and standard **ASTC / BC** `.KTX2` textures for substantially smaller files and higher quality (Khronos standardization efforts for XUASTC LDR and XUBC7 are ongoing).
+
 - **Base Color / Emissive (sRGB):**
   `basisu -ktx2 -xuastc_ldr_8x8 -xuastc_arith -quality 80 -effort 6 -mipmap baseColor.png` (or `-xubc7`, `-uastc`, `-etc1s`)
 - **Normal Maps (tangent-space RGB, linear; NEVER ETC1S):**
