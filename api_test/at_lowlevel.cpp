@@ -606,12 +606,230 @@ namespace at
 		}
 	}
 
+	// ETC1S transcode_slice() PVRTC1_4_RGBA / PVRTC2_4_RGBA caller-error guards, 2-pass parity vs transcode_image_level(), and non-ETC1S
+	// (UASTC LDR 4x4) regression check. Uses power-of-2 inputs present in both --quick and --full.
+	static void check_lowlevel_pvrtc_slice_guards()
+	{
+		if (const input* pEtc1s = find_input("etc1s_mips_64x64.basis"))
+		{
+			opened o(*pEtc1s);
+			lowlevel ll;
+			uint32_t w = 0, h = 0;
+			if ((!o.ok()) || (!o.dims(0, 0, 0, w, h)) || (!ll.init(*pEtc1s)) || (!ll.m_has_alpha))
+			{
+				setup_fail("%s: open or low-level init failed for PVRTC slice guard tests", pEtc1s->m_name.c_str());
+			}
+			else
+			{
+				const uint8_t* p = pEtc1s->m_data.data();
+				const uint32_t sz = pEtc1s->m_data.size_u32();
+				const int color_slice = o.m_basis.find_slice(p, sz, 0, 0, false);
+				const int alpha_slice = o.m_basis.find_slice(p, sz, 0, 0, true);
+				const uint32_t nbx = ll.m_slice.m_num_blocks_x, nby = ll.m_slice.m_num_blocks_y;
+				const uint32_t total_blocks = nbx * nby;
+				const uint8_t* pColor = p + ll.m_slice.m_file_ofs;
+				const uint8_t* pAlpha = p + ll.m_alpha.m_file_ofs;
+
+				if ((color_slice < 0) || (alpha_slice < 0))
+				{
+					setup_fail("%s: failed to locate level 0 color/alpha slices", pEtc1s->m_name.c_str());
+				}
+				else
+				{
+					if (o.supported(transcoder_texture_format::cTFPVRTC1_4_RGBA))
+					{
+						bytes ref;
+						const bool have_ref = level0(o, transcoder_texture_format::cTFPVRTC1_4_RGBA, ref, api::cBasis);
+
+						if (case_begin("misuse/%s/pvrtc1_rgba_null_alpha/ll_transcode_slice", pEtc1s->m_name.c_str()))
+						{
+							guarded g;
+							g.init((size_t)total_blocks * 8u, 0xA5);
+							const bool ok = ll.m_etc1s.transcode_slice(g.data(), nbx, nby, pColor, ll.m_slice.m_file_size,
+								block_format::cPVRTC1_4_RGBA, 8, false, *ll.m_pHdr, ll.m_slice, 0, nullptr, false, nullptr, 0, 0);
+							expect_caller_error("basisu_transcoder.cpp", "transcode_slice");
+							if (ok)
+								case_fail("transcode_slice(cPVRTC1_4_RGBA, pAlpha_blocks=nullptr) returned true");
+							if (!g.untouched())
+								case_fail("transcode_slice(cPVRTC1_4_RGBA, pAlpha_blocks=nullptr) wrote to the output buffer");
+
+							std::vector<uint32_t> alpha_idx(total_blocks, 0x5A5A5A5Au);
+							guarded good;
+							good.init((size_t)total_blocks * 8u, 0xCD);
+							const bool ok1 = ll.m_etc1s.transcode_slice(alpha_idx.data(), nbx, nby, pAlpha, ll.m_alpha.m_file_size,
+								block_format::cIndices, sizeof(uint32_t), false, *ll.m_pHdr, ll.m_alpha, nbx, nullptr, false, nullptr, 0, 0);
+							const bool ok2 = ok1 && ll.m_etc1s.transcode_slice(good.data(), nbx, nby, pColor, ll.m_slice.m_file_size,
+								block_format::cPVRTC1_4_RGBA, 8, false, *ll.m_pHdr, ll.m_slice, 0, nullptr, false, alpha_idx.data(), 0, 0);
+							if ((!have_ref) || (!ok2) || (!good.guard_ok()) || (!same(good.payload(), ref)))
+								case_fail("valid 2-pass transcode_slice(cPVRTC1_4_RGBA) after misuse failed or differed from transcode_image_level()");
+							case_end();
+						}
+
+						if (case_begin("misuse/%s/pvrtc1_rgba_null_alpha/basis_transcode_slice", pEtc1s->m_name.c_str()))
+						{
+							guarded g;
+							g.init((size_t)total_blocks * 8u, 0xA5);
+							const bool ok = o.m_basis.transcode_slice(p, sz, (uint32_t)color_slice, g.data(), total_blocks,
+								block_format::cPVRTC1_4_RGBA, 8, 0, 0, nullptr, nullptr);
+							expect_caller_error("basisu_transcoder.cpp", "transcode_slice");
+							if (ok)
+								case_fail("basisu_transcoder::transcode_slice(cPVRTC1_4_RGBA, pAlpha_blocks=nullptr) returned true");
+							if (!g.untouched())
+								case_fail("basisu_transcoder::transcode_slice(cPVRTC1_4_RGBA, pAlpha_blocks=nullptr) wrote to the output buffer");
+
+							std::vector<uint32_t> alpha_idx(total_blocks, 0x5A5A5A5Au);
+							guarded good;
+							good.init((size_t)total_blocks * 8u, 0xCD);
+							const bool ok1 = o.m_basis.transcode_slice(p, sz, (uint32_t)alpha_slice, alpha_idx.data(), total_blocks,
+								block_format::cIndices, sizeof(uint32_t), 0, nbx);
+							const bool ok2 = ok1 && o.m_basis.transcode_slice(p, sz, (uint32_t)color_slice, good.data(), total_blocks,
+								block_format::cPVRTC1_4_RGBA, 8, 0, 0, nullptr, alpha_idx.data());
+							if ((!have_ref) || (!ok2) || (!good.guard_ok()) || (!same(good.payload(), ref)))
+								case_fail("valid 2-pass basisu_transcoder::transcode_slice(cPVRTC1_4_RGBA) after misuse failed or differed from transcode_image_level()");
+							case_end();
+						}
+
+						if (case_begin("ll/%s/transcode_slice/PVRTC1_4_RGBA_2pass", pEtc1s->m_name.c_str()))
+						{
+							std::vector<uint32_t> alpha_ll(total_blocks, 0x5A5A5A5Au), alpha_hl(total_blocks, 0x5A5A5A5Au);
+							guarded g_ll, g_hl;
+							g_ll.init((size_t)total_blocks * 8u, 0xCD);
+							g_hl.init((size_t)total_blocks * 8u, 0x32);
+							const bool ok_ll = ll.m_etc1s.transcode_slice(alpha_ll.data(), nbx, nby, pAlpha, ll.m_alpha.m_file_size,
+								block_format::cIndices, sizeof(uint32_t), false, *ll.m_pHdr, ll.m_alpha, nbx, nullptr, false, nullptr, 0, 0) &&
+								ll.m_etc1s.transcode_slice(g_ll.data(), nbx, nby, pColor, ll.m_slice.m_file_size,
+								block_format::cPVRTC1_4_RGBA, 8, false, *ll.m_pHdr, ll.m_slice, 0, nullptr, false, alpha_ll.data(), 0, 0);
+							const bool ok_hl = o.m_basis.transcode_slice(p, sz, (uint32_t)alpha_slice, alpha_hl.data(), total_blocks,
+								block_format::cIndices, sizeof(uint32_t), 0, nbx) &&
+								o.m_basis.transcode_slice(p, sz, (uint32_t)color_slice, g_hl.data(), total_blocks,
+								block_format::cPVRTC1_4_RGBA, 8, 0, 0, nullptr, alpha_hl.data());
+							if ((!have_ref) || (!ok_ll) || (!ok_hl))
+								case_fail("2-pass PVRTC1_4_RGBA transcode_slice() failed (ref=%d ll=%d hl=%d)", have_ref, ok_ll, ok_hl);
+							else if ((!g_ll.guard_ok()) || (!g_hl.guard_ok()))
+								case_fail("2-pass PVRTC1_4_RGBA transcode_slice() wrote past guard bytes");
+							else if ((!same(g_ll.payload(), ref)) || (!same(g_hl.payload(), ref)))
+								case_fail("2-pass PVRTC1_4_RGBA transcode_slice() output differs from transcode_image_level()");
+							case_end();
+						}
+					}
+
+					if (o.supported(transcoder_texture_format::cTFPVRTC2_4_RGBA))
+					{
+						bytes ref;
+						const bool have_ref = level0(o, transcoder_texture_format::cTFPVRTC2_4_RGBA, ref, api::cBasis);
+
+						if (case_begin("misuse/%s/pvrtc2_rgba_no_alpha_flag/ll_transcode_slice", pEtc1s->m_name.c_str()))
+						{
+							guarded g;
+							g.init((size_t)total_blocks * 8u, 0xFF);
+							const bool ok = ll.m_etc1s.transcode_slice(g.data(), nbx, nby, pColor, ll.m_slice.m_file_size,
+								block_format::cPVRTC2_4_RGBA, 8, false, *ll.m_pHdr, ll.m_slice, 0, nullptr, false, nullptr, 0, 0);
+							expect_caller_error("basisu_transcoder.cpp", "transcode_slice");
+							if (ok)
+								case_fail("transcode_slice(cPVRTC2_4_RGBA, transcode_alpha=false) returned true");
+							if (!g.untouched())
+								case_fail("transcode_slice(cPVRTC2_4_RGBA, transcode_alpha=false) wrote to the output buffer");
+
+							guarded good;
+							good.init((size_t)total_blocks * 8u, 0xCD);
+							const bool ok1 = ll.m_etc1s.transcode_slice(good.data(), nbx, nby, pAlpha, ll.m_alpha.m_file_size,
+								block_format::cIndices, 8, false, *ll.m_pHdr, ll.m_alpha, 0, nullptr, false, nullptr, 0, 0);
+							const bool ok2 = ok1 && ll.m_etc1s.transcode_slice(good.data(), nbx, nby, pColor, ll.m_slice.m_file_size,
+								block_format::cPVRTC2_4_RGBA, 8, false, *ll.m_pHdr, ll.m_slice, 0, nullptr, true, nullptr, 0, 0);
+							if ((!have_ref) || (!ok2) || (!good.guard_ok()) || (!same(good.payload(), ref)))
+								case_fail("valid 2-pass transcode_slice(cPVRTC2_4_RGBA) after misuse failed or differed from transcode_image_level()");
+							case_end();
+						}
+
+						if (case_begin("misuse/%s/pvrtc2_rgba_no_alpha_flag/basis_transcode_slice", pEtc1s->m_name.c_str()))
+						{
+							guarded g;
+							g.init((size_t)total_blocks * 8u, 0xFF);
+							const bool ok = o.m_basis.transcode_slice(p, sz, (uint32_t)color_slice, g.data(), total_blocks,
+								block_format::cPVRTC2_4_RGBA, 8, 0);
+							expect_caller_error("basisu_transcoder.cpp", "transcode_slice");
+							if (ok)
+								case_fail("basisu_transcoder::transcode_slice(cPVRTC2_4_RGBA, decode_flags=0) returned true");
+							if (!g.untouched())
+								case_fail("basisu_transcoder::transcode_slice(cPVRTC2_4_RGBA, decode_flags=0) wrote to the output buffer");
+
+							guarded good;
+							good.init((size_t)total_blocks * 8u, 0xCD);
+							const bool ok1 = o.m_basis.transcode_slice(p, sz, (uint32_t)alpha_slice, good.data(), total_blocks,
+								block_format::cIndices, 8, 0);
+							const bool ok2 = ok1 && o.m_basis.transcode_slice(p, sz, (uint32_t)color_slice, good.data(), total_blocks,
+								block_format::cPVRTC2_4_RGBA, 8, cDecodeFlagsOutputHasAlphaIndices);
+							if ((!have_ref) || (!ok2) || (!good.guard_ok()) || (!same(good.payload(), ref)))
+								case_fail("valid 2-pass basisu_transcoder::transcode_slice(cPVRTC2_4_RGBA) after misuse failed or differed from transcode_image_level()");
+							case_end();
+						}
+
+						if (case_begin("ll/%s/transcode_slice/PVRTC2_4_RGBA_2pass", pEtc1s->m_name.c_str()))
+						{
+							guarded g_ll, g_hl;
+							g_ll.init((size_t)total_blocks * 8u, 0xCD);
+							g_hl.init((size_t)total_blocks * 8u, 0x32);
+							const bool ok_ll = ll.m_etc1s.transcode_slice(g_ll.data(), nbx, nby, pAlpha, ll.m_alpha.m_file_size,
+								block_format::cIndices, 8, false, *ll.m_pHdr, ll.m_alpha, 0, nullptr, false, nullptr, 0, 0) &&
+								ll.m_etc1s.transcode_slice(g_ll.data(), nbx, nby, pColor, ll.m_slice.m_file_size,
+								block_format::cPVRTC2_4_RGBA, 8, false, *ll.m_pHdr, ll.m_slice, 0, nullptr, true, nullptr, 0, 0);
+							const bool ok_hl = o.m_basis.transcode_slice(p, sz, (uint32_t)alpha_slice, g_hl.data(), total_blocks,
+								block_format::cIndices, 8, 0) &&
+								o.m_basis.transcode_slice(p, sz, (uint32_t)color_slice, g_hl.data(), total_blocks,
+								block_format::cPVRTC2_4_RGBA, 8, cDecodeFlagsOutputHasAlphaIndices);
+							if ((!have_ref) || (!ok_ll) || (!ok_hl))
+								case_fail("2-pass PVRTC2_4_RGBA transcode_slice() failed (ref=%d ll=%d hl=%d)", have_ref, ok_ll, ok_hl);
+							else if ((!g_ll.guard_ok()) || (!g_hl.guard_ok()))
+								case_fail("2-pass PVRTC2_4_RGBA transcode_slice() wrote past guard bytes");
+							else if ((!same(g_ll.payload(), ref)) || (!same(g_hl.payload(), ref)))
+								case_fail("2-pass PVRTC2_4_RGBA transcode_slice() output differs from transcode_image_level()");
+							case_end();
+						}
+					}
+				}
+			}
+		}
+
+		// Non-ETC1S regression: UASTC LDR 4x4 transcode_slice(cPVRTC1_4_RGBA) with pAlpha_blocks == nullptr must still succeed.
+		if (const input* pUastc = find_input("uastc_zstd_64x64.basis"))
+		{
+			opened o(*pUastc);
+			uint32_t w = 0, h = 0;
+			if ((!o.ok()) || (!o.dims(0, 0, 0, w, h)))
+			{
+				setup_fail("%s: open failed for UASTC PVRTC1 transcode_slice regression test", pUastc->m_name.c_str());
+			}
+			else if (o.supported(transcoder_texture_format::cTFPVRTC1_4_RGBA) &&
+				case_begin("ll/%s/transcode_slice/PVRTC1_4_RGBA_null_alpha", pUastc->m_name.c_str()))
+			{
+				const uint8_t* p = pUastc->m_data.data();
+				const uint32_t sz = pUastc->m_data.size_u32();
+				const int slice_idx = o.m_basis.find_slice(p, sz, 0, 0, false);
+				const uint32_t total_blocks = out_units(transcoder_texture_format::cTFPVRTC1_4_RGBA, w, h);
+				bytes ref;
+				const bool have_ref = level0(o, transcoder_texture_format::cTFPVRTC1_4_RGBA, ref, api::cBasis);
+				guarded g;
+				g.init((size_t)total_blocks * 8u, 0xCD);
+				const bool ok = (slice_idx >= 0) && o.m_basis.transcode_slice(p, sz, (uint32_t)slice_idx, g.data(), total_blocks,
+					block_format::cPVRTC1_4_RGBA, 8, 0, 0, nullptr, nullptr);
+				if ((!have_ref) || (!ok))
+					case_fail("UASTC transcode_slice(cPVRTC1_4_RGBA, pAlpha_blocks=nullptr) failed (ref=%d ok=%d)", have_ref, ok);
+				else if (!g.guard_ok())
+					case_fail("UASTC transcode_slice(cPVRTC1_4_RGBA) wrote past guard bytes");
+				else if (!same(g.payload(), ref))
+					case_fail("UASTC transcode_slice(cPVRTC1_4_RGBA) output differs from transcode_image_level()");
+				case_end();
+			}
+		}
+	}
+
 	// --quick: the first .basis input of each class, to 2 targets (RGBA32 or RGBA_HALF, and BC7 or BC6H). --full: every .basis input (except
 	// video, which needs in-order frames) to every supported target. Then the ETC1S HQ chroma filter threading checks (check_lowlevel_chroma_threads()).
 	void check_lowlevel()
 	{
 		if ((!group_enabled("ll")) && (!group_enabled("misuse")))
 			return;
+		check_lowlevel_pvrtc_slice_guards();
 		bool seen[cTotalClasses] = {};
 		for (const std::vector<input>* pList : { &g_inputs, &g_ll_inputs })
 		{

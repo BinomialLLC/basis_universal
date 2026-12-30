@@ -10142,6 +10142,19 @@ namespace basist
 			return false;
 		}
 
+		if ((fmt == block_format::cPVRTC1_4_RGBA) && (!pAlpha_blocks))
+		{
+			BASIST_ASSERT_CALLER_ERROR();
+			BASISU_DEVEL_ERROR("basisu_lowlevel_etc1s_transcoder::transcode_slice: cPVRTC1_4_RGBA requires non-null pAlpha_blocks\n");
+			return false;
+		}
+		if ((fmt == block_format::cPVRTC2_4_RGBA) && (!transcode_alpha))
+		{
+			BASIST_ASSERT_CALLER_ERROR();
+			BASISU_DEVEL_ERROR("basisu_lowlevel_etc1s_transcoder::transcode_slice: cPVRTC2_4_RGBA requires transcode_alpha / cDecodeFlagsOutputHasAlphaIndices\n");
+			return false;
+		}
+
 		// channel0 (BC4 and EAC R11 only; other formats ignore it): the source channel, 0-3, or -1 = auto (the default). A color slice stores R, G and B
 		// (-1 = R), an alpha slice only the alpha (its R: -1 or 3). Values outside -1..3 are a caller error; a channel the slice doesn't store fails
 		// (no assert: e.g. channel 3 on a color slice, use the alpha slice or transcode_image()). Checked before anything is written.
