@@ -79,7 +79,7 @@ Beyond supercompressed `.ktx2`/`.basis`/`.dds` transcoding, the lightweight **st
 - **Raw linear HDR rasters → GPU blocks:** Encode unsigned linear **Float32 / Half-float** RGB pixels directly to **ASTC HDR 4x4**, unsigned **BC6H**, `RGB_16F`/`RGBA_16F`, or `RGB_9E5` with optional mipmap generation, NaN/Inf sanitization, Y-flip, and divisible-by-4 alignment (C++ and WebGL).
 - **Fast & deterministic:** Bit-exact **SSE 4.1**, **ARM64 NEON**, and **WASM SIMD128** acceleration plus opt-in job-pool multithreading (byte-identical to single-threaded).
 
-See the wiki guides for high-level and low-level per-block encoder APIs: [Real-Time Raster Encoding](https://github.com/BinomialLLC/basis_universal/wiki/Real-Time-Raster-Encoding) · [Image Input (`image_transcoder` / `basisu_image`)](https://github.com/BinomialLLC/basis_universal/wiki/JPEG-PNG-and-WebP-Image-Input) · [Analytical Real-Time Block Encoders](https://github.com/BinomialLLC/basis_universal/wiki/Transcoder-Internals-Analytical-Real-Time-Encoders-and-Transcoders).
+See the wiki guides for high-level and low-level per-block encoder APIs: [Real-Time Raster Encoding](https://github.com/BinomialLLC/basis_universal/wiki/Real-Time-Raster-Encoding) · [Image Input (`image_transcoder` / `basisu_image`)](https://github.com/BinomialLLC/basis_universal/wiki/JPEG-PNG-and-WebP-Image-Input) · [Low Level Block Encoders and Transcoders](https://github.com/BinomialLLC/basis_universal/wiki/Low-Level-Block-Encoders-and-Transcoders).
 
 ---
 

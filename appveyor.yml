@@ -30,9 +30,10 @@ build_script:
       if (Test-Path $vsNinjaBin) { $env:PATH = "$vsNinjaBin;$env:PATH" }
 
       New-Item -Path . -Name "build" -ItemType "directory"
-      cmd /c "`"$vcvars`" && cd build && cmake --version && cmake -G Ninja ../ -DCMAKE_BUILD_TYPE:STRING=$env:CONFIGURATION && cmake --build . --parallel 2"
+      $ErrorActionPreference = 'Continue'
+      cmd /c "(`"$vcvars`" && cd build && cmake --version && cmake -G Ninja ../ -DCMAKE_BUILD_TYPE:STRING=$env:CONFIGURATION && cmake --build . --parallel 2) 2>&1"
       if ($LASTEXITCODE -ne 0) {
-          Write-Host "ERROR: Build failed"
+          Write-Host "ERROR: Build failed (exit code $LASTEXITCODE)"
           exit $LASTEXITCODE
       }
 
