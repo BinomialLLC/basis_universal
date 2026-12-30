@@ -1,6 +1,6 @@
-# Basis Universal v3.0 — glTF 2.0 (`KHR_texture_basisu`) LDR & HDR Showcase
+# Basis Universal — glTF 2.0 (`KHR_texture_basisu`) LDR & HDR Showcase
 
-A lightweight WebGL2 glTF 2.0 showcase demonstrating reusable integration of the **Basis Universal v3.0 WASM transcoder** (`../transcoder/build/basis_transcoder*.js`, zero encoder footprint) with modern Three.js (**r155+**, or **r163+** for `scene.environmentIntensity`; tested on **r174** via ES `<script type="importmap">` — zero vendored third-party JS).
+A lightweight WebGL2 glTF 2.0 showcase demonstrating reusable integration of the **Basis Universal WASM transcoder** (`../transcoder/build/basis_transcoder*.js`, zero encoder footprint) with modern Three.js (**r155+**, or **r163+** for `scene.environmentIntensity`; tested on **r174** via ES `<script type="importmap">` — zero vendored third-party JS).
 
 ## Reusable Loader (`basis_v3_ktx2_loader.js` + `.d.ts`)
 
@@ -39,7 +39,7 @@ scene.backgroundBlurriness = 0.03;
 
 ### Key Features & Configurability
 - **WASM32 + threads + SIMD default:** Automatically picks `basis_transcoder_threads_simd.js` on COOP/COEP servers (or falls back to single-threaded SIMD/scalar on static hosts), with opt-in `{ wasm64: true }` and Safari `pagehide`/`pageshow` job-pool cleanup.
-- **Full v3.0 LDR & HDR codec matrix:** **XUASTC LDR (`4×4..12×12`)**, **XUBC7**, **ASTC LDR/HDR**, **UASTC LDR/HDR**, **ETC1S** (HQ chroma), and **BC1–BC7 / BC6H** → native GPU passthrough first, then best compressed format.
+- **Full LDR & HDR codec matrix:** **XUASTC LDR (`4×4..12×12`)**, **XUBC7**, **ASTC LDR/HDR**, **UASTC LDR/HDR**, **ETC1S** (HQ chroma), and **BC1–BC7 / BC6H** → native GPU passthrough first, then best compressed format.
 - **Non-div-4 handling:** Non-div-4 textures automatically select **ASTC** or **ETC2** where supported (keeping full GPU-compressed mipmaps) and cleanly fall back to **RGBA32 / RGBA16F** on BC-only desktops.
 - **Options & hooks:** Configure WASM/threading, decode flags, channel overrides (`channel0`/`channel1`), mip range, custom target selection (`selectTarget`), Three.js texture properties, and `createPMREM()` via `setOptions()` or per-call `parse()`/`parseAsync()` overrides — see [`basis_v3_ktx2_loader.d.ts`](basis_v3_ktx2_loader.d.ts) for the full typed API.
 
@@ -108,7 +108,7 @@ To regenerate all 9 `*_v3.glb` (KTX2) and `*_jpeg.glb` (MozJPEG / Lossless & Nea
 
 ## Included Assets, KTX2 Conversions & Licenses
 
-Every texture inside the 9 shipped `*_v3.glb` models and both standalone HDR environments was converted at **full native source resolution** to **Basis Universal v3.0 `.KTX2`** (`KHR_texture_basisu`) with zero PNG/EXR images shipped (each model also ships a companion `*_jpeg.glb`; live file sizes are reported in the viewer UI):
+Every texture inside the 9 shipped `*_v3.glb` models and both standalone HDR environments was converted at **full native source resolution** to **Basis Universal `.KTX2`** (`KHR_texture_basisu`) with zero PNG/EXR images shipped (each model also ships a companion `*_jpeg.glb`; live file sizes are reported in the viewer UI):
 
 | File | Original Source | Converted `.KTX2` / Companion Codecs | Author & Source URL | License |
 |---|---|---|---|---|
@@ -126,7 +126,7 @@ Every texture inside the 9 shipped `*_v3.glb` models and both standalone HDR env
 | Three.js `r174` (ES importmap CDN) | `three@0.174.0` | Runtime library (not vendored) | Three.js authors ([threejs.org](https://threejs.org/)) | [MIT License](https://github.com/mrdoob/three.js/blob/dev/LICENSE) |
 | `3rdparty/wuffs` (runtime image decoder) | Wuffs | Embedded in WASM transcoder (`Module.ImageFile`) | The Wuffs Authors ([google/wuffs](https://github.com/google/wuffs)) | [Apache 2.0 / MIT](https://github.com/google/wuffs/blob/main/LICENSE) |
 | MozJPEG (`cjpeg`) & libwebp (`cwebp`) | Offline encoders | Used offline by `rebuild_assets.py` (not vendored) | [mozilla/mozjpeg](https://github.com/mozilla/mozjpeg) & [webmproject/libwebp](https://github.com/webmproject/libwebp) | [BSD-3-Clause / IJG / zlib](https://github.com/mozilla/mozjpeg/blob/master/LICENSE.md) & BSD-3-Clause |
-| `basis_v3_ktx2_loader.{js,d.ts}`, `basis_v3_image_loader.{js,d.ts}`, `app.js`, `index.html`, `style.css`, `rebuild_assets.py`, `preview.png`, `../url_options_help.js`, `../transcoder/build/*` | Basis Universal v3.0 | WASM transcoder, loaders & viewer | Binomial LLC ([GitHub](https://github.com/BinomialLLC/basis_universal)) | [Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0) |
+| `basis_v3_ktx2_loader.{js,d.ts}`, `basis_v3_image_loader.{js,d.ts}`, `app.js`, `index.html`, `style.css`, `rebuild_assets.py`, `preview.png`, `../url_options_help.js`, `../transcoder/build/*` | Basis Universal | WASM transcoder, loaders & viewer | Binomial LLC ([GitHub](https://github.com/BinomialLLC/basis_universal)) | [Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0) |
 
 ## Running Locally
 

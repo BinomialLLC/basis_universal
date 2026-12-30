@@ -13,7 +13,7 @@ python3 webserver_cross_origin.py
 
 Then open **http://localhost:8081/video_test/** in your browser. Without COOP/COEP headers, the page automatically falls back to the single-threaded SIMD/scalar WASM module.
 
-## Encoding Texture Videos (Basis Universal v3.0 CLI)
+## Encoding Texture Videos (Basis Universal CLI)
 
 Extract numbered frames with `ffmpeg` and encode with `basisu`:
 
