@@ -434,7 +434,7 @@ namespace basisu
 			m_rdo_uastc_ldr_4x4_dict_size(BASISU_RDO_UASTC_DICT_SIZE_DEFAULT, BASISU_RDO_UASTC_DICT_SIZE_MIN, BASISU_RDO_UASTC_DICT_SIZE_MAX),
 			m_rdo_uastc_ldr_4x4_max_smooth_block_error_scale(UASTC_RDO_DEFAULT_SMOOTH_BLOCK_MAX_ERROR_SCALE, 1.0f, 300.0f),
 			m_rdo_uastc_ldr_4x4_smooth_block_max_std_dev(UASTC_RDO_DEFAULT_MAX_SMOOTH_BLOCK_STD_DEV, .01f, 65536.0f),
-			m_rdo_uastc_ldr_4x4_max_allowed_rms_increase_ratio(UASTC_RDO_DEFAULT_MAX_ALLOWED_RMS_INCREASE_RATIO, .01f, 100.0f),
+			m_rdo_uastc_ldr_4x4_max_allowed_rms_increase_ratio(UASTC_RDO_DEFAULT_MAX_ALLOWED_RMS_INCREASE_RATIO, 1.0f, 100.0f),
 			m_rdo_uastc_ldr_4x4_skip_block_rms_thresh(UASTC_RDO_DEFAULT_SKIP_BLOCK_RMS_THRESH, .01f, 100.0f),
 			m_resample_width(0, 1, 16384),
 			m_resample_height(0, 1, 16384),
@@ -978,8 +978,14 @@ namespace basisu
 		param<int> m_rdo_uastc_ldr_4x4_dict_size;
 		param<float> m_rdo_uastc_ldr_4x4_max_smooth_block_error_scale;
 		param<float> m_rdo_uastc_ldr_4x4_smooth_block_max_std_dev;
+		// Max allowed RMS error increase ratio per block during UASTC LDR 4x4 RDO post-processing.
+		// Range [1.0, 100.0] (1.0=no increase allowed, 1.05=5% increase allowed, etc.); default UASTC_RDO_DEFAULT_MAX_ALLOWED_RMS_INCREASE_RATIO (10.0).
 		param<float> m_rdo_uastc_ldr_4x4_max_allowed_rms_increase_ratio;
+		// Blocks with RMS error at or above this threshold are completely skipped by UASTC LDR 4x4 RDO post-processing.
+		// Range [0.01, 100.0]; default UASTC_RDO_DEFAULT_SKIP_BLOCK_RMS_THRESH (8.0).
 		param<float> m_rdo_uastc_ldr_4x4_skip_block_rms_thresh;
+		// When true (default) and m_rdo_uastc_ldr_4x4 is enabled, passes cPackUASTCFavorSimplerModes to favor simpler UASTC modes for better LZ compressibility.
+		// Command line tool: -uastc_rdo_f disables this.
 		bool_param<true> m_rdo_uastc_ldr_4x4_favor_simpler_modes_in_rdo_mode;
 		bool_param<true> m_rdo_uastc_ldr_4x4_multithreading;
 

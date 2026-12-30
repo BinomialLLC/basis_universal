@@ -4159,7 +4159,7 @@ namespace basisu
 	// One nice advantage of the method used here is that it works for any input, no matter which or how many modes it uses.
 	bool uastc_rdo(uint32_t num_blocks, basist::uastc_block* pBlocks, const color_rgba* pBlock_pixels, const uastc_rdo_params& params, uint32_t flags, job_pool* pJob_pool, uint32_t total_jobs)
 	{
-		assert(params.m_max_allowed_rms_increase_ratio > 1.0f);
+		assert(params.m_max_allowed_rms_increase_ratio >= 1.0f);
 		assert(params.m_lz_dict_size > 0);
 		assert(params.m_lambda > 0.0f);
 		// Debug-only: the smooth-block scale divides by this; 0 gives 0/0 = NaN on solid blocks, which silently skips their RDO.

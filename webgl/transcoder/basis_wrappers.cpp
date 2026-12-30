@@ -6944,7 +6944,7 @@ EMSCRIPTEN_BINDINGS(basis_codec) {
         self.m_params.m_rdo_uastc_ldr_4x4_dict_size = dict_size;
     }))
 
-    // Default is UASTC_RDO_DEFAULT_MAX_ALLOWED_RMS_INCREASE_RATIO, range is [01, 100.0]
+    // Default is UASTC_RDO_DEFAULT_MAX_ALLOWED_RMS_INCREASE_RATIO, range is [1.0, 100.0]
     // UASTC LDR 4x4
     .function("setRDOUASTCMaxAllowedRMSIncreaseRatio", optional_override([](basis_encoder& self, float rdo_uastc_max_allowed_rms_increase_ratio) {
         self.m_params.m_rdo_uastc_ldr_4x4_max_allowed_rms_increase_ratio = rdo_uastc_max_allowed_rms_increase_ratio;

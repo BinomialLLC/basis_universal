@@ -51,6 +51,9 @@
 //
 // UASTC pack flag clamping & mask invariants (encode_uastc, uastc_rdo / uastc_recompute_hints, ASTC HDR 6x6 4-bit user effort levels).
 // Case id: util/uastc_pack_flags_clamping.
+//
+// UASTC RDO m_max_allowed_rms_increase_ratio clamping ([1.0, 100.0]), Debug assert boundary at 1.0f, and no-RMS-increase invariant (Issue #213).
+// Case id: util/uastc_rdo_rms_increase_ratio.
 #include "api_test.h"
 #include "../encoder/basisu_astc_ldr_common.h"
 #include "../encoder/basisu_astc_ldr_gencode.h"
@@ -3526,6 +3529,204 @@ namespace at
 				if (p_vs) basisu::basis_free_data(p_vs);
 				if (p_8) basisu::basis_free_data(p_8);
 			}
+			case_end();
+		}
+
+		// Issue #213: basis_compressor_params::m_rdo_uastc_ldr_4x4_max_allowed_rms_increase_ratio clamps to [1.0f, 100.0f]
+		// and uastc_rdo() accepts 1.0f cleanly in Debug builds without asserting or increasing block RMS error.
+		if (case_begin("util/uastc_rdo_rms_increase_ratio"))
+		{
+			// 1. Parameter clamping contract on basis_compressor_params.
+			{
+				basisu::basis_compressor_params p;
+				if ((float)p.m_rdo_uastc_ldr_4x4_max_allowed_rms_increase_ratio != basisu::UASTC_RDO_DEFAULT_MAX_ALLOWED_RMS_INCREASE_RATIO)
+					case_fail("default m_rdo_uastc_ldr_4x4_max_allowed_rms_increase_ratio was %g (expected %g)",
+						(float)p.m_rdo_uastc_ldr_4x4_max_allowed_rms_increase_ratio, basisu::UASTC_RDO_DEFAULT_MAX_ALLOWED_RMS_INCREASE_RATIO);
+
+				const float low_inputs[4] = { -5.0f, 0.0f, 0.01f, 0.5f };
+				for (float v : low_inputs)
+				{
+					p.m_rdo_uastc_ldr_4x4_max_allowed_rms_increase_ratio = v;
+					if ((float)p.m_rdo_uastc_ldr_4x4_max_allowed_rms_increase_ratio != 1.0f)
+						case_fail("m_rdo_uastc_ldr_4x4_max_allowed_rms_increase_ratio=%g clamped to %g (expected 1.0)",
+							v, (float)p.m_rdo_uastc_ldr_4x4_max_allowed_rms_increase_ratio);
+				}
+
+				const float valid_inputs[4] = { 1.0f, 1.05f, 10.0f, 100.0f };
+				for (float v : valid_inputs)
+				{
+					p.m_rdo_uastc_ldr_4x4_max_allowed_rms_increase_ratio = v;
+					if ((float)p.m_rdo_uastc_ldr_4x4_max_allowed_rms_increase_ratio != v)
+						case_fail("m_rdo_uastc_ldr_4x4_max_allowed_rms_increase_ratio=%g stored %g",
+							v, (float)p.m_rdo_uastc_ldr_4x4_max_allowed_rms_increase_ratio);
+				}
+
+				const float high_inputs[2] = { 100.5f, 500.0f };
+				for (float v : high_inputs)
+				{
+					p.m_rdo_uastc_ldr_4x4_max_allowed_rms_increase_ratio = v;
+					if ((float)p.m_rdo_uastc_ldr_4x4_max_allowed_rms_increase_ratio != 100.0f)
+						case_fail("m_rdo_uastc_ldr_4x4_max_allowed_rms_increase_ratio=%g clamped to %g (expected 100.0)",
+							v, (float)p.m_rdo_uastc_ldr_4x4_max_allowed_rms_increase_ratio);
+				}
+			}
+
+			// 2. Direct uastc_rdo() at m_max_allowed_rms_increase_ratio == 1.0f:
+			//    includes solid blocks (cur_rms_err == 0.0f) and varied RGBA/gradient blocks.
+			auto compute_combined_rms = [](const basist::uastc_block& blk, const basisu::color_rgba* pPixels, float& out_rms) -> bool
+			{
+				basisu::color_rgba dec_uastc[16];
+				if (!basist::unpack_uastc(blk, reinterpret_cast<basist::color32*>(dec_uastc), false))
+					return false;
+				basist::bc7_block bc7_blk;
+				if (!basist::transcode_uastc_to_bc7(blk, &bc7_blk))
+					return false;
+				basisu::color_rgba dec_bc7[16];
+				if (!basisu::unpack_block(basisu::texture_format::cBC7, &bc7_blk, dec_bc7, false))
+					return false;
+				uint64_t uastc_err = 0, bc7_err = 0;
+				for (uint32_t i = 0; i < 16; i++)
+				{
+					uastc_err += basisu::color_distance(false, pPixels[i], dec_uastc[i], true);
+					bc7_err += basisu::color_distance(false, pPixels[i], dec_bc7[i], true);
+				}
+				const uint64_t err = (uastc_err + bc7_err) / 2;
+				out_rms = sqrtf((float)err * (1.0f / 64.0f));
+				return true;
+			};
+
+			const uint32_t kNumBlocks = 16;
+			basisu::vector<basisu::color_rgba> pixels(kNumBlocks * 16);
+			basisu::vector<basist::uastc_block> orig_blocks(kNumBlocks);
+			basisu::vector<float> orig_rms(kNumBlocks, 0.0f);
+			for (uint32_t b = 0; b < kNumBlocks; b++)
+			{
+				for (uint32_t p = 0; p < 16; p++)
+				{
+					const uint32_t x = p & 3, y = p >> 2;
+					if (b < 2)
+					{
+						// Solid color blocks (cur_rms_err == 0.0f).
+						pixels[b * 16 + p].set((uint8_t)(40 + b * 120), (uint8_t)(80 + b * 90), (uint8_t)(160 - b * 60), 255);
+					}
+					else if (b < 8)
+					{
+						// Repeating subtle gradient blocks with slight variation.
+						const int d = (int)(b & 3) - 1;
+						pixels[b * 16 + p].set(
+							basisu::clamp<int>(100 + (int)(x * 8 + y * 4) + d, 0, 255),
+							basisu::clamp<int>(140 - (int)(y * 7 - x * 3) - d, 0, 255),
+							basisu::clamp<int>(120 + (int)((x ^ y) * 5), 0, 255),
+							255);
+					}
+					else
+					{
+						// High-contrast RGBA blocks.
+						const int d = (int)((b - 8) & 3) * 2 - 3;
+						pixels[b * 16 + p].set(
+							basisu::clamp<int>(25 + (int)(x * 55 + y * 14) + d, 0, 255),
+							basisu::clamp<int>(220 - (int)(y * 50 + x * 9) - d, 0, 255),
+							basisu::clamp<int>(50 + (int)(x * 34 + y * 30), 0, 255),
+							basisu::clamp<int>(100 + (int)(x * 32 + y * 20), 0, 255));
+					}
+				}
+				basisu::encode_uastc(reinterpret_cast<const uint8_t*>(&pixels[b * 16]), orig_blocks[b], basisu::cPackUASTCLevelDefault);
+				if (!compute_combined_rms(orig_blocks[b], &pixels[b * 16], orig_rms[b]))
+					case_fail("failed to decode initial UASTC block %u", b);
+			}
+
+			for (int refine = 0; refine < 2; refine++)
+			{
+				basisu::uastc_rdo_params rdo_params;
+				rdo_params.m_lambda = 4.0f;
+				rdo_params.m_max_allowed_rms_increase_ratio = 1.0f;
+				rdo_params.m_skip_block_rms_thresh = 32.0f;
+				rdo_params.m_smooth_block_max_error_scale = 1.0f;
+				rdo_params.m_endpoint_refinement = (refine != 0);
+
+				basisu::vector<basist::uastc_block> rdo_blocks = orig_blocks;
+				if (!basisu::uastc_rdo(kNumBlocks, rdo_blocks.data(), pixels.data(), rdo_params, basisu::cPackUASTCLevelDefault))
+					case_fail("uastc_rdo(ratio=1.0, refine=%d) failed", refine);
+
+				for (uint32_t b = 0; b < kNumBlocks; b++)
+				{
+					float after_rms = 0.0f;
+					if (!compute_combined_rms(rdo_blocks[b], &pixels[b * 16], after_rms))
+						case_fail("uastc_rdo(ratio=1.0, refine=%d) produced invalid block %u", refine, b);
+					else if (!rdo_params.m_endpoint_refinement && (after_rms > orig_rms[b]))
+						case_fail("uastc_rdo(ratio=1.0, refine=0) increased block %u RMS error from %g to %g", b, orig_rms[b], after_rms);
+				}
+			}
+
+			// 3. End-to-end basis_compressor with UASTC RDO and ratio < 1.0f (clamped to 1.0f), 1.0f, 10.0f, 100.0f, and > 100.0f (clamped to 100.0f).
+			auto run_uastc_rdo_compress = [&](float ratio, basisu::uint8_vec& out_ktx2) -> bool
+			{
+				basisu::job_pool jpool(1);
+				basisu::basis_compressor_params params;
+				params.m_pJob_pool = &jpool;
+				params.set_format_mode(basist::basis_tex_format::cUASTC_LDR_4x4);
+				params.m_pack_uastc_ldr_4x4_flags = basisu::cPackUASTCLevelDefault;
+				params.m_rdo_uastc_ldr_4x4 = true;
+				params.m_rdo_uastc_ldr_4x4_quality_scalar = 2.0f;
+				params.m_rdo_uastc_ldr_4x4_max_allowed_rms_increase_ratio = ratio;
+				params.m_create_ktx2_file = true;
+				params.m_ktx2_uastc_supercompression = basist::KTX2_SS_NONE;
+				params.m_status_output = false;
+				params.m_source_images.resize(1);
+				params.m_source_images[0].resize(16, 16);
+				for (uint32_t by = 0; by < 4; by++)
+				{
+					for (uint32_t bx = 0; bx < 4; bx++)
+					{
+						const uint32_t b = by * 4 + bx;
+						for (uint32_t y = 0; y < 4; y++)
+							for (uint32_t x = 0; x < 4; x++)
+								params.m_source_images[0](bx * 4 + x, by * 4 + y) = pixels[b * 16 + y * 4 + x];
+					}
+				}
+
+				basisu::basis_compressor comp;
+				if (!comp.init(params))
+					return false;
+				if (comp.process() != basisu::basis_compressor::cECSuccess)
+					return false;
+
+				out_ktx2 = comp.get_output_ktx2_file();
+				if (out_ktx2.empty())
+					return false;
+
+				basist::ktx2_transcoder ktx2;
+				if (!ktx2.init(out_ktx2.data(), (uint32_t)out_ktx2.size()))
+					return false;
+				if (!ktx2.start_transcoding())
+					return false;
+				basisu::vector<uint8_t> rgba(16 * 16 * 4);
+				if (!ktx2.transcode_image_level(0, 0, 0, rgba.data(), 16 * 16, basist::transcoder_texture_format::cTFRGBA32))
+					return false;
+				return true;
+			};
+
+			basisu::uint8_vec ktx_001, ktx_050, ktx_100, ktx_10, ktx_max, ktx_over;
+			if (!run_uastc_rdo_compress(0.01f, ktx_001))
+				case_fail("basis_compressor(UASTC RDO, ratio=0.01) failed");
+			if (!run_uastc_rdo_compress(0.5f, ktx_050))
+				case_fail("basis_compressor(UASTC RDO, ratio=0.5) failed");
+			if (!run_uastc_rdo_compress(1.0f, ktx_100))
+				case_fail("basis_compressor(UASTC RDO, ratio=1.0) failed");
+			if (!run_uastc_rdo_compress(10.0f, ktx_10))
+				case_fail("basis_compressor(UASTC RDO, ratio=10.0) failed");
+			if (!run_uastc_rdo_compress(100.0f, ktx_max))
+				case_fail("basis_compressor(UASTC RDO, ratio=100.0) failed");
+			if (!run_uastc_rdo_compress(250.0f, ktx_over))
+				case_fail("basis_compressor(UASTC RDO, ratio=250.0) failed");
+
+			if ((ktx_001.size() != ktx_100.size()) || (!ktx_100.empty() && memcmp(ktx_001.data(), ktx_100.data(), ktx_100.size()) != 0))
+				case_fail("basis_compressor(UASTC RDO, ratio=0.01) did not match ratio=1.0 bit-for-bit");
+			if ((ktx_050.size() != ktx_100.size()) || (!ktx_100.empty() && memcmp(ktx_050.data(), ktx_100.data(), ktx_100.size()) != 0))
+				case_fail("basis_compressor(UASTC RDO, ratio=0.5) did not match ratio=1.0 bit-for-bit");
+			if ((ktx_over.size() != ktx_max.size()) || (!ktx_max.empty() && memcmp(ktx_over.data(), ktx_max.data(), ktx_max.size()) != 0))
+				case_fail("basis_compressor(UASTC RDO, ratio=250.0) did not match ratio=100.0 bit-for-bit");
+
 			case_end();
 		}
 
