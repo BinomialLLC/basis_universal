@@ -9013,7 +9013,7 @@ const struct etc1s_uastc_4x4_ldr_test_file
 	{ "kodim24.png", 29644, 26.75f, 40.61f, 58909, 31.522869f },
 	{ "white_1x1.png", 220, 100.0f, 100.0f, 220, 100.000000f },
 	{ "wikipedia.png", 38992, 24.10f, 30.47f, 69608, 27.630802f },
-	{ "alpha0.png", 807, 100.0f, 56.16f, 810, 100.000000f }
+	{ "alpha0.png", 807, 100.0f, 78.23f, 810, 100.000000f }
 };
 
 // Image loader regressions: each file must load with these dimensions and pixels (FNV-1a 32 of the RGBA bytes, alpha 255 for RGB sources,

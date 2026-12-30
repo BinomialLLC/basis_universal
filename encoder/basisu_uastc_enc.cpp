@@ -1917,7 +1917,7 @@ namespace basisu
 
 	// 11. DualPlane: 1, WeightRange: 2 (4), Subsets: 1, CEM: 12 (RGBA Direct), EndpointRange: 13 (48)        MODE5
 	// 17. DualPlane: 1, WeightRange : 2 (4), Subsets : 1, CEM : 4 (LA Direct), EndpointRange : 20 (256)    BC7 MODE5
-	static void astc_mode11_or_17(uint32_t mode, const color_rgba block[4][4], uastc_encode_results* pResults, uint32_t& total_results, bc7enc_compress_block_params& comp_params)
+	static void astc_mode11_or_17(uint32_t mode, const color_rgba block[4][4], uastc_encode_results* pResults, uint32_t& total_results, bc7enc_compress_block_params& comp_params, bool is_la)
 	{
 		assert((mode == 11) || (mode == 17));
 
@@ -1931,9 +1931,11 @@ namespace basisu
 		local_comp_params.m_weights[2] = 1;
 		local_comp_params.m_weights[3] = 1;
 
+		const uint32_t first_rot_comp = ((mode == 11) && is_la) ? 3 : 0;
 		const uint32_t last_rot_comp = (mode == 17) ? 1 : 4;
+		assert(first_rot_comp < last_rot_comp);
 
-		for (uint32_t rot_comp = 0; rot_comp < last_rot_comp; rot_comp++)
+		for (uint32_t rot_comp = first_rot_comp; rot_comp < last_rot_comp; rot_comp++)
 		{
 			color_quad_u8 block_rgb[16];
 			color_quad_u8 block_a[16];
@@ -2194,7 +2196,7 @@ namespace basisu
 	}
 
 	// 13. DualPlane: 1, WeightRange: 0 (2), Subsets: 1, CEM: 12 (RGBA Direct      ), EndpointRange: 20 (256)        MODE5
-	static void astc_mode13(const color_rgba block[4][4], uastc_encode_results* pResults, uint32_t& total_results, bc7enc_compress_block_params& comp_params)
+	static void astc_mode13(const color_rgba block[4][4], uastc_encode_results* pResults, uint32_t& total_results, bc7enc_compress_block_params& comp_params, bool is_la)
 	{
 		bc7enc_compress_block_params local_comp_params(comp_params);
 		local_comp_params.m_perceptual = false;
@@ -2203,7 +2205,10 @@ namespace basisu
 		local_comp_params.m_weights[2] = 1;
 		local_comp_params.m_weights[3] = 1;
 
-		for (uint32_t rot_comp = 0; rot_comp < 4; rot_comp++)
+		const uint32_t first_rot_comp = is_la ? 3 : 0;
+		assert(first_rot_comp < 4);
+
+		for (uint32_t rot_comp = first_rot_comp; rot_comp < 4; rot_comp++)
 		{
 			const uint32_t weight_range = 0;
 			const uint32_t endpoint_range = 20;
@@ -2542,7 +2547,9 @@ namespace basisu
 			}
 		}
 
-		total_la_err = total_err_r + total_err_a;
+		// Average R/G/B error with ceiling (+2)/3 so total_la_err == 0 iff all 4 channels are exact,
+		// while staying identically equal to total_err_r + total_err_a whenever R == G == B (matching LA modes 15/16/17).
+		total_la_err = ((total_err_r + total_err_g + total_err_b + 2) / 3) + total_err_a;
 		total_rgb_err = total_err_r + total_err_g + total_err_b;
 		total_rgba_err = total_rgb_err + total_err_a;
 	}
@@ -3347,7 +3354,7 @@ namespace basisu
 				astc_mode9_or_16(16, block, results, total_results, comp_params, estimate_partition ? 4 : 0);
 
 			if (mode_mask & (1U << 17))
-				astc_mode11_or_17(17, block, results, total_results, comp_params);
+				astc_mode11_or_17(17, block, results, total_results, comp_params, is_la);
 		}
 
 		if (!has_alpha)
@@ -3370,7 +3377,8 @@ namespace basisu
 			if (mode_mask & (1U << 5))
 				astc_mode5(block, results, total_results, comp_params);
 
-			if (mode_mask & (1U << 6))
+			// Mode 6 puts one RGB channel on plane 1 (BC7 Mode 5 8-bit slot), which tints opaque grayscale blocks.
+			if ((mode_mask & (1U << 6)) && !is_la)
 				astc_mode6(block, results, total_results, comp_params);
 
 			if (mode_mask & (1U << 7))
@@ -3389,13 +3397,13 @@ namespace basisu
 				astc_mode10(block, results, total_results, comp_params);
 
 			if (mode_mask & (1U << 11))
-				astc_mode11_or_17(11, block, results, total_results, comp_params);
+				astc_mode11_or_17(11, block, results, total_results, comp_params, is_la);
 
 			if (mode_mask & (1U << 12))
 				astc_mode12(block, results, total_results, comp_params);
 
 			if (mode_mask & (1U << 13))
-				astc_mode13(block, results, total_results, comp_params);
+				astc_mode13(block, results, total_results, comp_params, is_la);
 
 			if (mode_mask & (1U << 14))
 				astc_mode14(block, results, total_results, comp_params);
@@ -3425,14 +3433,11 @@ namespace basisu
 			{
 				if (!g_uastc_mode_is_la[r.m_uastc_mode])
 				{
-					color_rgba unpacked_block[16];
-					unpack_uastc(r.m_uastc_mode, r.m_common_pattern, r.m_solid_color.get_color32(), r.m_astc, (basist::color32 *)unpacked_block, false);
+					color_rgba unpacked_block[4][4];
+					unpack_uastc(r.m_uastc_mode, r.m_common_pattern, r.m_solid_color.get_color32(), r.m_astc, (basist::color32 *)&unpacked_block[0][0], false);
 
-					uint64_t total_err = 0;
-					for (uint32_t j = 0; j < 16; j++)
-						total_err += color_distance_la(unpacked_block[j], ((const color_rgba*)block)[j]);
-
-					r.m_astc_err = total_err;
+					uint64_t dummy_rgb_err = 0, dummy_rgba_err = 0;
+					compute_block_error(block, unpacked_block, dummy_rgb_err, dummy_rgba_err, r.m_astc_err);
 				}
 			}
 		}

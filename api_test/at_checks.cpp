@@ -1599,12 +1599,178 @@ namespace at
 #endif
 	}
 
+	// quality/uastc_la_rgb_match (Issue #248): UASTC LDR 4x4 on LA inputs (RRRG normal maps with alpha, and opaque grayscale)
+	// must decode with R == G == B on every pixel in both RGBA32 (ASTC) and BC7 transcode outputs across L0..L4 and RDO.
+	static void quality_uastc_la_rgb_match()
+	{
+		if (!case_begin("quality/uastc_la_rgb_match"))
+			return;
+
+		const uint32_t W = 64, H = 64;
+		basisu::image rrrg_img(W, H), gray_img(W, H), rrrr_img(W, H);
+		uint32_t rng = 0x248A55C3u;
+		auto next_u32 = [&rng]() -> uint32_t { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; };
+
+		for (uint32_t y = 0; y < H; y++)
+		{
+			for (uint32_t x = 0; x < W; x++)
+			{
+				const uint32_t q = ((y >= 32) ? 2u : 0u) + ((x >= 32) ? 1u : 0u);
+				uint32_t l = 0, a = 255;
+				if (q == 0)
+				{
+					// Sharp bevel/grate transitions (strongly exercises dual-plane modes 11/13/17 and mode 6)
+					const bool edge = ((x % 7) < 3) ^ ((y % 5) < 2);
+					l = edge ? (20u + (x * 6u)) : (240u - (y * 5u));
+					a = (((x + y) % 6) < 3) ? (15u + (y * 7u)) : (245u - (x * 6u));
+				}
+				else if (q == 1)
+				{
+					// High-contrast independent L and A noise
+					l = next_u32() & 255u;
+					a = next_u32() & 255u;
+				}
+				else if (q == 2)
+				{
+					// Smooth normal-sphere-like gradient with small deterministic perturbation
+					const int n1 = (int)(next_u32() % 11u) - 5;
+					const int n2 = (int)(next_u32() % 11u) - 5;
+					l = (uint32_t)basisu::clamp<int>((int)((x * 255) / (W - 1)) + n1, 0, 255);
+					a = (uint32_t)basisu::clamp<int>((int)(((y - 32) * 255) / 31) + n2, 0, 255);
+				}
+				else
+				{
+					// Steep diagonal step edges with opposing L and A ramps
+					const bool hi = ((x - 32) + (y - 32)) > 31;
+					l = hi ? (220u - ((x - 32) * 4u)) : (10u + ((y - 32) * 5u));
+					a = hi ? (30u + ((y - 32) * 6u)) : (235u - ((x - 32) * 4u));
+				}
+				rrrg_img(x, y).set(l, l, l, a);
+				gray_img(x, y).set(l, l, l, 255);
+				rrrr_img(x, y).set(l, l, l, l);
+			}
+		}
+
+		struct la_case { const char* m_name; const basisu::image* m_pImg; };
+		const la_case cases[3] = { { "rrrg", &rrrg_img }, { "gray", &gray_img }, { "rrrr", &rrrr_img } };
+		struct enc_cfg { const char* m_name; uint32_t m_level; bool m_rdo; };
+		const enc_cfg cfgs[6] =
+		{
+			{ "L0", basisu::cPackUASTCLevelFastest, false },
+			{ "L1", basisu::cPackUASTCLevelFaster, false },
+			{ "L2", basisu::cPackUASTCLevelDefault, false },
+			{ "L3", basisu::cPackUASTCLevelSlower, false },
+			{ "L4", basisu::cPackUASTCLevelVerySlow, false },
+			{ "L2_rdo1", basisu::cPackUASTCLevelDefault, true },
+		};
+
+		basisu::job_pool jpool(2);
+		const uint32_t total_blocks = (W / 4) * (H / 4);
+		const bool have_bc7 = basist::basis_is_format_supported(transcoder_texture_format::cTFBC7_RGBA, basis_tex_format::cUASTC_LDR_4x4);
+
+		for (const la_case& lc : cases)
+		{
+			for (const enc_cfg& cfg : cfgs)
+			{
+				basisu::basis_compressor_params params;
+				params.set_format_mode(basis_tex_format::cUASTC_LDR_4x4);
+				params.m_pack_uastc_ldr_4x4_flags = cfg.m_level;
+				if (cfg.m_rdo)
+				{
+					params.m_rdo_uastc_ldr_4x4 = true;
+					params.m_rdo_uastc_ldr_4x4_quality_scalar = 1.0f;
+				}
+				params.set_srgb_options(false);
+				params.m_status_output = false;
+				params.m_create_ktx2_file = true;
+				params.m_ktx2_uastc_supercompression = basist::KTX2_SS_NONE;
+				params.m_multithreading = true;
+				params.m_pJob_pool = &jpool;
+				params.m_mip_gen = false;
+				params.m_source_images.push_back(*lc.m_pImg);
+
+				basisu::basis_compressor comp;
+				if ((!comp.init(params)) || (comp.process() != basisu::basis_compressor::cECSuccess))
+				{
+					case_fail("%s/%s: UASTC LDR 4x4 encode failed", lc.m_name, cfg.m_name);
+					continue;
+				}
+
+				const bytes& ktx2_bytes = comp.get_output_ktx2_file();
+				basist::ktx2_transcoder k;
+				if ((!k.init(ktx2_bytes.data(), ktx2_bytes.size_u32())) || (!k.start_transcoding()))
+				{
+					case_fail("%s/%s: ktx2_transcoder init/start failed", lc.m_name, cfg.m_name);
+					continue;
+				}
+
+				bytes rgba_bytes((size_t)W * H * 4, 0xCD);
+				if (!k.transcode_image_level(0, 0, 0, rgba_bytes.data(), W * H, RGBA32, 0))
+				{
+					case_fail("%s/%s: RGBA32 transcode failed", lc.m_name, cfg.m_name);
+					continue;
+				}
+
+				uint32_t bad_rgba = 0, max_diff_rgba = 0;
+				for (uint32_t i = 0; i < W * H; i++)
+				{
+					const uint8_t r = rgba_bytes[(size_t)i * 4 + 0];
+					const uint8_t g = rgba_bytes[(size_t)i * 4 + 1];
+					const uint8_t b = rgba_bytes[(size_t)i * 4 + 2];
+					if ((r != g) || (g != b))
+					{
+						bad_rgba++;
+						const uint32_t d1 = (uint32_t)abs((int)r - (int)g);
+						const uint32_t d2 = (uint32_t)abs((int)g - (int)b);
+						max_diff_rgba = basisu::maximum(max_diff_rgba, basisu::maximum(d1, d2));
+					}
+				}
+				if (bad_rgba)
+					case_fail("%s/%s: RGBA32 had %u pixel(s) with R!=G or G!=B (max diff %u)", lc.m_name, cfg.m_name, bad_rgba, max_diff_rgba);
+
+				if (have_bc7)
+				{
+					bytes bc7_bytes((size_t)total_blocks * 16, 0xCD);
+					if (!k.transcode_image_level(0, 0, 0, bc7_bytes.data(), total_blocks, transcoder_texture_format::cTFBC7_RGBA, 0))
+					{
+						case_fail("%s/%s: BC7 transcode failed", lc.m_name, cfg.m_name);
+						continue;
+					}
+					basisu::image bc7_img;
+					if (!decode_ldr(transcoder_texture_format::cTFBC7_RGBA, bc7_bytes, W, H, bc7_img))
+					{
+						case_fail("%s/%s: BC7 decode failed", lc.m_name, cfg.m_name);
+						continue;
+					}
+					uint32_t bad_bc7 = 0, max_diff_bc7 = 0;
+					for (uint32_t y = 0; y < H; y++)
+						for (uint32_t x = 0; x < W; x++)
+						{
+							const basisu::color_rgba& c = bc7_img(x, y);
+							if ((c.r != c.g) || (c.g != c.b))
+							{
+								bad_bc7++;
+								const uint32_t d1 = (uint32_t)abs((int)c.r - (int)c.g);
+								const uint32_t d2 = (uint32_t)abs((int)c.g - (int)c.b);
+								max_diff_bc7 = basisu::maximum(max_diff_bc7, basisu::maximum(d1, d2));
+							}
+						}
+					if (bad_bc7)
+						case_fail("%s/%s: BC7 had %u pixel(s) with R!=G or G!=B (max diff %u)", lc.m_name, cfg.m_name, bad_bc7, max_diff_bc7);
+				}
+			}
+		}
+
+		case_end();
+	}
+
 	void check_quality()
 	{
 		quality_psnr();
 		quality_etc1s_chroma_flag();
 		quality_etc1s_hq_rgba32();
 		quality_uastc_bc1_oracle();
+		quality_uastc_la_rgb_match();
 		quality_xuastc_gap_vectors();
 		if (!g_opts.full())
 			return;
