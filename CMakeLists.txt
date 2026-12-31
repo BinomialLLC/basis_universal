@@ -1367,18 +1367,25 @@ else()
     endif()
 endif()
 
+# Android Bionic includes pthreads in libc (no separate libpthread); keep explicit pthread everywhere else.
+if (ANDROID)
+    set(_basisu_pthread_lib "")
+else()
+    set(_basisu_pthread_lib pthread)
+endif()
+
 if (NOT MSVC AND NOT BASISU_BUILD_WASM)
-    target_link_libraries(basisu PRIVATE m pthread)
-    target_link_libraries(basisu_test PRIVATE m pthread)
-    target_link_libraries(basisu_pack PRIVATE m pthread)
-    target_link_libraries(basisu_unpack PRIVATE m pthread)
+    target_link_libraries(basisu PRIVATE m ${_basisu_pthread_lib})
+    target_link_libraries(basisu_test PRIVATE m ${_basisu_pthread_lib})
+    target_link_libraries(basisu_pack PRIVATE m ${_basisu_pthread_lib})
+    target_link_libraries(basisu_unpack PRIVATE m ${_basisu_pthread_lib})
     if (BASISU_BUILD_IMAGE_TOOL)
-        target_link_libraries(basisu_image PRIVATE m pthread)
+        target_link_libraries(basisu_image PRIVATE m ${_basisu_pthread_lib})
     endif()
     if(BASISU_EXAMPLES)
-        target_link_libraries(example PRIVATE m pthread)
-        target_link_libraries(example_capi PRIVATE m pthread)
-        target_link_libraries(example_transcoding PRIVATE m pthread)
+        target_link_libraries(example PRIVATE m ${_basisu_pthread_lib})
+        target_link_libraries(example_capi PRIVATE m ${_basisu_pthread_lib})
+        target_link_libraries(example_transcoding PRIVATE m ${_basisu_pthread_lib})
     endif()
 endif()
 
@@ -1720,7 +1727,7 @@ if (NOT BASISU_BUILD_WASM)
             RUNTIME_OUTPUT_DIRECTORY_MINSIZEREL ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}
         )
     else()
-        target_link_libraries(basisu_api_test PRIVATE m pthread)
+        target_link_libraries(basisu_api_test PRIVATE m ${_basisu_pthread_lib})
 
         # Strict-aliasing guard (GCC/Clang): the tool's own transcoder copy is compiled with -fstrict-aliasing. A source file's options
         # come after the global -fno-strict-aliasing, so this one wins. The libraries keep -fno-strict-aliasing, but users often build
