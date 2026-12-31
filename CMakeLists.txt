@@ -41,6 +41,7 @@ option(BASISU_IMAGE_DECODER_LIBJPEG "Transcoder JPEG input via libjpeg-turbo (fe
 option(BASISU_IMAGE_DECODER_LIBJXL "Transcoder JPEG XL input via libjxl (fetched with git and built statically; not in this repo)" OFF)
 option(BASISU_ASTCG_SELF_TESTS "Compile internal astcg self-tests into basisu_encoder (~4,400 LOC)" OFF)
 option(BASISU_DEFAULT_USE_FAST_METRICS "Default to fast SIMD/scalar LDR PSNR and PSNR-HVS/HVS-M metrics (ON=fast, OFF=original oracle)" ON)
+option(BASISU_USE_SYSTEM_ZSTD "Use system/external libzstd instead of vendored zstd/zstd.c (requires Zstd >= 1.4.0)" OFF)
 
 # .PNG/.TGA/.JPG/.QOI/.WEBP source images are always loaded with Wuffs (3rdparty/wuffs/wuffs-v0.4.c): the older loaders were removed.
 
@@ -321,6 +322,10 @@ if (BASISU_BUILD_WASM)
     endforeach()
 endif()
 
+if (BASISU_USE_SYSTEM_ZSTD AND (BASISU_BUILD_WASM OR EMSCRIPTEN))
+    message(FATAL_ERROR "[BASISU] BASISU_USE_SYSTEM_ZSTD=ON is not supported for WASI/Emscripten WASM builds; use the vendored zstd/zstd.c.")
+endif()
+
 # SSE 4.1 is x86/x64 only: disable with a warning on ARM, ARM64EC, RISC-V, Apple Universal, or Emscripten.
 if (BASISU_SSE AND NOT _basisu_is_x86)
     message(WARNING "[BASISU] BASISU_SSE=ON is x86/x64 only (SSE 4.1); disabling it for this target (${_basisu_arch_label}).")
@@ -378,6 +383,7 @@ message("Initial BASISU_EXAMPLES=${BASISU_EXAMPLES}")
 message("Initial BASISU_DISABLE_ANDROID_ASTC_DECOMP=${BASISU_DISABLE_ANDROID_ASTC_DECOMP}")
 message("Initial BASISU_SUPPORT_XUASTC_LDR_LRDO=${BASISU_SUPPORT_XUASTC_LDR_LRDO}")
 message("Initial BASISU_SUPPORT_FPNG=${BASISU_SUPPORT_FPNG}")
+message("Initial BASISU_USE_SYSTEM_ZSTD=${BASISU_USE_SYSTEM_ZSTD}")
 
 if (MSVC AND BASISU_BUILD_PYTHON AND NOT BASISU_BUILD_WASM)
     # Python builds link the MSVC runtime statically: the .pyd modules then need no VC++ redistributable and can't crash on an older
@@ -739,7 +745,7 @@ else()
 
     # clang-cl targeting ARM64EC predefines _M_X64 and __clang__, which makes upstream zstd.c/zstddeclib.c include <emmintrin.h>
     # and auto-enable DYNAMIC_BMI2=1 (emitting x86 BMI2 functions and __cpuid/__cpuidex calls). Disable both cleanly.
-    if (_basisu_is_arm64ec AND (CMAKE_C_COMPILER_ID STREQUAL "Clang" OR CMAKE_CXX_COMPILER_ID STREQUAL "Clang"))
+    if (NOT BASISU_USE_SYSTEM_ZSTD AND _basisu_is_arm64ec AND (CMAKE_C_COMPILER_ID STREQUAL "Clang" OR CMAKE_CXX_COMPILER_ID STREQUAL "Clang"))
         add_compile_definitions(ZSTD_NO_INTRINSICS DYNAMIC_BMI2=0)
     endif()
 
@@ -940,7 +946,6 @@ set(ENCODER_LIB_SRC_LIST
     transcoder/basisu_etc2f_sse41.inl
     transcoder/basisu_etc2f_neon.inl
     transcoder/basisu.h
-    zstd/zstd.h
 )
 
 if (NOT BASISU_DISABLE_ANDROID_ASTC_DECOMP)
@@ -957,7 +962,9 @@ if (BASISU_SUPPORT_FPNG)
 endif()
 
 # The encoder requires Zstd (encoder/basisu_enc.h: #error if BASISD_SUPPORT_KTX2_ZSTD is 0); only the transcoder can be built without it.
-set(ENCODER_LIB_SRC_LIST ${ENCODER_LIB_SRC_LIST} zstd/zstd.c)
+if (NOT BASISU_USE_SYSTEM_ZSTD)
+    list(APPEND ENCODER_LIB_SRC_LIST zstd/zstd.h zstd/zstd.c)
+endif()
 
 # Split the 2 TUs that basisu_api_test replaces with assert/SIMD-hooked copies into basisu_encoder,
 # while compiling the shared encoder/zstd/wuffs/fpng core once in an OBJECT library (basisu_encoder_core).
@@ -972,6 +979,90 @@ set(ENCODER_LIB_CORE_SRC_LIST ${ENCODER_LIB_SRC_LIST})
 list(REMOVE_ITEM ENCODER_LIB_CORE_SRC_LIST ${ENCODER_LIB_HOOKABLE_SRC_LIST})
 
 add_library(basisu_encoder_deps INTERFACE)
+if (BASISU_USE_SYSTEM_ZSTD)
+    add_library(basisu_external_zstd INTERFACE)
+    target_compile_definitions(basisu_external_zstd INTERFACE BASISD_USE_EXTERNAL_ZSTD=1)
+
+    set(_basisu_zstd_found FALSE)
+    if ((ZSTD_INCLUDE_DIR AND NOT ZSTD_LIBRARY) OR (ZSTD_LIBRARY AND NOT ZSTD_INCLUDE_DIR))
+        message(FATAL_ERROR "[BASISU] BASISU_USE_SYSTEM_ZSTD=ON: both ZSTD_INCLUDE_DIR and ZSTD_LIBRARY must be set together when specifying an explicit Zstd override.")
+    endif()
+    if (ZSTD_INCLUDE_DIR AND ZSTD_LIBRARY)
+        target_include_directories(basisu_external_zstd INTERFACE "${ZSTD_INCLUDE_DIR}")
+        target_link_libraries(basisu_external_zstd INTERFACE "${ZSTD_LIBRARY}")
+        set(_basisu_zstd_found TRUE)
+        message(STATUS "Using external Zstd (explicit ZSTD_INCLUDE_DIR/ZSTD_LIBRARY): ${ZSTD_INCLUDE_DIR} / ${ZSTD_LIBRARY}")
+    endif()
+
+    if (NOT _basisu_zstd_found)
+        if (NOT TARGET zstd::libzstd_static AND NOT TARGET zstd::libzstd_shared AND NOT TARGET zstd::libzstd)
+            find_package(zstd 1.4.0 CONFIG QUIET)
+        endif()
+        set(_basisu_zstd_target "")
+        if (BASISU_STATIC)
+            if (TARGET zstd::libzstd_static)
+                set(_basisu_zstd_target zstd::libzstd_static)
+            elseif (TARGET zstd::libzstd)
+                set(_basisu_zstd_target zstd::libzstd)
+            elseif (TARGET zstd::libzstd_shared)
+                set(_basisu_zstd_target zstd::libzstd_shared)
+            endif()
+        else()
+            if (TARGET zstd::libzstd_shared)
+                set(_basisu_zstd_target zstd::libzstd_shared)
+            elseif (TARGET zstd::libzstd_static)
+                set(_basisu_zstd_target zstd::libzstd_static)
+            elseif (TARGET zstd::libzstd)
+                set(_basisu_zstd_target zstd::libzstd)
+            endif()
+        endif()
+        if (_basisu_zstd_target)
+            target_link_libraries(basisu_external_zstd INTERFACE ${_basisu_zstd_target})
+            set(_basisu_zstd_found TRUE)
+            message(STATUS "Using system Zstd (CMake config target): ${_basisu_zstd_target}")
+        endif()
+    endif()
+
+    if (NOT _basisu_zstd_found)
+        set(_basisu_saved_find_suffixes "${CMAKE_FIND_LIBRARY_SUFFIXES}")
+        if (BASISU_STATIC AND NOT WIN32)
+            set(CMAKE_FIND_LIBRARY_SUFFIXES ".a")
+        endif()
+
+        find_package(PkgConfig QUIET)
+        if (PkgConfig_FOUND)
+            pkg_check_modules(ZSTD QUIET IMPORTED_TARGET libzstd>=1.4.0)
+            if (TARGET PkgConfig::ZSTD)
+                target_link_libraries(basisu_external_zstd INTERFACE PkgConfig::ZSTD)
+                set(_basisu_zstd_found TRUE)
+                message(STATUS "Using system Zstd (pkg-config): libzstd ${ZSTD_VERSION}")
+            endif()
+        endif()
+
+        if (NOT _basisu_zstd_found)
+            find_path(_BASISU_ZSTD_INCLUDE_DIR NAMES zstd.h)
+            if (BASISU_STATIC)
+                find_library(_BASISU_ZSTD_LIBRARY NAMES zstd_static libzstd_static zstd libzstd)
+            else()
+                find_library(_BASISU_ZSTD_LIBRARY NAMES zstd libzstd zstd_static libzstd_static)
+            endif()
+            if (_BASISU_ZSTD_INCLUDE_DIR AND _BASISU_ZSTD_LIBRARY)
+                target_include_directories(basisu_external_zstd INTERFACE "${_BASISU_ZSTD_INCLUDE_DIR}")
+                target_link_libraries(basisu_external_zstd INTERFACE "${_BASISU_ZSTD_LIBRARY}")
+                set(_basisu_zstd_found TRUE)
+                message(STATUS "Using system Zstd (find_path/find_library): ${_BASISU_ZSTD_INCLUDE_DIR} / ${_BASISU_ZSTD_LIBRARY}")
+            endif()
+        endif()
+
+        set(CMAKE_FIND_LIBRARY_SUFFIXES "${_basisu_saved_find_suffixes}")
+    endif()
+
+    if (NOT _basisu_zstd_found)
+        message(FATAL_ERROR "[BASISU] BASISU_USE_SYSTEM_ZSTD=ON: could not find system libzstd (>= 1.4.0). Install libzstd-dev / zstd or pass -DZSTD_INCLUDE_DIR=... -DZSTD_LIBRARY=... (or set -DBASISU_USE_SYSTEM_ZSTD=OFF to use vendored zstd).")
+    endif()
+
+    target_link_libraries(basisu_encoder_deps INTERFACE basisu_external_zstd)
+endif()
 add_library(basisu_encoder_core OBJECT ${ENCODER_LIB_CORE_SRC_LIST})
 target_link_libraries(basisu_encoder_core PUBLIC basisu_encoder_deps)
 add_library(basisu_encoder STATIC ${ENCODER_LIB_HOOKABLE_SRC_LIST} $<TARGET_OBJECTS:basisu_encoder_core>)
@@ -1142,7 +1233,12 @@ if(BASISU_EXAMPLES)
     add_executable(example_capi example_capi/example_capi.c encoder/basisu_wasm_api.cpp encoder/basisu_wasm_transcoder_api.cpp)
     target_link_libraries(example_capi PRIVATE basisu_encoder)
     
-    add_executable(example_transcoding example_transcoding/example_transcoding.cpp example_transcoding/utils.cpp zstd/zstddeclib.c transcoder/basisu_transcoder.cpp)
+    if (BASISU_USE_SYSTEM_ZSTD)
+        add_executable(example_transcoding example_transcoding/example_transcoding.cpp example_transcoding/utils.cpp transcoder/basisu_transcoder.cpp)
+        target_link_libraries(example_transcoding PRIVATE basisu_external_zstd)
+    else()
+        add_executable(example_transcoding example_transcoding/example_transcoding.cpp example_transcoding/utils.cpp zstd/zstddeclib.c transcoder/basisu_transcoder.cpp)
+    endif()
 endif() 
 
 if (BASISU_BUILD_WASM)
@@ -1557,12 +1653,21 @@ if (BASISU_BUILD_PYTHON AND NOT BASISU_BUILD_WASM)
     
     message(STATUS "Building pybind11 Python extension: basisu_transcoder_python")
 
-    pybind11_add_module(basisu_transcoder_python
-        python/basisu_transcoder_pybind11.cpp
-        encoder/basisu_wasm_transcoder_api.cpp  
-        transcoder/basisu_transcoder.cpp
-        zstd/zstddeclib.c
-    )
+    if (BASISU_USE_SYSTEM_ZSTD)
+        pybind11_add_module(basisu_transcoder_python
+            python/basisu_transcoder_pybind11.cpp
+            encoder/basisu_wasm_transcoder_api.cpp
+            transcoder/basisu_transcoder.cpp
+        )
+        target_link_libraries(basisu_transcoder_python PRIVATE basisu_external_zstd)
+    else()
+        pybind11_add_module(basisu_transcoder_python
+            python/basisu_transcoder_pybind11.cpp
+            encoder/basisu_wasm_transcoder_api.cpp
+            transcoder/basisu_transcoder.cpp
+            zstd/zstddeclib.c
+        )
+    endif()
     
     # Ensure PIC ONLY for this target
     set_property(TARGET basisu_transcoder_python PROPERTY POSITION_INDEPENDENT_CODE ON)

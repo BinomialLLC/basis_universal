@@ -494,7 +494,16 @@ namespace tc_fp_probe_detail
 // If BASISD_SUPPORT_KTX2_ZSTD is 0, data compressed with Zstd cannot be loaded.
 #if BASISD_SUPPORT_KTX2_ZSTD
 	// We only use these Zstd API's (all in Zstd's stable API): ZSTD_decompress(), ZSTD_createDCtx(), ZSTD_freeDCtx(), ZSTD_decompressDCtx(), ZSTD_isError(), ZSTD_getFrameContentSize() (Zstd v1.3.0+) and ZSTD_findFrameCompressedSize() (Zstd v1.4.0+)
-	#include "../zstd/zstd.h"
+	#if defined(BASISU_ZSTD_HEADER)
+		#include BASISU_ZSTD_HEADER
+	#elif BASISD_USE_EXTERNAL_ZSTD
+		#include <zstd.h>
+	#else
+		#include "../zstd/zstd.h"
+	#endif
+	#if !defined(ZSTD_VERSION_NUMBER) || (ZSTD_VERSION_NUMBER < 10400)
+		#error "Basis Universal requires Zstd 1.4.0 or later (ZSTD_VERSION_NUMBER >= 10400)"
+	#endif
 #endif
 
 #if BASISD_SUPPORT_UASTC_HDR

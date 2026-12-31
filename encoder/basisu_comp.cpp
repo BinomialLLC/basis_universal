@@ -37,7 +37,16 @@
 #endif
 
 #if BASISD_SUPPORT_KTX2_ZSTD
-#include "../zstd/zstd.h"
+	#if defined(BASISU_ZSTD_HEADER)
+		#include BASISU_ZSTD_HEADER
+	#elif BASISD_USE_EXTERNAL_ZSTD
+		#include <zstd.h>
+	#else
+		#include "../zstd/zstd.h"
+	#endif
+	#if !defined(ZSTD_VERSION_NUMBER) || (ZSTD_VERSION_NUMBER < 10400)
+		#error "Basis Universal requires Zstd 1.4.0 or later (ZSTD_VERSION_NUMBER >= 10400)"
+	#endif
 #endif
 
 // Set to 1 to disable the mipPadding alignment workaround (which only seems to be needed when no key-values are written at all)

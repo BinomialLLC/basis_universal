@@ -309,6 +309,13 @@ namespace tc_fp_probe_detail
 	#define BASISD_SUPPORT_KTX2_ZSTD 1
 #endif
 
+// Set BASISD_USE_EXTERNAL_ZSTD to 1 to include <zstd.h> from the system/external include path
+// instead of the vendored zstd/zstd.h (or define BASISU_ZSTD_HEADER to a custom include token
+// such as <zstd/zstd.h> or "my_zstd.h"). Requires Zstd >= 1.4.0.
+#ifndef BASISD_USE_EXTERNAL_ZSTD
+	#define BASISD_USE_EXTERNAL_ZSTD 0
+#endif
+
 // Optional JPEG/PNG/WebP/JPEG XL/QOI/TGA/BMP/GIF image input (image_transcoder, get_image_info(); see below). All default to 0 (off), and any combination may be enabled.
 // BASISD_SUPPORT_IMAGE_DECODER_WUFFS: JPEG, PNG, WebP, QOI, TGA, BMP and GIF via Google's Wuffs (3rdparty/wuffs/). The app also compiles 3rdparty/wuffs/basisu_wuffs.cpp,
 //   adds 3rdparty/wuffs to its include path, and uses the same BASISU_SUPPORT_WEBP value (default 1) in both translation units.
@@ -24381,8 +24388,17 @@ namespace basist
 // If BASISD_SUPPORT_KTX2_ZSTD is 0, data compressed with Zstd cannot be loaded.
 #if BASISD_SUPPORT_KTX2_ZSTD
 	// We only use these Zstd API's (all in Zstd's stable API): ZSTD_decompress(), ZSTD_createDCtx(), ZSTD_freeDCtx(), ZSTD_decompressDCtx(), ZSTD_isError(), ZSTD_getFrameContentSize() (Zstd v1.3.0+) and ZSTD_findFrameCompressedSize() (Zstd v1.4.0+)
+	#if defined(BASISU_ZSTD_HEADER)
+		#include BASISU_ZSTD_HEADER
+	#elif BASISD_USE_EXTERNAL_ZSTD
+		#include <zstd.h>
+	#else
 /**** *NOT* inlining ../zstd/zstd.h ****/
-	#include "../zstd/zstd.h"
+		#include "../zstd/zstd.h"
+	#endif
+	#if !defined(ZSTD_VERSION_NUMBER) || (ZSTD_VERSION_NUMBER < 10400)
+		#error "Basis Universal requires Zstd 1.4.0 or later (ZSTD_VERSION_NUMBER >= 10400)"
+	#endif
 #endif
 
 #if BASISD_SUPPORT_UASTC_HDR

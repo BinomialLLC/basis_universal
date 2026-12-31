@@ -39,6 +39,13 @@
 	#define BASISD_SUPPORT_KTX2_ZSTD 1
 #endif
 
+// Set BASISD_USE_EXTERNAL_ZSTD to 1 to include <zstd.h> from the system/external include path
+// instead of the vendored zstd/zstd.h (or define BASISU_ZSTD_HEADER to a custom include token
+// such as <zstd/zstd.h> or "my_zstd.h"). Requires Zstd >= 1.4.0.
+#ifndef BASISD_USE_EXTERNAL_ZSTD
+	#define BASISD_USE_EXTERNAL_ZSTD 0
+#endif
+
 // Optional JPEG/PNG/WebP/JPEG XL/QOI/TGA/BMP/GIF image input (image_transcoder, get_image_info(); see below). All default to 0 (off), and any combination may be enabled.
 // BASISD_SUPPORT_IMAGE_DECODER_WUFFS: JPEG, PNG, WebP, QOI, TGA, BMP and GIF via Google's Wuffs (3rdparty/wuffs/). The app also compiles 3rdparty/wuffs/basisu_wuffs.cpp,
 //   adds 3rdparty/wuffs to its include path, and uses the same BASISU_SUPPORT_WEBP value (default 1) in both translation units.

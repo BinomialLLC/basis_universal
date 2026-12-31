@@ -62,7 +62,18 @@
 #include "../encoder/basisu_astc_ldr_gencode.h"
 #include "../encoder/basisu_etc.h"
 #include "../transcoder/basisu_astc_helpers.h"
-#include "../zstd/zstd.h"
+#if BASISD_SUPPORT_KTX2_ZSTD
+	#if defined(BASISU_ZSTD_HEADER)
+		#include BASISU_ZSTD_HEADER
+	#elif BASISD_USE_EXTERNAL_ZSTD
+		#include <zstd.h>
+	#else
+		#include "../zstd/zstd.h"
+	#endif
+	#if !defined(ZSTD_VERSION_NUMBER) || (ZSTD_VERSION_NUMBER < 10400)
+		#error "Basis Universal requires Zstd 1.4.0 or later (ZSTD_VERSION_NUMBER >= 10400)"
+	#endif
+#endif
 #include <memory>
 #include <random>
 #include <cfloat>

@@ -70,6 +70,7 @@ c++ -O2 -DNDEBUG -std=c++17 -fno-strict-aliasing -ffp-contract=off \
 - On **MSVC**, compile `zstd/zstddeclib.c` as C and `transcoder/basisu_transcoder.cpp` with `/O2 /DNDEBUG /std:c++17` (`/fp:precise` is already the default) and `/DBASISD_SUPPORT_SSE=1` on x86/x64 (or `/DBASISD_SUPPORT_NEON=1` on ARM64).
 - Call `basist::basisu_transcoder_init(true);` once at startup before transcoding (pass `false` to disable SIMD; the old 0-argument overload was removed in v3.0).
 - To drop Zstd (and `zstddeclib.c`), define `-DBASISD_SUPPORT_KTX2_ZSTD=0` (disables Zstd-supercompressed KTX2 and Zstd XUASTC/XUBC7).
+- To use a system or external `libzstd` (>= 1.4.0) instead of vendored `zstd/zstddeclib.c`, define `-DBASISD_USE_EXTERNAL_ZSTD=1` (includes `<zstd.h>`; or define `-DBASISU_ZSTD_HEADER=...` to a custom include token such as `<zstd/zstd.h>` or `"my_zstd.h"`) and link `-lzstd` instead of compiling `zstd/zstddeclib.c`.
 - To enable [Wuffs](https://github.com/google/wuffs) image-file decoding (`basist::image_transcoder`) in a standalone non-CMake build, also pass `-DBASISD_SUPPORT_IMAGE_DECODER_WUFFS=1 -I3rdparty/wuffs` and compile `3rdparty/wuffs/basisu_wuffs.cpp`.
 - Prefer a single amalgamated source file? Use [`contrib/single_file_transcoder/`](contrib/single_file_transcoder/README.md).
 
@@ -236,6 +237,7 @@ vcpkg install basisu
 | `BASISU_IMAGE_DECODER_LIBJPEG` | `OFF` | Optional `libjpeg-turbo` JPEG decoder for the transcoder image API / `basisu_image` (fetched via Git; unsupported on WASI). |
 | `BASISU_IMAGE_DECODER_LIBJXL` | `OFF` | Optional `libjxl` LDR JPEG XL decoder for the transcoder image API / `basisu_image` (fetched via Git; unsupported on WASI). |
 | `BASISU_MARCH_NATIVE` | `OFF` | Tune for the local CPU (`-march=native` / `-mcpu=native`; GCC/Clang only, not portable). |
+| `BASISU_USE_SYSTEM_ZSTD` | `OFF` | Link system/external `libzstd` (>= 1.4.0) instead of compiling vendored `zstd/zstd.c` / `zstd/zstddeclib.c` (unsupported on WASI/Emscripten). **Determinism note:** transcoding/decoding stays bit-exact, while encoding against an external `libzstd` version other than the vendored 1.6.0 may emit different (valid, bit-exact-decoding) compressed Zstd frame bytes (so `-test_determinism` requires Zstd 1.6.0; use `basisu_api_test` and `basisu_unpack -test` to test builds linked against other `libzstd` versions). |
 
 **Top pitfalls to avoid:**
 1. **Never enable `-ffast-math`, `-Ofast`, or `/fp:fast`** — breaks codec math and triggers a compile-time error.
