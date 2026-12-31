@@ -213,8 +213,8 @@ compatibility and shown by -debug; pairs: last one wins; basisu's deprecated
   as plain ETC1 instead of with the full ETC2 RGB encoder.
  -full_etc2_transcoding: Use the full ETC2 RGB encoder (the default).
 
- -bc7_exact_opaque_alpha_transcoding: BC7 output from XUASTC LDR/ASTC LDR:
-  opaque blocks decode alpha 255 exactly.
+ -bc7_exact_opaque_alpha_transcoding: BC7 output from UASTC/XUASTC/ASTC LDR
+  (and re-encoded DDS/KTX2): opaque blocks decode alpha 255 exactly.
 
 Non-standard files (recognized only by exact pattern; a warning is always
 printed, even with -quiet):

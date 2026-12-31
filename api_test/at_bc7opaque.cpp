@@ -28,22 +28,28 @@
 // - bc7/sources/<input>/<default|hq>: every LDR input's level 0 transcoded to RGBA32 (without / with cDecodeFlagsHighQuality, which doesn't change ETC1S), alpha set to 255,
 //   through transcode_4x4_block(block_format::cBC7) with the transcoder's bc7f flags for that mode plus the flag (has_alpha -1 and 0): A = 255.
 // - bc7/sources_active: without the flag, some bc7/sources blocks (default, and HQ) decode with alpha != 255 (else those cases prove nothing).
-// - bc7/decode_flag/<input> (XUASTC LDR, ASTC LDR and DDS inputs, plus test_files/lake_xuastc_arith.ktx2 and lake_xuastc_zstd.ktx2): the transcoder's cDecodeFlagsBC7ExactOpaqueAlpha with cDecodeFlagsHighQuality: every
-//   texel of an opaque interior BC7 block decodes alpha 255; the flag changes no other supported target (BC1, BC3, ETC2 RGBA, ASTC LDR 4x4, RGBA32).
-//   bc7/decode_flag_active: without the flag some of those texels decode alpha != 255.
+// - bc7/decode_flag/<input> (UASTC LDR 4x4, XUASTC LDR, ASTC LDR and DDS inputs, plus test_files/lake_xuastc_arith.ktx2 and lake_xuastc_zstd.ktx2):
+//   the transcoder's cDecodeFlagsBC7ExactOpaqueAlpha (with and without cDecodeFlagsHighQuality): every texel of an opaque interior BC7 block decodes
+//   alpha 255; for XUASTC LDR, bare cDecodeFlagsBC7ExactOpaqueAlpha automatically disables the fast direct BC7 paths (byte-identical to
+//   cDecodeFlagXUASTCLDRDisableFastBC7Transcoding | cDecodeFlagsBC7ExactOpaqueAlpha); the flag changes no other supported target (BC1, BC3, ETC2 RGBA,
+//   ASTC LDR 4x4, RGBA32). bc7/decode_flag_active: without the flag some of those texels decode alpha != 255.
+// - bc7/uastc_exact/containers & bc7/uastc_exact/modes: explicit UASTC LDR 4x4 (.ktx2 and .basis, opaque & mixed-alpha) and direct block-level
+//   Mode 6 / Mode 7->3 verification for cDecodeFlagsBC7ExactOpaqueAlpha (including non-opaque block identity and 0 diffs on non-BC7 targets).
 // - bc7/noalpha_lie/<block size>_<w>x<h>: a crafted XUASTC LDR file (full Zstd, unstriped) whose stream header (and DFD) say "no alpha" while its
 //   blocks code RGBA CEMs with alpha < 255 (an RGBA noise image encoded normally, then the has_alpha bit cleared). XUASTC LDR -> BC7 sends a
 //   has_alpha = 0 level's decoded pixels to bc7f's RGB-only encoder, whose Debug SSE checks assume A = 255; the transcoder forces A = 255 first
-//   (xuastc_bc7f_force_opaque_4x4()). Every BC7 transcode (12 flag sets, serial and with a job pool) must succeed with no assert (Debug: an
-//   assert aborts the run) and threaded == serial; with cDecodeFlagsHighQuality, cDecodeFlagXUASTCLDRDisableFastBC7Transcoding or forced
-//   deblocking (every block through bc7f) every texel decodes A >= 254 (bc7f's mode 6 p-bit; = 255 with cDecodeFlagsBC7ExactOpaqueAlpha). The default direct ("latent") XUASTC -> BC7 paths don't use bc7f's
-//   pixel encoders and carry the coded alpha: logged only. The RGBA32 output must still have alpha < 255 (else the case proves nothing).
+//   (xuastc_bc7f_force_opaque_4x4()). Every BC7 transcode (13 flag sets, serial and with a job pool) must succeed with no assert (Debug: an
+//   assert aborts the run) and threaded == serial; with cDecodeFlagsHighQuality, cDecodeFlagXUASTCLDRDisableFastBC7Transcoding,
+//   cDecodeFlagsBC7ExactOpaqueAlpha or forced deblocking (every block through bc7f) every texel decodes A >= 254 (bc7f's mode 6 p-bit; = 255 with
+//   cDecodeFlagsBC7ExactOpaqueAlpha). The default direct ("latent") XUASTC -> BC7 paths don't use bc7f's pixel encoders and carry the coded alpha:
+//   logged only. The RGBA32 output must still have alpha < 255 (else the case proves nothing).
 // - bc7/xubc7_exact/<encoder>/<image>/<setting>, bc7/xubc7_exact_active/<encoder>, bc7/xubc7_exact_api, bc7/pack_exact/<encoder>/<image>,
 //   bc7/pack_exact_active/<encoder>: the encode-side option (XUBC7's m_xubc7_exact_opaque_alpha / cFlagXUBC7ExactOpaqueAlpha / BU bit 42, and the
 //   BC7 DDS/KTX2 packer's dds_export_params::m_bc7_exact_opaque_alpha) with bc7f and bc7e_scalar levels 0/2/6; see xubc7_exact_cases() below.
 // - bc7/mode7_solid_exact: regression guard for bc7e_scalar Mode 7 init table + pack_mode7_to_one_color() (uniform & mixed solid RGBA blocks).
 #include "api_test.h"
 #include "../transcoder/basisu_transcoder_internal.h"
+#include "../transcoder/basisu_transcoder_uastc.h"
 #include "../encoder/basisu_wasm_api.h"
 #include "../encoder/basisu_tex_pack.h"
 #include "../encoder/basisu_bc7e_scalar.h"
@@ -470,15 +476,17 @@ namespace at
 		}
 	}
 
-	// bc7/decode_flag/<input> (XUASTC LDR and ASTC LDR inputs, every container): cDecodeFlagsBC7ExactOpaqueAlpha through the real transcode API.
-	// With cDecodeFlagsHighQuality (every block through bc7f) every texel of an interior BC7 block whose source texels (the RGBA32 transcode)
-	// are all opaque decodes alpha 255; the flag changes no other supported target's output (BC1, BC3, ETC2 RGBA, ASTC LDR 4x4, RGBA32), with or
-	// without cDecodeFlagsHighQuality. g_dflag_* collect the counts for bc7/decode_flag_active.
+	// bc7/decode_flag/<input> (UASTC LDR 4x4, XUASTC LDR, ASTC LDR and DDS inputs, every container): cDecodeFlagsBC7ExactOpaqueAlpha through the real
+	// transcode API. Both with and without cDecodeFlagsHighQuality, every texel of an interior BC7 block whose source texels (the RGBA32 transcode)
+	// are all opaque decodes alpha 255; for XUASTC LDR, bare cDecodeFlagsBC7ExactOpaqueAlpha automatically disables the fast direct BC7 paths
+	// (byte-identical to DisableFastBC7 | ExactOpaqueAlpha); the flag changes no other supported target's output (BC1, BC3, ETC2 RGBA, ASTC LDR 4x4,
+	// RGBA32), with or without cDecodeFlagsHighQuality. g_dflag_* collect the counts for bc7/decode_flag_active.
 	static uint64_t g_dflag_texels, g_dflag_off_bad;
 
 	static void decode_flag(const input& in)
 	{
-		if ((in.m_hdr) || ((in.m_kind != container::cDDS) && (!basis_tex_format_is_xuastc_ldr(in.m_fmt)) && (!basis_tex_format_is_astc_ldr(in.m_fmt))))
+		const bool is_uastc = (in.m_kind != container::cDDS) && (in.m_fmt == basis_tex_format::cUASTC_LDR_4x4);
+		if ((in.m_hdr) || ((in.m_kind != container::cDDS) && (!basis_tex_format_is_xuastc_ldr(in.m_fmt)) && (!basis_tex_format_is_astc_ldr(in.m_fmt)) && (!is_uastc)))
 			return;
 		if (!case_begin("bc7/decode_flag/%s", in.m_name.c_str()))
 			return;
@@ -554,16 +562,17 @@ namespace at
 			g_dflag_texels += texels;
 			g_dflag_off_bad += off_bad;
 		}
-		// Without cDecodeFlagsHighQuality: plain ASTC LDR and DDS always go through bc7f (or passthrough) so bad must be 0;
-		// XUASTC LDR's direct BC7 paths don't apply the flag unless cDecodeFlagXUASTCLDRDisableFastBC7Transcoding is set.
+		// Without cDecodeFlagsHighQuality: every supported source (UASTC LDR 4x4, XUASTC LDR, ASTC LDR, DDS) must decode all opaque blocks with alpha 255;
+		// for XUASTC LDR, cDecodeFlagsBC7ExactOpaqueAlpha automatically disables the fast direct BC7 paths (identical to OR'ing DisableFastBC7Transcoding).
 		const bool is_xuastc = (in.m_kind != container::cDDS) && basis_tex_format_is_xuastc_ldr(in.m_fmt);
 		bytes b_fast;
-		if (xc(transcoder_texture_format::cTFBC7_RGBA, cDecodeFlagsBC7ExactOpaqueAlpha, b_fast))
+		const bool got_fast = xc(transcoder_texture_format::cTFBC7_RGBA, cDecodeFlagsBC7ExactOpaqueAlpha, b_fast);
+		if (got_fast)
 		{
 			uint64_t texels = 0;
 			const uint64_t bad = bad_opaque(b_fast, texels);
 			vlog("  without cDecodeFlagsHighQuality: %llu of %llu opaque texels with alpha != 255 with the flag\n", (unsigned long long)bad, (unsigned long long)texels);
-			if ((!is_xuastc) && bad)
+			if (bad)
 				case_fail("cDecodeFlagsBC7ExactOpaqueAlpha (no HQ): %llu of %llu opaque texels decode with alpha != 255", (unsigned long long)bad,
 					(unsigned long long)texels);
 		}
@@ -578,6 +587,8 @@ namespace at
 				if (bad)
 					case_fail("cDecodeFlagXUASTCLDRDisableFastBC7Transcoding | cDecodeFlagsBC7ExactOpaqueAlpha (no HQ): %llu of %llu opaque texels decode with alpha != 255",
 						(unsigned long long)bad, (unsigned long long)texels);
+				if (got_fast && (b_fast != b_nofast))
+					case_fail("cDecodeFlagsBC7ExactOpaqueAlpha (no HQ) differs from cDecodeFlagXUASTCLDRDisableFastBC7Transcoding | cDecodeFlagsBC7ExactOpaqueAlpha");
 			}
 		}
 
@@ -1151,6 +1162,414 @@ namespace at
 #endif // BASISD_SUPPORT_XUASTC
 
 #if BASISD_SUPPORT_XUASTC
+	// ---- bc7/uastc_exact: explicit UASTC LDR 4x4 (.ktx2 and .basis) container and block-level Mode 6 / Mode 7->3 verification
+	// for cDecodeFlagsBC7ExactOpaqueAlpha.
+	static void uastc_exact_cases()
+	{
+		if (case_begin("bc7/uastc_exact/containers"))
+		{
+			basisu::image img_opaque = exact_make_image(64, 64, 1);
+			basisu::image img_mixed = exact_make_image(64, 64, 2);
+			for (uint32_t y = 32; y < 64; y++)
+				for (uint32_t x = 0; x < 64; x++)
+					img_mixed(x, y).a = (uint8_t)(((x * 7u + y * 13u) % 250u) + 1u);
+
+			struct uastc_src { const char* m_pName; const basisu::image* m_pImg; bool m_has_alpha; };
+			const uastc_src srcs[] = { { "opaque", &img_opaque, false }, { "mixed", &img_mixed, true } };
+			static const transcoder_texture_format s_others[] = { transcoder_texture_format::cTFBC1_RGB, transcoder_texture_format::cTFBC3_RGBA,
+				transcoder_texture_format::cTFETC2_RGBA, transcoder_texture_format::cTFASTC_LDR_4x4_RGBA, transcoder_texture_format::cTFRGBA32 };
+
+			basisu::job_pool enc_jp(4);
+			uint64_t total_opaque_texels = 0, total_off_bad = 0, total_non_opaque_blocks = 0;
+			for (const uastc_src& s : srcs)
+			{
+				for (uint32_t cont = 0; cont < 2; cont++)
+				{
+					const bool is_ktx2 = (cont == 0);
+					basisu::basis_compressor_params params;
+					params.set_format_mode_and_quality_effort(basis_tex_format::cUASTC_LDR_4x4, -1, 2);
+					params.set_srgb_options(false);
+					params.m_status_output = false;
+					params.m_create_ktx2_file = is_ktx2;
+					params.m_write_output_basis_or_ktx2_files = false;
+					params.m_multithreading = true;
+					params.m_pJob_pool = &enc_jp;
+					params.m_source_images.push_back(*s.m_pImg);
+					basisu::basis_compressor comp;
+					if ((!comp.init(params)) || (comp.process() != basisu::basis_compressor::cECSuccess))
+					{
+						case_fail("%s.%s: UASTC LDR 4x4 encode failed", s.m_pName, is_ktx2 ? "ktx2" : "basis");
+						continue;
+					}
+					input in;
+					in.m_name = std::string("uastc_") + s.m_pName + (is_ktx2 ? ".ktx2" : ".basis");
+					in.m_kind = is_ktx2 ? container::cKTX2 : container::cBasis;
+					in.m_fmt = basis_tex_format::cUASTC_LDR_4x4;
+					in.m_data = is_ktx2 ? comp.get_output_ktx2_file() : comp.get_output_basis_file();
+
+					opened o(in);
+					uint32_t w = 0, h = 0;
+					if ((!o.ok()) || (!o.apis().size()) || (!o.dims(0, 0, 0, w, h)) || (w != 64) || (h != 64))
+					{
+						case_fail("%s: failed to open encoded UASTC file", in.m_name.c_str());
+						continue;
+					}
+					auto xc = [&](transcoder_texture_format fmt, uint32_t flags, bytes& out)
+					{
+						xcode x;
+						x.m_fmt = fmt;
+						x.m_flags = flags;
+						if (!run(o, o.apis()[0], x, out_units(fmt, w, h), out))
+						{
+							case_fail("%s: %s transcode (flags %u) failed", in.m_name.c_str(), fmt_name(fmt), flags);
+							return false;
+						}
+						return true;
+					};
+					bytes rgba, b_off, b_on, b_hq_on;
+					if ((!xc(transcoder_texture_format::cTFRGBA32, 0, rgba)) ||
+						(!xc(transcoder_texture_format::cTFBC7_RGBA, 0, b_off)) ||
+						(!xc(transcoder_texture_format::cTFBC7_RGBA, cDecodeFlagsBC7ExactOpaqueAlpha, b_on)) ||
+						(!xc(transcoder_texture_format::cTFBC7_RGBA, cDecodeFlagsHighQuality | cDecodeFlagsBC7ExactOpaqueAlpha, b_hq_on)))
+						continue;
+					if (b_on != b_hq_on)
+						case_fail("%s: ExactOpaqueAlpha output differs with vs without HighQuality", in.m_name.c_str());
+
+					const uint32_t nbx = w / 4, nby = h / 4;
+					uint64_t bad = 0, off_bad = 0, opaque_texels = 0, non_opaque_blks = 0;
+					for (uint32_t by = 0; by < nby; by++)
+						for (uint32_t bx = 0; bx < nbx; bx++)
+						{
+							bool opaque = true;
+							for (uint32_t i = 0; (i < 16) && opaque; i++)
+								opaque = (rgba[((size_t)(by * 4 + (i >> 2)) * w + bx * 4 + (i & 3)) * 4 + 3] == 255);
+							const size_t ofs = ((size_t)by * nbx + bx) * 16;
+							color_rgba d_on[16], d_off[16];
+							if ((!bc7u::unpack_bc7(&b_on[ofs], d_on)) || (!bc7u::unpack_bc7(&b_off[ofs], d_off)))
+							{
+								case_fail("%s: block %u,%u invalid BC7", in.m_name.c_str(), bx, by);
+								continue;
+							}
+							if (opaque)
+							{
+								for (uint32_t i = 0; i < 16; i++)
+								{
+									bad += (d_on[i].a != 255);
+									off_bad += (d_off[i].a != 255);
+								}
+								opaque_texels += 16;
+							}
+							else
+							{
+								non_opaque_blks++;
+								if (memcmp(&b_on[ofs], &b_off[ofs], 16) != 0)
+									case_fail("%s: non-opaque block %u,%u changed by cDecodeFlagsBC7ExactOpaqueAlpha", in.m_name.c_str(), bx, by);
+							}
+						}
+					vlog("  %s: %llu opaque texels (%llu alpha!=255 off, %llu on), %llu non-opaque blocks unchanged\n",
+						in.m_name.c_str(), (unsigned long long)opaque_texels, (unsigned long long)off_bad, (unsigned long long)bad,
+						(unsigned long long)non_opaque_blks);
+					if (bad)
+						case_fail("%s: %llu of %llu opaque texels decode alpha != 255 with cDecodeFlagsBC7ExactOpaqueAlpha",
+							in.m_name.c_str(), (unsigned long long)bad, (unsigned long long)opaque_texels);
+					if ((s.m_has_alpha) && (!non_opaque_blks))
+						case_fail("%s: expected non-opaque blocks", in.m_name.c_str());
+					total_opaque_texels += opaque_texels;
+					total_off_bad += off_bad;
+					total_non_opaque_blocks += non_opaque_blks;
+
+					for (transcoder_texture_format fmt : s_others)
+						for (uint32_t base : { 0u, (uint32_t)cDecodeFlagsHighQuality })
+						{
+							if (!basis_is_format_supported(fmt, in.m_fmt))
+								continue;
+							bytes a, b;
+							if ((xc(fmt, base, a)) && (xc(fmt, base | cDecodeFlagsBC7ExactOpaqueAlpha, b)) && (a != b))
+								case_fail("%s: %s (flags %u) changed by cDecodeFlagsBC7ExactOpaqueAlpha", in.m_name.c_str(), fmt_name(fmt), base);
+						}
+				}
+			}
+			if ((total_opaque_texels < 4096) || (!total_off_bad) || (!total_non_opaque_blocks))
+				case_fail("uastc_exact/containers coverage check failed (opaque=%llu, off_bad=%llu, non_opaque=%llu)",
+					(unsigned long long)total_opaque_texels, (unsigned long long)total_off_bad, (unsigned long long)total_non_opaque_blocks);
+			case_end();
+		}
+
+		if (case_begin("bc7/uastc_exact/modes"))
+		{
+			auto range_vals = [](uint32_t range) -> uint32_t
+			{
+				if (range == 8) return 16u;
+				if (range == 19) return 192u;
+				return 256u;
+			};
+			auto find_ep_255 = [](uint32_t range, uint32_t n) -> uint8_t
+			{
+				for (uint32_t v = 0; v < n; v++)
+					if (g_astc_unquant[range][v].m_unquant == 255)
+						return (uint8_t)v;
+				return 0;
+			};
+			auto find_ep_lt255 = [](uint32_t range, uint32_t n, uint32_t start) -> uint8_t
+			{
+				for (uint32_t j = 0; j < n; j++)
+				{
+					const uint32_t v = (start + j) % n;
+					if (g_astc_unquant[range][v].m_unquant < 255)
+						return (uint8_t)v;
+				}
+				return 0;
+			};
+			auto run_blk = [&](const unpacked_uastc_block& blk, bool exact, uint8_t bc7[16], uint32_t& out_mode, color_rgba dec[16]) -> bool
+			{
+				bc7_optimization_results res;
+				if (!transcode_uastc_to_bc7(blk, res, exact))
+					return false;
+				out_mode = res.m_mode;
+				encode_bc7_block(bc7, &res);
+				return bc7u::unpack_bc7(bc7, dec);
+			};
+
+			uint32_t seed = 0x55415354u;
+			// BC7 Mode 6 paths: UASTC modes 0 (RGB), 5 (RGB), 12 (RGBA), 15 (LA)
+			const uint32_t m6_modes[] = { 0u, 5u, 12u, 15u };
+			for (uint32_t mode : m6_modes)
+			{
+				const uint32_t range = g_uastc_mode_endpoint_ranges[mode];
+				const uint32_t nvals = range_vals(range);
+				const uint8_t ep255 = find_ep_255(range, nvals);
+				const uint32_t max_w = (mode == 0 || mode == 15) ? 15u : 7u;
+				uint64_t off_bad = 0;
+				for (uint32_t k = 0; k < 64; k++)
+				{
+					unpacked_uastc_block blk;
+					memset(&blk, 0, sizeof(blk));
+					blk.m_mode = mode;
+					if (mode == 15)
+					{
+						blk.m_astc.m_endpoints[0] = (uint8_t)(bc7_rand(seed) % nvals);
+						blk.m_astc.m_endpoints[1] = (uint8_t)(bc7_rand(seed) % nvals);
+						blk.m_astc.m_endpoints[2] = ep255;
+						blk.m_astc.m_endpoints[3] = ep255;
+					}
+					else
+					{
+						for (uint32_t e = 0; e < 6; e++)
+							blk.m_astc.m_endpoints[e] = (uint8_t)(bc7_rand(seed) % nvals);
+						if (mode == 12)
+						{
+							blk.m_astc.m_endpoints[6] = ep255;
+							blk.m_astc.m_endpoints[7] = ep255;
+						}
+					}
+					for (uint32_t i = 0; i < 16; i++)
+						blk.m_astc.m_weights[i] = (uint8_t)(bc7_rand(seed) % (max_w + 1));
+
+					color32 ref_px[16];
+					if (!unpack_uastc(blk, ref_px, false))
+					{
+						case_fail("UASTC mode %u k=%u: unpack_uastc failed", mode, k);
+						break;
+					}
+					for (uint32_t i = 0; i < 16; i++)
+						if (ref_px[i].a != 255)
+							case_fail("UASTC mode %u k=%u: constructed opaque block unpacked alpha=%u", mode, k, ref_px[i].a);
+
+					uint8_t bc7_off[16], bc7_on[16];
+					uint32_t mode_off = 99, mode_on = 99;
+					color_rgba dec_off[16], dec_on[16];
+					if ((!run_blk(blk, false, bc7_off, mode_off, dec_off)) || (!run_blk(blk, true, bc7_on, mode_on, dec_on)))
+					{
+						case_fail("UASTC mode %u k=%u: transcode_uastc_to_bc7 failed", mode, k);
+						break;
+					}
+					if ((mode_off != 6) || (mode_on != 6) || ((bc7_on[0] & 0x7Fu) != 0x40u))
+						case_fail("UASTC mode %u k=%u: expected BC7 mode 6 (got off=%u on=%u byte0=0x%02x)", mode, k, mode_off, mode_on, bc7_on[0]);
+					for (uint32_t i = 0; i < 16; i++)
+					{
+						off_bad += (dec_off[i].a != 255);
+						if (dec_on[i].a != 255)
+							case_fail("UASTC mode %u k=%u texel %u: exact opaque alpha decoded %u != 255", mode, k, i, dec_on[i].a);
+					}
+				}
+				vlog("  UASTC mode %u -> BC7 mode 6: %llu/1024 opaque texels had alpha != 255 without flag, 0 with flag\n", mode, (unsigned long long)off_bad);
+				if (!off_bad)
+					case_fail("UASTC mode %u: 0 alpha!=255 texels without flag (proves nothing)", mode);
+
+				// Non-opaque blocks on alpha-capable modes (12, 15) must remain byte-identical.
+				if ((mode == 12) || (mode == 15))
+				{
+					for (uint32_t k = 0; k < 8; k++)
+					{
+						unpacked_uastc_block blk;
+						memset(&blk, 0, sizeof(blk));
+						blk.m_mode = mode;
+						const uint8_t ep_lo = find_ep_lt255(range, nvals, bc7_rand(seed));
+						if (mode == 15)
+						{
+							blk.m_astc.m_endpoints[0] = (uint8_t)(bc7_rand(seed) % nvals);
+							blk.m_astc.m_endpoints[1] = (uint8_t)(bc7_rand(seed) % nvals);
+							blk.m_astc.m_endpoints[2] = ep_lo;
+							blk.m_astc.m_endpoints[3] = ep255;
+						}
+						else
+						{
+							for (uint32_t e = 0; e < 6; e++)
+								blk.m_astc.m_endpoints[e] = (uint8_t)(bc7_rand(seed) % nvals);
+							blk.m_astc.m_endpoints[6] = ep_lo;
+							blk.m_astc.m_endpoints[7] = ep255;
+						}
+						for (uint32_t i = 0; i < 16; i++)
+							blk.m_astc.m_weights[i] = (i == 0) ? 0u : (uint8_t)(bc7_rand(seed) % (max_w + 1));
+						color32 ref_px[16];
+						if ((!unpack_uastc(blk, ref_px, false)) || (ref_px[0].a == 255))
+						{
+							case_fail("UASTC mode %u non-opaque k=%u: expected non-opaque texel 0", mode, k);
+							break;
+						}
+						uint8_t bc7_off[16], bc7_on[16];
+						uint32_t mode_off = 99, mode_on = 99;
+						color_rgba dec_off[16], dec_on[16];
+						if ((!run_blk(blk, false, bc7_off, mode_off, dec_off)) || (!run_blk(blk, true, bc7_on, mode_on, dec_on)))
+						{
+							case_fail("UASTC mode %u non-opaque k=%u: transcode failed", mode, k);
+							break;
+						}
+						if (memcmp(bc7_off, bc7_on, 16) != 0)
+							case_fail("UASTC mode %u non-opaque k=%u: exact_opaque_alpha modified non-opaque block", mode, k);
+					}
+				}
+			}
+
+			// BC7 Mode 7 -> Mode 3 paths: UASTC 2-subset modes 9 (RGBA) and 16 (LA)
+			const uint32_t m7_modes[] = { 9u, 16u };
+			for (uint32_t mode : m7_modes)
+			{
+				const uint32_t range = g_uastc_mode_endpoint_ranges[mode];
+				const uint32_t nvals = range_vals(range);
+				const uint8_t ep255 = find_ep_255(range, nvals);
+				const uint8_t ep_mid = find_ep_lt255(range, nvals, nvals / 2);
+				uint64_t off_bad = 0;
+				for (uint32_t k = 0; k < 64; k++)
+				{
+					const bool partial_ep = (k >= 32);
+					unpacked_uastc_block blk;
+					memset(&blk, 0, sizeof(blk));
+					blk.m_mode = mode;
+					blk.m_common_pattern = k % 30u;
+					blk.m_astc.m_subsets = 2;
+					blk.m_astc.m_partition_seed = g_astc_bc7_common_partitions2[blk.m_common_pattern].m_astc;
+					if (mode == 16)
+					{
+						for (uint32_t s = 0; s < 2; s++)
+						{
+							blk.m_astc.m_endpoints[s * 4 + 0] = (uint8_t)(bc7_rand(seed) % nvals);
+							blk.m_astc.m_endpoints[s * 4 + 1] = (uint8_t)(bc7_rand(seed) % nvals);
+							blk.m_astc.m_endpoints[s * 4 + 2] = (partial_ep && s == 1) ? ep_mid : ep255;
+							blk.m_astc.m_endpoints[s * 4 + 3] = ep255;
+						}
+					}
+					else
+					{
+						for (uint32_t s = 0; s < 2; s++)
+						{
+							for (uint32_t e = 0; e < 6; e++)
+								blk.m_astc.m_endpoints[s * 8 + e] = (uint8_t)(bc7_rand(seed) % nvals);
+							blk.m_astc.m_endpoints[s * 8 + 6] = (partial_ep && s == 1) ? ep_mid : ep255;
+							blk.m_astc.m_endpoints[s * 8 + 7] = ep255;
+						}
+					}
+					for (uint32_t i = 0; i < 16; i++)
+						blk.m_astc.m_weights[i] = partial_ep ? 3u : (uint8_t)(bc7_rand(seed) & 3u);
+
+					color32 ref_px[16];
+					if (!unpack_uastc(blk, ref_px, false))
+					{
+						case_fail("UASTC mode %u k=%u: unpack_uastc failed", mode, k);
+						break;
+					}
+					for (uint32_t i = 0; i < 16; i++)
+						if (ref_px[i].a != 255)
+							case_fail("UASTC mode %u k=%u: constructed opaque block unpacked alpha=%u", mode, k, ref_px[i].a);
+
+					uint8_t bc7_off[16], bc7_on[16];
+					uint32_t mode_off = 99, mode_on = 99;
+					color_rgba dec_off[16], dec_on[16];
+					if ((!run_blk(blk, false, bc7_off, mode_off, dec_off)) || (!run_blk(blk, true, bc7_on, mode_on, dec_on)))
+					{
+						case_fail("UASTC mode %u k=%u: transcode_uastc_to_bc7 failed", mode, k);
+						break;
+					}
+					if ((mode_off != 7) || ((bc7_off[0] & 0xFFu) != 0x80u))
+						case_fail("UASTC mode %u k=%u: expected BC7 mode 7 when exact=false (got mode=%u byte0=0x%02x)", mode, k, mode_off, bc7_off[0]);
+					if ((mode_on != 3) || ((bc7_on[0] & 0x0Fu) != 0x08u))
+						case_fail("UASTC mode %u k=%u: expected BC7 mode 3 when exact=true (got mode=%u byte0=0x%02x)", mode, k, mode_on, bc7_on[0]);
+					for (uint32_t i = 0; i < 16; i++)
+					{
+						off_bad += (dec_off[i].a != 255);
+						if (dec_on[i].a != 255)
+							case_fail("UASTC mode %u k=%u texel %u: exact opaque alpha decoded %u != 255", mode, k, i, dec_on[i].a);
+					}
+				}
+				vlog("  UASTC mode %u -> BC7 mode 7->3: %llu/1024 opaque texels had alpha != 255 without flag, 0 with flag\n", mode, (unsigned long long)off_bad);
+				if (!off_bad)
+					case_fail("UASTC mode %u: 0 alpha!=255 texels without flag (proves nothing)", mode);
+
+				// Non-opaque Mode 9 / 16 blocks must stay BC7 Mode 7 and remain byte-identical.
+				for (uint32_t k = 0; k < 16; k++)
+				{
+					unpacked_uastc_block blk;
+					memset(&blk, 0, sizeof(blk));
+					blk.m_mode = mode;
+					blk.m_common_pattern = k % 30u;
+					blk.m_astc.m_subsets = 2;
+					blk.m_astc.m_partition_seed = g_astc_bc7_common_partitions2[blk.m_common_pattern].m_astc;
+					const uint8_t ep_lo0 = find_ep_lt255(range, nvals, bc7_rand(seed));
+					const uint8_t ep_lo1 = find_ep_lt255(range, nvals, bc7_rand(seed));
+					if (mode == 16)
+					{
+						for (uint32_t s = 0; s < 2; s++)
+						{
+							blk.m_astc.m_endpoints[s * 4 + 0] = (uint8_t)(bc7_rand(seed) % nvals);
+							blk.m_astc.m_endpoints[s * 4 + 1] = (uint8_t)(bc7_rand(seed) % nvals);
+							blk.m_astc.m_endpoints[s * 4 + 2] = (s == 0) ? ep_lo0 : ep_lo1;
+							blk.m_astc.m_endpoints[s * 4 + 3] = ep255;
+						}
+					}
+					else
+					{
+						for (uint32_t s = 0; s < 2; s++)
+						{
+							for (uint32_t e = 0; e < 6; e++)
+								blk.m_astc.m_endpoints[s * 8 + e] = (uint8_t)(bc7_rand(seed) % nvals);
+							blk.m_astc.m_endpoints[s * 8 + 6] = (s == 0) ? ep_lo0 : ep_lo1;
+							blk.m_astc.m_endpoints[s * 8 + 7] = ep255;
+						}
+					}
+					for (uint32_t i = 0; i < 16; i++)
+						blk.m_astc.m_weights[i] = 0u;
+					color32 ref_px[16];
+					if ((!unpack_uastc(blk, ref_px, false)) || (ref_px[0].a == 255))
+					{
+						case_fail("UASTC mode %u non-opaque k=%u: expected non-opaque texel 0", mode, k);
+						break;
+					}
+					uint8_t bc7_off[16], bc7_on[16];
+					uint32_t mode_off = 99, mode_on = 99;
+					color_rgba dec_off[16], dec_on[16];
+					if ((!run_blk(blk, false, bc7_off, mode_off, dec_off)) || (!run_blk(blk, true, bc7_on, mode_on, dec_on)))
+					{
+						case_fail("UASTC mode %u non-opaque k=%u: transcode failed", mode, k);
+						break;
+					}
+					if ((mode_on != 7) || (memcmp(bc7_off, bc7_on, 16) != 0))
+						case_fail("UASTC mode %u non-opaque k=%u: exact_opaque_alpha modified non-opaque block (mode=%u)", mode, k, mode_on);
+				}
+			}
+			case_end();
+		}
+	}
+
 	// ---- bc7/noalpha_lie: an XUASTC LDR file that lies about having no alpha (see the file header).
 	struct noalpha_lie_recipe
 	{
@@ -1234,6 +1653,7 @@ namespace at
 			cDecodeFlagsForceDeblockFiltering | cDecodeFlagsHighQuality, cDecodeFlagsForceDeblockFiltering | cDecodeFlagXUASTCLDRDisableFastBC7Transcoding,
 			cDecodeFlagsNoDeblockFiltering, cDecodeFlagsNoDeblockFiltering | cDecodeFlagsHighQuality,
 			cDecodeFlagsNoDeblockFiltering | cDecodeFlagXUASTCLDRDisableFastBC7Transcoding,
+			cDecodeFlagsBC7ExactOpaqueAlpha,
 			cDecodeFlagsBC7ExactOpaqueAlpha | cDecodeFlagsHighQuality, cDecodeFlagsBC7ExactOpaqueAlpha | cDecodeFlagXUASTCLDRDisableFastBC7Transcoding };
 
 		basisu::job_pool enc_jp(4), jp4(4);
@@ -1284,8 +1704,8 @@ namespace at
 					case_fail("flags %u: the BC7 transcode failed", flags);
 					continue;
 				}
-				// Every block through bc7f's pixel encoders: HQ or flag 1024 (no direct BC7 paths), or deblocking (the direct paths need no deblocking).
-				const bool all_bc7f = (flags & (cDecodeFlagsHighQuality | cDecodeFlagXUASTCLDRDisableFastBC7Transcoding | cDecodeFlagsForceDeblockFiltering)) != 0;
+				// Every block through bc7f's pixel encoders: HQ, flag 1024, or ExactOpaqueAlpha (no direct BC7 paths), or deblocking (the direct paths need no deblocking).
+				const bool all_bc7f = (flags & (cDecodeFlagsHighQuality | cDecodeFlagXUASTCLDRDisableFastBC7Transcoding | cDecodeFlagsBC7ExactOpaqueAlpha | cDecodeFlagsForceDeblockFiltering)) != 0;
 				{
 					basisu::transcoder_job_pool_scope scope(&pool4);
 					x.m_flags = flags | cDecodeFlagsAllowJobPool;
@@ -1378,6 +1798,8 @@ namespace at
 			}
 			case_end();
 		}
+		// Explicit UASTC LDR 4x4 (.ktx2/.basis) + direct Mode 6 / Mode 7->3 verification for cDecodeFlagsBC7ExactOpaqueAlpha.
+		uastc_exact_cases();
 		// A has_alpha = 0 XUASTC LDR file whose blocks have alpha (bc7f's RGB encoder must get A = 255).
 		noalpha_lie_cases();
 		// The encode side: XUBC7 and the BC7 DDS/KTX2 packer (bc7f and bc7e_scalar).

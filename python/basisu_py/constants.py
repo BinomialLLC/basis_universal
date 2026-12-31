@@ -494,9 +494,9 @@ class TranscodeDecodeFlags:
     # ETC2 RGB and ETC2 RGBA: encode the color (ETC2 RGBA: its color half) as plain ETC1 instead of full ETC2 RGB (planar/T/H), see
     # basist::cDecodeFlagsNoFullETC2Encoder (ETC2 RGB output then equals ETC1 RGB's)
     NO_FULL_ETC2_ENCODER                    = 4096
-    # BC7 from XUASTC LDR / ASTC LDR (and DDS sources re-encoded to BC7): opaque blocks decode alpha 255 exactly (default: pure quality, opaque
-    # alpha may decode as 254), see basist::cDecodeFlagsBC7ExactOpaqueAlpha. For XUASTC LDR also pass HIGH_QUALITY (its fast direct BC7 paths
-    # don't apply it).
+    # BC7 from UASTC LDR 4x4 / XUASTC LDR / ASTC LDR (and DDS/KTX2 sources re-encoded to BC7): opaque blocks decode alpha 255 exactly (default: pure
+    # quality, opaque alpha may decode as 254/251), see basist::cDecodeFlagsBC7ExactOpaqueAlpha. For XUASTC LDR this automatically disables the fast
+    # direct BC7 paths.
     BC7_EXACT_OPAQUE_ALPHA                  = 8192
     # ETC1S only: the adaptive chroma filter (re-encodes the filtered blocks), see basist::cDecodeFlagsETC1SHighQualityChromaFiltering.
     # Off by default.

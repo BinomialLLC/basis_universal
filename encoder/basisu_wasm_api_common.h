@@ -408,9 +408,9 @@ static inline uint64_t bu_comp_flags_lrdo_level(uint32_t lrdo_level)
 // ETC2 RGB and ETC2 RGBA: encode the color (ETC2 RGBA: its color half) as plain ETC1 instead of full ETC2 RGB (planar/T/H), see
 // basist::cDecodeFlagsNoFullETC2Encoder (ETC2 RGB output then equals ETC1 RGB's)
 #define BT_DECODE_FLAGS_NO_FULL_ETC2_ENCODER 4096
-// BC7 from XUASTC LDR / ASTC LDR (and DDS sources re-encoded to BC7): opaque blocks decode alpha 255 exactly (default: pure quality, opaque alpha
-// may decode as 254), see basist::cDecodeFlagsBC7ExactOpaqueAlpha. For XUASTC LDR also pass BT_DECODE_FLAGS_HIGH_QUALITY (its fast direct BC7 paths
-// don't apply it).
+// BC7 from UASTC LDR 4x4 / XUASTC LDR / ASTC LDR (and DDS/KTX2 sources re-encoded to BC7): opaque blocks decode alpha 255 exactly (default: pure
+// quality, opaque alpha may decode as 254/251), see basist::cDecodeFlagsBC7ExactOpaqueAlpha. For XUASTC LDR this automatically disables the fast
+// direct BC7 paths.
 #define BT_DECODE_FLAGS_BC7_EXACT_OPAQUE_ALPHA 8192
 // ETC1S only: the adaptive chroma filter (re-encodes the filtered blocks), see basist::cDecodeFlagsETC1SHighQualityChromaFiltering. Off by default.
 #define BT_DECODE_FLAGS_ETC1S_HIGH_QUALITY_CHROMA_FILTERING 16384

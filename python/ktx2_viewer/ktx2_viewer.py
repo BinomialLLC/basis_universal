@@ -29,8 +29,8 @@ Keys (Shift reverses the stepping keys):
     N               nearest / linear filtering
     H               toggle the HIGH_QUALITY decode flag (not used by ETC1S, see R)
     R               toggle the ETC1S_HIGH_QUALITY_CHROMA_FILTERING decode flag (ETC1S only; on by default, like KTX2 Studio)
-    O               toggle the BC7_EXACT_OPAQUE_ALPHA decode flag (BC7 from XUASTC/ASTC LDR and re-encoded DDS/KTX2 BC:
-                    opaque blocks decode alpha 255 exactly; XUASTC LDR's fast direct BC7 paths need H as well)
+    O               toggle the BC7_EXACT_OPAQUE_ALPHA decode flag (BC7 from UASTC/XUASTC/ASTC LDR and re-encoded DDS/KTX2 BC:
+                    opaque blocks decode alpha 255 exactly; automatically disables XUASTC LDR's fast direct BC7 paths)
     [ / ]           cycle the 1st / 2nd source channel of the one/two channel targets (BC4, BC5, EAC R11, EAC RG11):
                     -1 = auto (the default), R (0), G (1), B (2), A (3) - the transcoder's channel0 / channel1 parameters
                     (start values: --transcode-channels C0 C1)

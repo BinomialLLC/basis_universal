@@ -916,9 +916,8 @@ These settings control the "decode flags" used while transcoding:
   (default) or plain ETC1 color (faster, lower quality; disables ETC1S->ETC2
   chroma filtering).
 
- -bc7_exact_opaque_alpha_transcoding: Opaque BC7 blocks from XUASTC/ASTC LDR or
-  DDS decode alpha 255 exactly (pair with -higher_quality_transcoding for
-  XUASTC LDR).
+ -bc7_exact_opaque_alpha_transcoding: Opaque BC7 blocks from UASTC/XUASTC/ASTC
+  LDR or DDS/KTX2 decode alpha 255 exactly (disables fast XUASTC->BC7 paths).
 
  -transcode_channels <c0> <c1>: Source channels (0-3=R,G,B,A; -1=auto/default)
   for BC4/EAC R11 (c0) and BC5/EAC RG11 (c0, c1) across -unpack/-validate/

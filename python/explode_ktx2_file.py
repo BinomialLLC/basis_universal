@@ -9,7 +9,8 @@ Usage:
     python3 explode_ktx2_file.py input.ktx2 --exact-opaque-alpha
 
 --exact-opaque-alpha: the BC7 .dds outputs use TranscodeDecodeFlags.BC7_EXACT_OPAQUE_ALPHA (opaque blocks decode alpha
-255 exactly; XUASTC/ASTC LDR sources; XUASTC LDR's fast direct BC7 paths ignore it, XUBC7 sets it at encode time).
+255 exactly; UASTC/XUASTC/ASTC LDR and re-encoded BC1-5 sources; automatically disables XUASTC LDR fast direct BC7 paths;
+XUBC7 sets it at encode time).
 """
 
 # Python Dependencies (beyond basisu_py):

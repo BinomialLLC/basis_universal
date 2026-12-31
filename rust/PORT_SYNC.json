@@ -32,12 +32,12 @@
       "sha256_lf": "919600311c7780a1007df3d14ab875866443623d401901eea6cfeebe79047e0b"
     },
     "transcoder/basisu_transcoder.cpp": {
-      "bytes_lf": 2479617,
-      "sha256_lf": "69bc4a350564fd4732ab90f34cbd19cbb501d873db069dfd1f072e071cf71563"
+      "bytes_lf": 2483338,
+      "sha256_lf": "736d998ba93fb8a82d97dd06100f344434d564f3a4d9e538cb42867d0df3a3cd"
     },
     "transcoder/basisu_transcoder.h": {
-      "bytes_lf": 248017,
-      "sha256_lf": "dc384636c70628b5a642e30b3064e9dc0f78c5a6786a24909e36a3b4f077ee68"
+      "bytes_lf": 248138,
+      "sha256_lf": "742ac8625efac293a3bc9f8d9405f97c483668469c4a300a133bb67c1d1a6ac3"
     },
     "transcoder/basisu_transcoder_internal.h": {
       "bytes_lf": 193081,

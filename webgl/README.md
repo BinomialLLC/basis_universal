@@ -66,7 +66,7 @@ Where the global job pool is used (always pass threading flags only when `getGlo
 
 * **BC7 exact opaque alpha** (off by default; ensures fully opaque 4x4 blocks decode alpha to `255` instead of `254`):
   * Encoding: `BasisEncoder.setXUBC7ExactOpaqueAlpha(bool)` (`-xubc7_exact_opaque_alpha`) and `BasisEncoder.setDDSBC7ExactOpaqueAlpha(bool)` (`-bc7_exact_opaque_alpha`).
-  * Transcoding: `basisu_decode_flags.cDecodeFlagsBC7ExactOpaqueAlpha` in `transcodeImageWithFlags()`, `exportToDDS()`, and `exportToKTX()` (XUASTC LDR direct BC7 paths also require `cDecodeFlagsHighQuality`).
+  * Transcoding: `basisu_decode_flags.cDecodeFlagsBC7ExactOpaqueAlpha` in `transcodeImageWithFlags()`, `exportToDDS()`, and `exportToKTX()` (applies to UASTC LDR 4x4, XUASTC LDR, ASTC LDR, and re-encoded DDS/KTX2 sources; automatically disables XUASTC LDR fast direct BC7 paths).
 * **Channel selection** (`channel0`, `channel1`, optional trailing pair; `0–3` = R/G/B/A, `-1` = auto): selects source channels for BC4/EAC R11 (`channel0`) and BC5/EAC RG11 (both) on `KTX2File`, `DDSFile`, `BasisFile`, `exportToDDS()`/`exportToKTX()`, and low-level UASTC/ETC1S transcoders (ignored by HDR sources and same-format copies; returns `false`/`0` on out-of-range values or channel 3 on opaque ETC1S). `ImageFile` uses a full 4-channel swizzle instead.
 
 ---

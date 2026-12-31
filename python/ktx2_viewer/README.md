@@ -121,7 +121,7 @@ Shift reverses the stepping keys.
 | N | nearest / linear filtering |
 | H | toggle the HIGH_QUALITY decode flag (ETC1S ignores it: its chroma filter has its own flag, see `R`) |
 | R | toggle the ETC1S_HIGH_QUALITY_CHROMA_FILTERING decode flag: ETC1S's adaptive chroma filter (re-encodes the filtered blocks; ETC1S only). On by default, like KTX2 Studio's "ETC1S high quality chroma filtering" box; the overlay's decode flags line shows it. With a `basisu_py` too old to have the flag, R only reports that the flag is unavailable and the overlay says n/a |
-| O | toggle the BC7_EXACT_OPAQUE_ALPHA decode flag: BC7 from XUASTC/ASTC LDR (and re-encoded DDS/KTX2 BC sources) decodes alpha 255 exactly on opaque blocks; XUASTC LDR's fast direct BC7 paths need H as well; XUBC7 sets it at encode time |
+| O | toggle the BC7_EXACT_OPAQUE_ALPHA decode flag: BC7 from UASTC/XUASTC/ASTC LDR (and re-encoded DDS/KTX2 BC sources) decodes alpha 255 exactly on opaque blocks (automatically disables XUASTC LDR's fast direct BC7 paths); XUBC7 sets it at encode time |
 | [ / ] (Shift reverses) | cycle the 1st / 2nd source channel of the one/two channel targets (BC4, BC5, EAC R11, EAC RG11): -1 = auto (the default), R, G, B, A (0-3), the transcoder's `channel0` / `channel1` parameters; unused by the other targets |
 | J | toggle threaded transcoding off/on (KTX2: each transcode's `use_job_pool`; the pool itself stays set) and re-transcode, to compare the transcode times |
 | D | transcoder CPU deblocking: default, off (NO_DEBLOCK_FILTERING), forced (FORCE_DEBLOCK_FILTERING) |
