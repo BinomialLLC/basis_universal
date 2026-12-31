@@ -670,7 +670,7 @@ if (NOT MSVC AND NOT BASISU_BUILD_WASM)
             set(CMAKE_CXX_FLAGS  "${CMAKE_CXX_FLAGS} -DBASISU_SUPPORT_SSE=0 -DBASISD_SUPPORT_SSE=0")
         endif()
       
-        set(CMAKE_EXE_LINKER_FLAGS  "${CMAKE_EXE_LINKER_FLAGS} ${GCC_LINK_FLAGS} -Wl,-rpath .")
+        set(CMAKE_EXE_LINKER_FLAGS  "${CMAKE_EXE_LINKER_FLAGS} ${GCC_LINK_FLAGS}")
     endif()
 
     # Apply native CPU tuning BEFORE -fp-model=precise / -ffp-contract=off (and before per-file *_avx2.cpp -mno-fma;
