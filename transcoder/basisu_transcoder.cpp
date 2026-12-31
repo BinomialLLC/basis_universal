@@ -58060,7 +58060,7 @@ bool basisu_lowlevel_xuastc_ldr_transcoder::transcode_slice(
 
 	const bool high_quality = (decode_flags & cDecodeFlagsHighQuality) != 0;
 	const bool full_etc2 = (decode_flags & cDecodeFlagsNoFullETC2Encoder) == 0; // ETC2 RGBA color half and ETC2 RGB: etc2f (if compiled in) or etc1f
-	const bool enable_fast_bc7_transcoding = (decode_flags & cDecodeFlagXUASTCLDRDisableFastBC7Transcoding) == 0;
+	const bool enable_fast_bc7_transcoding = (decode_flags & (cDecodeFlagXUASTCLDRDisableFastBC7Transcoding | cDecodeFlagsBC7ExactOpaqueAlpha)) == 0;
 	const bool from_alpha = has_alpha && (decode_flags & cDecodeFlagsTranscodeAlphaDataToOpaqueFormats) != 0;
 	
 	// By default: block sizes >= 10x8 (80 texels) get automatically deblocked while transcoding, unless they've disabled using the cDecodeFlagsNoDeblockFiltering flag

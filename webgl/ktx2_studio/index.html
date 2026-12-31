@@ -6926,9 +6926,9 @@
 
     <br>
 
-    <label for="bc7_exact_opaque_alpha_transcoding" title="BC7 output only: fully opaque blocks re-encoded to BC7 decode alpha 255 exactly (default may give 254). Applies to ASTC LDR, XUASTC LDR (fully only with &#39;Prefer higher quality transcoding&#39;), and BC1-5/uncompressed DDS/KTX2 sources. No effect on BC7 or XUBC7 copies (use the XUBC7 encode option), ETC1S, UASTC or HDR.">BC7 exact opaque alpha (transcoding to BC7):</label>
+    <label for="bc7_exact_opaque_alpha_transcoding" title="BC7 output only: fully opaque blocks transcoded/re-encoded to BC7 decode alpha 255 exactly (default may give 254/251). Applies to UASTC LDR 4x4, ASTC LDR, XUASTC LDR (automatically disables fast direct BC7 paths), and BC1-5/uncompressed DDS/KTX2 sources. No effect on BC7 or XUBC7 copies (use the XUBC7 encode option), ETC1S (already exact), or HDR.">BC7 exact opaque alpha (transcoding to BC7):</label>
     <input type="checkbox" id="bc7_exact_opaque_alpha_transcoding" onclick="retranscodeCurrentTexture()"
-           title="BC7 output only: fully opaque blocks re-encoded to BC7 decode alpha 255 exactly (default may give 254). Applies to ASTC LDR, XUASTC LDR (fully only with &#39;Prefer higher quality transcoding&#39;), and BC1-5/uncompressed DDS/KTX2 sources. No effect on BC7 or XUBC7 copies (use the XUBC7 encode option), ETC1S, UASTC or HDR.">
+           title="BC7 output only: fully opaque blocks transcoded/re-encoded to BC7 decode alpha 255 exactly (default may give 254/251). Applies to UASTC LDR 4x4, ASTC LDR, XUASTC LDR (automatically disables fast direct BC7 paths), and BC1-5/uncompressed DDS/KTX2 sources. No effect on BC7 or XUBC7 copies (use the XUBC7 encode option), ETC1S (already exact), or HDR.">
 
     <br>
 

@@ -531,7 +531,7 @@ namespace basist
 		// By default XUASTC LDR 4x4, 6x6, 8x6, 8x8 and 12x12 are directly transcoded to BC7 without always requiring a full ASTC block unpack and analytical BC7 encode. This is 1.4x up to 3x faster in WASM.
 		// These fast paths are only used when not deblocking (12x12 is deblocked by default, see cDecodeFlagsNoDeblockFiltering).
 		// This trade offs some quality. The largest transcoding speed gain is achieved when the source XUASTC data isn't dual plane and only uses 1 subset. Otherwise the actual perf. gain is variable.
-		// To disable this optimization for all XUASTC block sizes and always use the fallback encoder, specify cDecodeFlagXUASTCLDRDisableFastBC7Transcoding.
+		// To disable this optimization for all XUASTC block sizes and always use the fallback encoder, specify cDecodeFlagXUASTCLDRDisableFastBC7Transcoding (also automatically disabled when cDecodeFlagsBC7ExactOpaqueAlpha is set).
 		cDecodeFlagXUASTCLDRDisableFastBC7Transcoding = 1024,
 
 		// Opt in to multithreaded transcoding: allows this transcode to use the global job pool (see transcoder_job_pool and
@@ -553,7 +553,7 @@ namespace basist
 		// BC7 mode 6/7 may decode opaque alpha as 254/251; costs ~0.1-0.2 dB RGB PSNR). Applies to these sources -> BC7:
 		//   - UASTC LDR 4x4 (.basis and KTX2);
 		//   - ASTC LDR 4x4-12x12 (KTX2 and .basis);
-		//   - XUASTC LDR: fully only with cDecodeFlagsHighQuality or cDecodeFlagXUASTCLDRDisableFastBC7Transcoding (the fast direct BC7 paths skip bc7f);
+		//   - XUASTC LDR (KTX2 and .basis; automatically disables the fast direct BC7 paths so all blocks go through bc7f);
 		//   - standard KTX2 and .DDS BC1-5 / uncompressed sources re-encoded to BC7.
 		// No effect: BC7 -> BC7 and XUBC7 -> BC7 (copies; for XUBC7 use the encoder's exact opaque alpha option), ETC1S (own BC7 path),
 		// HDR sources, and every non-BC7 target.
