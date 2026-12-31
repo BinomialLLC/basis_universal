@@ -1,4 +1,8 @@
 // File: basisu_tinyexr.cpp
+#if defined(_MSC_VER) && !defined(_CRT_SECURE_NO_WARNINGS)
+// tinyexr.h falls back to stdio fopen() when Win32 mmap is unavailable (e.g., UWP / WINAPI_FAMILY_APP), which triggers C4996 under /sdl.
+#define _CRT_SECURE_NO_WARNINGS
+#endif
 #if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX

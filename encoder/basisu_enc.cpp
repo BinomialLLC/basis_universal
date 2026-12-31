@@ -4197,7 +4197,14 @@ namespace basisu
 			return false;
 
 		// No access rights requested (metadata only), every share mode, directories too.
+#if defined(WINAPI_FAMILY) && (WINAPI_FAMILY != WINAPI_FAMILY_DESKTOP_APP)
+		CREATEFILE2_EXTENDED_PARAMETERS ext = {};
+		ext.dwSize = sizeof(ext);
+		ext.dwFileFlags = FILE_FLAG_BACKUP_SEMANTICS;
+		HANDLE h = CreateFile2(w.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, OPEN_EXISTING, &ext);
+#else
 		HANDLE h = CreateFileW(w.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+#endif
 		if (h == INVALID_HANDLE_VALUE)
 			return false;
 
