@@ -244,6 +244,9 @@ namespace basist
 	bool transcode_uastc_to_bc7(const unpacked_uastc_block& unpacked_src_blk, bc7_optimization_results& dst_blk);
 	bool transcode_uastc_to_bc7(const uastc_block& src_blk, bc7_optimization_results& dst_blk);
 	bool transcode_uastc_to_bc7(const uastc_block& src_blk, void* pDst);
+	bool transcode_uastc_to_bc7(const unpacked_uastc_block& unpacked_src_blk, bc7_optimization_results& dst_blk, bool exact_opaque_alpha);
+	bool transcode_uastc_to_bc7(const uastc_block& src_blk, bc7_optimization_results& dst_blk, bool exact_opaque_alpha);
+	bool transcode_uastc_to_bc7(const uastc_block& src_blk, void* pDst, bool exact_opaque_alpha);
 
 	void transcode_uastc_to_etc1(unpacked_uastc_block& unpacked_src_blk, color32 block_pixels[4][4], void* pDst);
 	bool transcode_uastc_to_etc1(const uastc_block& src_blk, void* pDst);

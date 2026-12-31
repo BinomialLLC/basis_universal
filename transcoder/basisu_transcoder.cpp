@@ -12542,6 +12542,7 @@ namespace basist
 		const bool high_quality = (decode_flags & cDecodeFlagsHighQuality) != 0;
 		const bool full_etc2 = (decode_flags & cDecodeFlagsNoFullETC2Encoder) == 0; // ETC2 RGBA color half and ETC2 RGB: etc2f (if compiled in) or UASTC's ETC1 hints
 		const bool from_alpha = has_alpha && (decode_flags & cDecodeFlagsTranscodeAlphaDataToOpaqueFormats) != 0;
+		const bool exact_opaque_alpha = (decode_flags & cDecodeFlagsBC7ExactOpaqueAlpha) != 0;
 
 		bool status = false;
 		if ((fmt == block_format::cPVRTC1_4_RGB) || (fmt == block_format::cPVRTC1_4_RGBA))
@@ -12623,7 +12624,7 @@ namespace basist
 					case block_format::cBC7:
 					case block_format::cBC7_M5_COLOR: // for consistently with ETC1S
 					{
-						status = transcode_uastc_to_bc7(*pSource_block, pDst_block);
+						status = transcode_uastc_to_bc7(*pSource_block, pDst_block, exact_opaque_alpha);
 						break;
 					}
 					case block_format::cASTC_LDR_4x4:
@@ -20388,7 +20389,8 @@ namespace basist
 	// Determines the best unique pbits to use to encode xl/xh
 	static void determine_unique_pbits(
 		uint32_t total_comps, uint32_t comp_bits, float xl[4], float xh[4],
-		color_quad_u8& bestMinColor, color_quad_u8& bestMaxColor, uint32_t best_pbits[2])
+		color_quad_u8& bestMinColor, color_quad_u8& bestMaxColor, uint32_t best_pbits[2],
+		bool force_pbit1 = false)
 	{
 		const uint32_t total_bits = comp_bits + 1;
 		const int iscalep = (1 << total_bits) - 1;
@@ -20397,7 +20399,7 @@ namespace basist
 		float best_err0 = 1e+9f;
 		float best_err1 = 1e+9f;
 
-		for (int p = 0; p < 2; p++)
+		for (int p = force_pbit1 ? 1 : 0; p < 2; p++)
 		{
 			color_quad_u8 xMinColor, xMaxColor;
 
@@ -20470,7 +20472,49 @@ namespace basist
 		return success;
 	}
 
-	bool transcode_uastc_to_bc7(const unpacked_uastc_block& unpacked_src_blk, bc7_optimization_results& dst_blk)
+	static bool uastc_block_is_fully_opaque(const unpacked_uastc_block& blk)
+	{
+		const uint32_t mode = blk.m_mode;
+		if (!g_uastc_mode_has_alpha[mode])
+			return true;
+		if (mode == UASTC_MODE_INDEX_SOLID_COLOR)
+			return blk.m_solid_color.a == 255;
+
+		const uint32_t total_subsets = g_uastc_mode_subsets[mode];
+		const uint32_t total_comps = g_uastc_mode_comps[mode];
+		const uint32_t endpoint_range = g_uastc_mode_endpoint_ranges[mode];
+		const uint32_t alpha_comp = (total_comps == 2) ? 1 : 3;
+
+		uint32_t al[2], ah[2];
+		bool all_255 = true;
+		for (uint32_t s = 0; s < total_subsets; s++)
+		{
+			al[s] = g_astc_unquant[endpoint_range][blk.m_astc.m_endpoints[s * total_comps * 2 + alpha_comp * 2 + 0]].m_unquant;
+			ah[s] = g_astc_unquant[endpoint_range][blk.m_astc.m_endpoints[s * total_comps * 2 + alpha_comp * 2 + 1]].m_unquant;
+			if ((al[s] < 255) && (ah[s] < 255))
+				return false;
+			if ((al[s] != 255) || (ah[s] != 255))
+				all_255 = false;
+		}
+		if (all_255)
+			return true;
+
+		const uint32_t* pWeights = g_astc_weight_tables[g_uastc_mode_weight_bits[mode]];
+		const uint32_t total_planes = g_uastc_mode_planes[mode];
+		const uint8_t* pPart = (total_subsets >= 2) ? &g_astc_bc7_patterns2[blk.m_common_pattern][0] : g_zero_pattern;
+		for (uint32_t i = 0; i < 16; i++)
+		{
+			const uint32_t s = pPart[i];
+			if ((al[s] == 255) && (ah[s] == 255))
+				continue;
+			const uint32_t w_idx = (total_planes == 1) ? blk.m_astc.m_weights[i] : blk.m_astc.m_weights[i * 2 + ((blk.m_astc.m_ccs == 3) ? 1 : 0)];
+			if (astc_interpolate(al[s], ah[s], pWeights[w_idx], false) != 255)
+				return false;
+		}
+		return true;
+	}
+
+	bool transcode_uastc_to_bc7(const unpacked_uastc_block& unpacked_src_blk, bc7_optimization_results& dst_blk, bool exact_opaque_alpha)
 	{
 		memset(&dst_blk, 0, sizeof(dst_blk));
 
@@ -20535,11 +20579,18 @@ namespace basist
 				}
 			}
 
+			const bool force_opaque = exact_opaque_alpha && ((total_comps == 3) || uastc_block_is_fully_opaque(unpacked_src_blk));
+			if (force_opaque)
+			{
+				xl[3] = 1.0f;
+				xh[3] = 1.0f;
+			}
+
 			uint32_t best_pbits[2];
 			basisu::clear_obj(best_pbits);
 
 			color_quad_u8 bestMinColor, bestMaxColor;
-			determine_unique_pbits((total_comps == 2) ? 4 : total_comps, 7, xl, xh, bestMinColor, bestMaxColor, best_pbits);
+			determine_unique_pbits((total_comps == 2) ? 4 : total_comps, 7, xl, xh, bestMinColor, bestMaxColor, best_pbits, force_opaque);
 
 			dst_blk.m_low[0] = bestMinColor;
 			dst_blk.m_high[0] = bestMaxColor;
@@ -20755,6 +20806,7 @@ namespace basist
 			dst_blk.m_mode = 5;
 			dst_blk.m_rotation = (unpacked_src_blk.m_astc.m_ccs + 1) & 3;
 
+			const bool force_opaque = exact_opaque_alpha && (total_comps != 3) && uastc_block_is_fully_opaque(unpacked_src_blk);
 			if (total_comps == 2)
 			{
 				BASIST_ASSERT(unpacked_src_blk.m_astc.m_ccs == 3);
@@ -20768,8 +20820,8 @@ namespace basist
 				dst_blk.m_low->m_c[2] = dst_blk.m_low->m_c[0];
 				dst_blk.m_high->m_c[2] = dst_blk.m_high->m_c[0];
 
-				dst_blk.m_low->m_c[3] = (uint8_t)(g_astc_unquant[endpoint_range][unpacked_src_blk.m_astc.m_endpoints[2]].m_unquant);
-				dst_blk.m_high->m_c[3] = (uint8_t)(g_astc_unquant[endpoint_range][unpacked_src_blk.m_astc.m_endpoints[3]].m_unquant);
+				dst_blk.m_low->m_c[3] = force_opaque ? 255 : (uint8_t)(g_astc_unquant[endpoint_range][unpacked_src_blk.m_astc.m_endpoints[2]].m_unquant);
+				dst_blk.m_high->m_c[3] = force_opaque ? 255 : (uint8_t)(g_astc_unquant[endpoint_range][unpacked_src_blk.m_astc.m_endpoints[3]].m_unquant);
 			}
 			else
 			{
@@ -20785,7 +20837,7 @@ namespace basist
 						bc7_comp = unpacked_src_blk.m_astc.m_ccs & 3; // m_ccs is a 2-bit field; the mask lets gcc 15 see the m_c[] bound
 
 					uint32_t l = 255, h = 255;
-					if (astc_comp < total_comps)
+					if ((astc_comp < total_comps) && !(force_opaque && (astc_comp == 3)))
 					{
 						l = g_astc_unquant[endpoint_range][unpacked_src_blk.m_astc.m_endpoints[astc_comp * 2 + 0]].m_unquant;
 						h = g_astc_unquant[endpoint_range][unpacked_src_blk.m_astc.m_endpoints[astc_comp * 2 + 1]].m_unquant;
@@ -20901,7 +20953,8 @@ namespace basist
 			// 9. DualPlane: 0, WeightRange : 2 (4), Subsets : 2, EndpointRange : 8 (16) - BC7 MODE7
 			// 16. DualPlane: 0, WeightRange: 2 (4), Subsets: 2, CEM: 4 (LA Direct), EndpointRange: 20 (256) - BC7 MODE7
 
-			dst_blk.m_mode = 7;
+			const bool force_opaque = exact_opaque_alpha && uastc_block_is_fully_opaque(unpacked_src_blk);
+			dst_blk.m_mode = force_opaque ? 3 : 7;
 			dst_blk.m_partition = g_astc_bc7_common_partitions2[unpacked_src_blk.m_common_pattern].m_bc7;
 
 			const bool invert_partition = g_astc_bc7_common_partitions2[unpacked_src_blk.m_common_pattern].m_invert;
@@ -20941,7 +20994,7 @@ namespace basist
 				color_quad_u8 bestMinColor, bestMaxColor;
 				memset(&bestMinColor, 0, sizeof(bestMinColor));
 				memset(&bestMaxColor, 0, sizeof(bestMaxColor));
-				determine_unique_pbits(4, 5, xl, xh, bestMinColor, bestMaxColor, best_pbits);
+				determine_unique_pbits(force_opaque ? 3 : 4, force_opaque ? 7 : 5, xl, xh, bestMinColor, bestMaxColor, best_pbits);
 
 				const uint32_t bc7_subset_index = invert_partition ? (1 - astc_subset) : astc_subset;
 
@@ -20964,23 +21017,38 @@ namespace basist
 		return true;
 	}
 
-	bool transcode_uastc_to_bc7(const uastc_block& src_blk, bc7_optimization_results& dst_blk)
+	bool transcode_uastc_to_bc7(const unpacked_uastc_block& unpacked_src_blk, bc7_optimization_results& dst_blk)
+	{
+		return transcode_uastc_to_bc7(unpacked_src_blk, dst_blk, false);
+	}
+
+	bool transcode_uastc_to_bc7(const uastc_block& src_blk, bc7_optimization_results& dst_blk, bool exact_opaque_alpha)
 	{
 		unpacked_uastc_block unpacked_src_blk;
 		if (!unpack_uastc(src_blk, unpacked_src_blk, false, false))
 			return false;
 
-		return transcode_uastc_to_bc7(unpacked_src_blk, dst_blk);
+		return transcode_uastc_to_bc7(unpacked_src_blk, dst_blk, exact_opaque_alpha);
 	}
 
-	bool transcode_uastc_to_bc7(const uastc_block& src_blk, void* pDst)
+	bool transcode_uastc_to_bc7(const uastc_block& src_blk, bc7_optimization_results& dst_blk)
+	{
+		return transcode_uastc_to_bc7(src_blk, dst_blk, false);
+	}
+
+	bool transcode_uastc_to_bc7(const uastc_block& src_blk, void* pDst, bool exact_opaque_alpha)
 	{
 		bc7_optimization_results temp;
-		if (!transcode_uastc_to_bc7(src_blk, temp))
+		if (!transcode_uastc_to_bc7(src_blk, temp, exact_opaque_alpha))
 			return false;
 
 		encode_bc7_block(pDst, &temp);
 		return true;
+	}
+
+	bool transcode_uastc_to_bc7(const uastc_block& src_blk, void* pDst)
+	{
+		return transcode_uastc_to_bc7(src_blk, pDst, false);
 	}
 
 	color32 apply_etc1_bias(const color32 &block_color, uint32_t bias, uint32_t limit, uint32_t subblock)

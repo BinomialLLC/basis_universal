@@ -549,12 +549,13 @@ namespace basist
 		// uses etc2f.
 		cDecodeFlagsNoFullETC2Encoder = 4096,
 
-		// BC7 output only: every fully opaque 4x4 block the transcoder (re-)encodes to BC7 with bc7f decodes alpha 255 exactly (default: pure quality,
-		// bc7f's mode 6 may decode opaque alpha as 254; costs ~0.1-0.2 dB RGB PSNR). Applies to these sources -> BC7:
+		// BC7 output only: every fully opaque 4x4 block the transcoder (re-)encodes or transcodes to BC7 decodes alpha 255 exactly (default: pure quality,
+		// BC7 mode 6/7 may decode opaque alpha as 254/251; costs ~0.1-0.2 dB RGB PSNR). Applies to these sources -> BC7:
+		//   - UASTC LDR 4x4 (.basis and KTX2);
 		//   - ASTC LDR 4x4-12x12 (KTX2 and .basis);
 		//   - XUASTC LDR: fully only with cDecodeFlagsHighQuality or cDecodeFlagXUASTCLDRDisableFastBC7Transcoding (the fast direct BC7 paths skip bc7f);
 		//   - standard KTX2 and .DDS BC1-5 / uncompressed sources re-encoded to BC7.
-		// No effect: BC7 -> BC7 and XUBC7 -> BC7 (copies; for XUBC7 use the encoder's exact opaque alpha option), ETC1S and UASTC LDR 4x4 (own BC7 paths),
+		// No effect: BC7 -> BC7 and XUBC7 -> BC7 (copies; for XUBC7 use the encoder's exact opaque alpha option), ETC1S (own BC7 path),
 		// HDR sources, and every non-BC7 target.
 		cDecodeFlagsBC7ExactOpaqueAlpha = 8192,
 
