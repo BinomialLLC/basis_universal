@@ -26,6 +26,7 @@ namespace at
 		tier m_tier = tier::cQuick;	// --full: more inputs, targets and mutations; --extended: --full plus the heavy parts
 		bool m_list = false;		// --list: print the case ids only
 		bool m_verbose = false;		// -v, --v, --verbose
+		bool m_quiet = false;		// -q, --q, --quiet: omit the startup notice banner
 		std::string m_filter;		// --filter: run only cases whose id contains this
 		std::string m_groups;		// --group: ",a,b," (exact group names), empty = all
 		std::string m_case;			// --case: run only the case with exactly this id

@@ -48,7 +48,7 @@
 
 static const char* g_usage =
 	"Usage: basisu_api_test [--full | --extended] [--group <name>[,<name>...]] [--filter <substring>] [--case <id>] [--seed N]\n"
-	"                       [--golden <file>] [--golden-write <file>] [--golden-dump <dir> [--golden-ref <dir>]] [--ktx2-files <dir>] [--list] [-v|--v|--verbose]\n"
+	"                       [--golden <file>] [--golden-write <file>] [--golden-dump <dir> [--golden-ref <dir>]] [--ktx2-files <dir>] [--list] [-v|--v|--verbose] [-q|--q|--quiet]\n"
 	"  (default)             the quick tier (seconds in Release on a fast box)\n"
 	"  --full                more inputs, targets and layouts, header field mutants, the low-level classes on every\n"
 	"                        target, and the goldens of the tracked test_files (about a minute in Release)\n"
@@ -72,6 +72,7 @@ static const char* g_usage =
 	"  --golden-ref r        with --golden-dump: measure against the reference build's RGBA32 images in r (its --golden-dump dir)\n"
 	"  --list                print the case ids, run nothing\n"
 	"  -v, --v, --verbose    verbose: CASE lines, measured values\n"
+	"  -q, --q, --quiet      quiet: omit the startup notice banner\n"
 	"Exit code: 0 pass, 1 a check failed, 2 usage or setup error (incl. no case passed, or a selected group made no case).\n"
 	"A run's last line is SUCCESS (exit code 0; with skipped cases, \"SUCCESS (N skipped: <group> n, ...)\") or FAILURE (exit code 1 or 2).\n";
 
@@ -423,6 +424,8 @@ int main(int argc, char** argv)
 			g_opts.m_list = true;
 		else if ((!strcmp(argv[i], "-v")) || (!strcmp(argv[i], "--v")) || (!strcmp(argv[i], "--verbose")))
 			g_opts.m_verbose = true;
+		else if ((!strcmp(argv[i], "-q")) || (!strcmp(argv[i], "--q")) || (!strcmp(argv[i], "--quiet")))
+			g_opts.m_quiet = true;
 		else if ((!strcmp(argv[i], "--filter")) && (has_arg))
 			g_opts.m_filter = argv[++i];
 		else if ((!strcmp(argv[i], "--case")) && (has_arg))
@@ -496,6 +499,19 @@ int main(int argc, char** argv)
 		printf("basisu_api_test: transcoder SIMD in use: %s\n", basist::basisu_transcoder_get_simd_kind());
 		if (!g_release)
 			printf("Debug build: caller-error asserts are recorded by the assert hook (at_assert_hook.h), each misuse case expects its own\n");
+		if (!g_opts.m_quiet)
+		{
+			printf("\n");
+			printf("================================================================================\n");
+			printf("NOTICE: Intentional negative, misuse, and corrupt-input tests ahead!\n");
+			printf("You WILL see ERROR and warning messages that look like failures while this\n");
+			printf("suite runs -- that is expected and part of the tests. Do not panic; wait for\n");
+			printf("the final SUMMARY and SUCCESS / FAILURE verdict at the end.\n");
+			printf("(Pass -q / --quiet to suppress this notice.)\n");
+			printf("================================================================================\n");
+			printf("\n");
+			fflush(stdout);
+		}
 	}
 
 	build_inputs();
