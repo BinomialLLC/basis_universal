@@ -2019,6 +2019,9 @@ namespace basisu
 		fseek(pFile, 0, SEEK_END);
 #ifdef _WIN32
 		int64_t filesize = _ftelli64(pFile);
+#elif defined(__ANDROID__) && !defined(__LP64__) && defined(__ANDROID_API__) && (__ANDROID_API__ < 24)
+		// 32-bit Android Bionic hides ftello() under _FILE_OFFSET_BITS=64 prior to API 24 (ftello64).
+		int64_t filesize = (int64_t)ftell(pFile);
 #else
 		int64_t filesize = ftello(pFile);
 #endif
@@ -2076,6 +2079,9 @@ namespace basisu
 		fseek(pFile, 0, SEEK_END);
 #ifdef _WIN32
 		int64_t filesize = _ftelli64(pFile);
+#elif defined(__ANDROID__) && !defined(__LP64__) && defined(__ANDROID_API__) && (__ANDROID_API__ < 24)
+		// 32-bit Android Bionic hides ftello() under _FILE_OFFSET_BITS=64 prior to API 24 (ftello64).
+		int64_t filesize = (int64_t)ftell(pFile);
 #else
 		int64_t filesize = ftello(pFile);
 #endif

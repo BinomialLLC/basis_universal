@@ -2289,6 +2289,10 @@ namespace basisu
 #ifdef _MSC_VER
 		cbs.seekFn = [](void* user, int64_t ofs) -> bool { return _fseeki64((FILE*)user, ofs, SEEK_SET) == 0; };
 		cbs.tellFn = [](void* user) -> int64_t { return _ftelli64((FILE*)user); };
+#elif defined(__ANDROID__) && !defined(__LP64__) && defined(__ANDROID_API__) && (__ANDROID_API__ < 24)
+		// 32-bit Android Bionic hides fseeko()/ftello() under _FILE_OFFSET_BITS=64 prior to API 24 (fseeko64/ftello64). Fail (rather than truncate) if the offset doesn't fit long.
+		cbs.seekFn = [](void* user, int64_t ofs) -> bool { if ((int64_t)(long)ofs != ofs) return false; return fseek((FILE*)user, (long)ofs, SEEK_SET) == 0; };
+		cbs.tellFn = [](void* user) -> int64_t { return (int64_t)ftell((FILE*)user); };
 #else
 		// fseeko/ftello: 64-bit offsets where long is 32 bits but off_t is 64 bits (e.g. MinGW-w64 / -m32 with _FILE_OFFSET_BITS=64, which the CMake build sets). Fail (rather than truncate) if the offset doesn't fit off_t.
 		cbs.seekFn = [](void* user, int64_t ofs) -> bool { if ((int64_t)(off_t)ofs != ofs) return false; return fseeko((FILE*)user, (off_t)ofs, SEEK_SET) == 0; };
@@ -3155,6 +3159,10 @@ namespace basisu
 #ifdef _MSC_VER
 		cbs.seekFn = [](void* user, int64_t ofs) -> bool { return _fseeki64((FILE*)user, ofs, SEEK_SET) == 0; };
 		cbs.tellFn = [](void* user) -> int64_t { return _ftelli64((FILE*)user); };
+#elif defined(__ANDROID__) && !defined(__LP64__) && defined(__ANDROID_API__) && (__ANDROID_API__ < 24)
+		// 32-bit Android Bionic hides fseeko()/ftello() under _FILE_OFFSET_BITS=64 prior to API 24 (fseeko64/ftello64). Fail (rather than truncate) if the offset doesn't fit long.
+		cbs.seekFn = [](void* user, int64_t ofs) -> bool { if ((int64_t)(long)ofs != ofs) return false; return fseek((FILE*)user, (long)ofs, SEEK_SET) == 0; };
+		cbs.tellFn = [](void* user) -> int64_t { return (int64_t)ftell((FILE*)user); };
 #else
 		// fseeko/ftello: 64-bit offsets where long is 32 bits but off_t is 64 bits (e.g. MinGW-w64 / -m32 with _FILE_OFFSET_BITS=64, which the CMake build sets). Fail (rather than truncate) if the offset doesn't fit off_t.
 		cbs.seekFn = [](void* user, int64_t ofs) -> bool { if ((int64_t)(off_t)ofs != ofs) return false; return fseeko((FILE*)user, (off_t)ofs, SEEK_SET) == 0; };
