@@ -15,7 +15,7 @@ The C++17 encoder and transcoder libraries compile natively or to WebAssembly (b
 
 For developers and AI agents building independent clean-room XUASTC LDR decoders, see our standalone **[XUASTC LDR Specification & Conformance Kit (`BinomialLLC/xuastc_spec`)](https://github.com/BinomialLLC/xuastc_spec)**, which bundles the complete normative bitstream specifications, reference test vectors, machine-checked Lean 4 proofs, and an automated bit-exact verification suite.
 
-Try the v3.0 encoder, transcoder, glTF 2.0 PBR/IBL showcase, Texture Viewer, and image-input demos live in your browser at **[Live WebGL Demos](https://binomial.biz/)**. See **[`BUILDING.md`](BUILDING.md)** for build instructions across all platforms and targets.
+Try the v3.0 encoder, transcoder, glTF 2.0 PBR/IBL showcase, Texture Viewer, and image-input demos live in your browser at **[Live WebGL Demos](https://binomial.biz/)**. Prebuilt zero-dependency **Portable Static Linux (`x86_64` & `aarch64`) `.tar.gz` archives and Debian/Ubuntu `.deb` packages** (`basisu`, `basisu_pack`, `basisu_unpack`, `basisu_image`) are available on **[GitHub Releases](https://github.com/BinomialLLC/basis_universal/releases/latest)**; see **[`BUILDING.md`](BUILDING.md)** for building from source across all platforms and targets.
 
 For **glTF 2.0** (`KHR_texture_basisu`) integration, see the **[Live glTF 2.0 Showcase](https://binomial.biz/gltf/)** and reusable Apache 2.0 ES modules in **[`webgl/gltf/`](webgl/gltf/README.md)** (`BasisV3KTX2Loader` & `BasisV3ImageLoader` + `.d.ts`, targeting **glTF 2.0** with **Three.js r155+**, `r163+` for `scene.environmentIntensity`, tested on **Three.js r174 / `0.174.0`**).
 
