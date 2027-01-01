@@ -5,7 +5,8 @@
 # It should also work without this option, but we do not test with it.
 cmake_minimum_required(VERSION 3.20)
 
-project(basisu C CXX)
+# Keep in sync with BASISU_TOOL_VERSION in basisu_tool.cpp.
+project(basisu VERSION 3.0.0 LANGUAGES C CXX)
 
 add_compile_definitions($<$<CONFIG:Debug>:_DEBUG=1> $<$<CONFIG:Debug>:DEBUG=1>)
 
@@ -18,9 +19,23 @@ endif()
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+if (CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    set(_basisu_is_top_level TRUE)
+else()
+    set(_basisu_is_top_level FALSE)
+endif()
+
+set(_basisu_default_build_tests ON)
+if (DEFINED BUILD_TESTING AND NOT BUILD_TESTING)
+    set(_basisu_default_build_tests OFF)
+endif()
+
 option(BASISU_STATIC "static linking" FALSE)
 option(BASISU_SAN "sanitize" FALSE)
 option(BASISU_EXAMPLES "build examples" TRUE)
+option(BASISU_BUILD_TESTS "Build internal test executables (basisu_test, basisu_api_test)" ${_basisu_default_build_tests})
+option(BASISU_STRIP "Strip Release CLI executables post-build on Unix" ON)
+option(BASISU_INSTALL "Generate install rules for CLI tools" ${_basisu_is_top_level})
 option(BASISU_WASM_THREADING "Enable WASI threading support" OFF)
 option(BASISU_BUILD_PYTHON "Build native Python module via pybind11" OFF)
 option(BASISU_DISABLE_ANDROID_ASTC_DECOMP "Disable Android ASTC decompressor" OFF)
@@ -380,6 +395,9 @@ message("Initial BASISU_MARCH_NATIVE=${BASISU_MARCH_NATIVE}")
 message("Initial BASISU_OPENCL=${BASISU_OPENCL}")
 message("Initial BASISU_SAN=${BASISU_SAN}")
 message("Initial BASISU_EXAMPLES=${BASISU_EXAMPLES}")
+message("Initial BASISU_BUILD_TESTS=${BASISU_BUILD_TESTS}")
+message("Initial BASISU_STRIP=${BASISU_STRIP}")
+message("Initial BASISU_INSTALL=${BASISU_INSTALL}")
 message("Initial BASISU_DISABLE_ANDROID_ASTC_DECOMP=${BASISU_DISABLE_ANDROID_ASTC_DECOMP}")
 message("Initial BASISU_SUPPORT_XUASTC_LDR_LRDO=${BASISU_SUPPORT_XUASTC_LDR_LRDO}")
 message("Initial BASISU_SUPPORT_FPNG=${BASISU_SUPPORT_FPNG}")
@@ -402,11 +420,16 @@ if ((NOT MSVC) AND BASISU_OPENCL)
     message(STATUS "OpenCL libraries: ${OpenCL_LIBRARIES}")
 endif()
 
-if( NOT CMAKE_BUILD_TYPE )
-  set( CMAKE_BUILD_TYPE Release )
+get_property(_basisu_is_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+if (NOT _basisu_is_multi_config AND NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Release)
 endif()
 
-message(${PROJECT_NAME} " build type: " ${CMAKE_BUILD_TYPE})
+if (_basisu_is_multi_config)
+    message("${PROJECT_NAME} build type: multi-config")
+else()
+    message("${PROJECT_NAME} build type: ${CMAKE_BUILD_TYPE}")
+endif()
 message("Target architecture: ${_basisu_arch_label} (x86=${_basisu_is_x86}, x64=${_basisu_is_x64}, arm64=${_basisu_is_arm64}, arm64ec=${_basisu_is_arm64ec})")
 
 if (BASISU_BUILD_X64)
@@ -609,17 +632,8 @@ if (NOT MSVC AND NOT BASISU_BUILD_WASM)
             set(SANITIZE_FLAGS "${SANITIZE_FLAGS} -Wno-stringop-overread -Wno-stringop-overflow -Wno-array-bounds -Wno-attributes")
         endif()
 
-        set(CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG} ${SANITIZE_FLAGS}")
-        set(CMAKE_C_FLAGS_DEBUG "${CMAKE_C_FLAGS_DEBUG} ${SANITIZE_FLAGS}")
-    
-        set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} ${SANITIZE_FLAGS}")
-        set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} ${SANITIZE_FLAGS}")
-
-        set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "${CMAKE_CXX_FLAGS_RELWITHDEBINFO} ${SANITIZE_FLAGS}")
-        set(CMAKE_C_FLAGS_RELWITHDEBINFO "${CMAKE_C_FLAGS_RELWITHDEBINFO} ${SANITIZE_FLAGS}")
-
-        set(CMAKE_CXX_FLAGS_MINSIZEREL "${CMAKE_CXX_FLAGS_MINSIZEREL} ${SANITIZE_FLAGS}")
-        set(CMAKE_C_FLAGS_MINSIZEREL "${CMAKE_C_FLAGS_MINSIZEREL} ${SANITIZE_FLAGS}")
+        set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${SANITIZE_FLAGS}")
+        set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${SANITIZE_FLAGS}")
     endif()
 
     # set(CMAKE_CXX_FLAGS -std=c++17)
@@ -649,8 +663,6 @@ if (NOT MSVC AND NOT BASISU_BUILD_WASM)
     if (EMSCRIPTEN)
         set(CMAKE_C_FLAGS  "${CMAKE_C_FLAGS} -s ALLOW_MEMORY_GROWTH=1 -DBASISU_SUPPORT_SSE=0 -DBASISD_SUPPORT_SSE=0")
         set(CMAKE_CXX_FLAGS  "${CMAKE_CXX_FLAGS} -s ALLOW_MEMORY_GROWTH=1 -DBASISU_SUPPORT_SSE=0 -DBASISD_SUPPORT_SSE=0")
-
-        set(CMAKE_EXE_LINKER_FLAGS  "${CMAKE_EXE_LINKER_FLAGS} ${GCC_LINK_FLAGS}")
     elseif (BASISU_STATIC)
         if (BASISU_ACTUAL_SSE)
             set(CMAKE_C_FLAGS  "${CMAKE_C_FLAGS} ${_basisu_sse_flags}")
@@ -659,8 +671,8 @@ if (NOT MSVC AND NOT BASISU_BUILD_WASM)
             set(CMAKE_C_FLAGS  "${CMAKE_C_FLAGS} -DBASISU_SUPPORT_SSE=0 -DBASISD_SUPPORT_SSE=0")
             set(CMAKE_CXX_FLAGS  "${CMAKE_CXX_FLAGS} -DBASISU_SUPPORT_SSE=0 -DBASISD_SUPPORT_SSE=0")
         endif()
-      
-        set(CMAKE_EXE_LINKER_FLAGS  "${CMAKE_EXE_LINKER_FLAGS} ${GCC_LINK_FLAGS} -static-libgcc -static-libstdc++ -static")
+
+        set(CMAKE_EXE_LINKER_FLAGS  "${CMAKE_EXE_LINKER_FLAGS} -static-libgcc -static-libstdc++ -static")
     else()
         if (BASISU_ACTUAL_SSE)
             set(CMAKE_C_FLAGS  "${CMAKE_C_FLAGS} ${_basisu_sse_flags}")
@@ -669,8 +681,6 @@ if (NOT MSVC AND NOT BASISU_BUILD_WASM)
             set(CMAKE_C_FLAGS  "${CMAKE_C_FLAGS} -DBASISU_SUPPORT_SSE=0 -DBASISD_SUPPORT_SSE=0")
             set(CMAKE_CXX_FLAGS  "${CMAKE_CXX_FLAGS} -DBASISU_SUPPORT_SSE=0 -DBASISD_SUPPORT_SSE=0")
         endif()
-      
-        set(CMAKE_EXE_LINKER_FLAGS  "${CMAKE_EXE_LINKER_FLAGS} ${GCC_LINK_FLAGS}")
     endif()
 
     # Apply native CPU tuning BEFORE -fp-model=precise / -ffp-contract=off (and before per-file *_avx2.cpp -mno-fma;
@@ -1181,8 +1191,10 @@ target_link_libraries(basisu PRIVATE basisu_encoder)
 target_compile_definitions(basisu PRIVATE ${BASISU_LIB_DEFS})
 
 # Create the low-level regression test tool (a catch-all, one command line switch per test; no effect on the library)
-add_executable(basisu_test basisu_test.cpp)
-target_link_libraries(basisu_test PRIVATE basisu_encoder)
+if (BASISU_BUILD_TESTS)
+    add_executable(basisu_test basisu_test.cpp)
+    target_link_libraries(basisu_test PRIVATE basisu_encoder)
+endif()
 
 # Create the basisu_pack tool: packs source images into standard (non-supercompressed) GPU texture formats
 add_executable(basisu_pack basisu_pack_tool.cpp)
@@ -1244,10 +1256,12 @@ endif()
 if (BASISU_BUILD_WASM)
     # Add proper suffix
     set_target_properties(basisu PROPERTIES SUFFIX ".wasm")
-    set_target_properties(basisu_test PROPERTIES SUFFIX ".wasm")
+    if (BASISU_BUILD_TESTS)
+        set_target_properties(basisu_test PROPERTIES SUFFIX ".wasm")
+    endif()
     set_target_properties(basisu_pack PROPERTIES SUFFIX ".wasm")
     set_target_properties(basisu_unpack PROPERTIES SUFFIX ".wasm")
-    
+
     if(BASISU_EXAMPLES)
         set_target_properties(example PROPERTIES SUFFIX ".wasm")
         set_target_properties(example_capi PROPERTIES SUFFIX ".wasm")
@@ -1257,29 +1271,33 @@ if (BASISU_BUILD_WASM)
     if (BASISU_WASM_THREADING)
         # multithreaded: use "basisu_mt.wasm"
         set_target_properties(basisu PROPERTIES OUTPUT_NAME "basisu_mt")
-        set_target_properties(basisu_test PROPERTIES OUTPUT_NAME "basisu_test_mt")
+        if (BASISU_BUILD_TESTS)
+            set_target_properties(basisu_test PROPERTIES OUTPUT_NAME "basisu_test_mt")
+        endif()
         set_target_properties(basisu_pack PROPERTIES OUTPUT_NAME "basisu_pack_mt")
         set_target_properties(basisu_unpack PROPERTIES OUTPUT_NAME "basisu_unpack_mt")
-        
+
         if(BASISU_EXAMPLES)
             set_target_properties(example PROPERTIES OUTPUT_NAME "example_mt")
             set_target_properties(example_capi PROPERTIES OUTPUT_NAME "example_capi_mt")
             set_target_properties(example_transcoding PROPERTIES OUTPUT_NAME "example_transcoding_mt")
         endif()
-        
+
     else()
         # single-threaded: use "basisu_st.wasm"
         set_target_properties(basisu PROPERTIES OUTPUT_NAME "basisu_st")
-        set_target_properties(basisu_test PROPERTIES OUTPUT_NAME "basisu_test_st")
+        if (BASISU_BUILD_TESTS)
+            set_target_properties(basisu_test PROPERTIES OUTPUT_NAME "basisu_test_st")
+        endif()
         set_target_properties(basisu_pack PROPERTIES OUTPUT_NAME "basisu_pack_st")
         set_target_properties(basisu_unpack PROPERTIES OUTPUT_NAME "basisu_unpack_st")
-        
+
         if(BASISU_EXAMPLES)
             set_target_properties(example PROPERTIES OUTPUT_NAME "example_st")
             set_target_properties(example_capi PROPERTIES OUTPUT_NAME "example_capi_st")
             set_target_properties(example_transcoding PROPERTIES OUTPUT_NAME "example_transcoding_st")
         endif()
-        
+
     endif()
 
     # 256 MB initial, 3.5 GB max - safe defaults for BasisU
@@ -1287,10 +1305,12 @@ if (BASISU_BUILD_WASM)
         -Wl,--initial-memory=268435456
         -Wl,--max-memory=3758096384
     )
-    target_link_options(basisu_test PRIVATE
-        -Wl,--initial-memory=268435456
-        -Wl,--max-memory=3758096384
-    )
+    if (BASISU_BUILD_TESTS)
+        target_link_options(basisu_test PRIVATE
+            -Wl,--initial-memory=268435456
+            -Wl,--max-memory=3758096384
+        )
+    endif()
     target_link_options(basisu_pack PRIVATE
         -Wl,--initial-memory=268435456
         -Wl,--max-memory=3758096384
@@ -1318,19 +1338,23 @@ endif()
 
 #if (MSVC)
     target_sources(basisu PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/basisu.manifest")
-    target_sources(basisu_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/basisu.manifest")
+    if (BASISU_BUILD_TESTS)
+        target_sources(basisu_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/basisu.manifest")
+    endif()
     target_sources(basisu_pack PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/basisu.manifest")
     target_sources(basisu_unpack PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/basisu.manifest")
     if(BASISU_EXAMPLES)
         target_sources(example PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/basisu.manifest")
         target_sources(example_capi PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/basisu.manifest")
         target_sources(example_transcoding PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/basisu.manifest")
-    endif()         
+    endif()
 #endif()
 
 # The encoder library (BASISU_LIB_DEFS above) and every tool are built with Zstd: the encoder requires it.
 # (basisu already receives BASISU_LIB_DEFS above.)
-target_compile_definitions(basisu_test PRIVATE BASISD_SUPPORT_KTX2_ZSTD=1)
+if (BASISU_BUILD_TESTS)
+    target_compile_definitions(basisu_test PRIVATE BASISD_SUPPORT_KTX2_ZSTD=1)
+endif()
 target_compile_definitions(basisu_pack PRIVATE BASISD_SUPPORT_KTX2_ZSTD=1)
 target_compile_definitions(basisu_unpack PRIVATE BASISD_SUPPORT_KTX2_ZSTD=1)
 if(BASISU_EXAMPLES)
@@ -1376,7 +1400,9 @@ endif()
 
 if (NOT MSVC AND NOT BASISU_BUILD_WASM)
     target_link_libraries(basisu PRIVATE m ${_basisu_pthread_lib})
-    target_link_libraries(basisu_test PRIVATE m ${_basisu_pthread_lib})
+    if (BASISU_BUILD_TESTS)
+        target_link_libraries(basisu_test PRIVATE m ${_basisu_pthread_lib})
+    endif()
     target_link_libraries(basisu_pack PRIVATE m ${_basisu_pthread_lib})
     target_link_libraries(basisu_unpack PRIVATE m ${_basisu_pthread_lib})
     if (BASISU_BUILD_IMAGE_TOOL)
@@ -1391,51 +1417,51 @@ endif()
 
 if (NOT EMSCRIPTEN)
     # Keep debug info intact for BASISU_SAN builds so ASan/UBSan stack traces remain symbolized in Release builds.
-    if (UNIX AND NOT BASISU_BUILD_WASM AND NOT BASISU_SAN)
-        if (CMAKE_BUILD_TYPE STREQUAL Release)
-            # The toolchain's strip (CMAKE_STRIP), so cross builds (e.g. aarch64, Android NDK) don't run the host's strip on a foreign binary.
+    # Pass -DBASISU_STRIP=OFF for distro/package builds that extract separate debuginfo packages.
+    if (UNIX AND NOT BASISU_BUILD_WASM AND NOT BASISU_SAN AND BASISU_STRIP AND NOT _basisu_is_multi_config)
+        if (CMAKE_BUILD_TYPE MATCHES "^[Rr][Ee][Ll][Ee][Aa][Ss][Ee]$")
+            # Use only CMake's toolchain strip (CMAKE_STRIP); never fall back to an unverified strip on PATH.
             if (CMAKE_STRIP)
-                set(BASISU_STRIP_CMD ${CMAKE_STRIP})
-            else()
-                set(BASISU_STRIP_CMD strip)
-            endif()
-            if (APPLE)
-                add_custom_command(TARGET basisu POST_BUILD COMMAND ${BASISU_STRIP_CMD} -X -x ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/basisu)
-                add_custom_command(TARGET basisu_pack POST_BUILD COMMAND ${BASISU_STRIP_CMD} -X -x ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/basisu_pack)
-                add_custom_command(TARGET basisu_unpack POST_BUILD COMMAND ${BASISU_STRIP_CMD} -X -x ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/basisu_unpack)
-                if (BASISU_BUILD_IMAGE_TOOL)
-                    add_custom_command(TARGET basisu_image POST_BUILD COMMAND ${BASISU_STRIP_CMD} -X -x ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/basisu_image)
+                if (APPLE)
+                    set(_basisu_strip_flags -X -x)
+                else()
+                    set(_basisu_strip_flags -g -X -x)
                 endif()
-                #message("strip command: strip -X -x ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/basisu")
-            else()
-                add_custom_command(TARGET basisu POST_BUILD COMMAND ${BASISU_STRIP_CMD} -g -X -x ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/basisu)
-                add_custom_command(TARGET basisu_pack POST_BUILD COMMAND ${BASISU_STRIP_CMD} -g -X -x ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/basisu_pack)
-                add_custom_command(TARGET basisu_unpack POST_BUILD COMMAND ${BASISU_STRIP_CMD} -g -X -x ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/basisu_unpack)
+                foreach(_basisu_strip_target basisu basisu_pack basisu_unpack)
+                    add_custom_command(TARGET ${_basisu_strip_target} POST_BUILD
+                        COMMAND "${CMAKE_STRIP}" ${_basisu_strip_flags} "$<TARGET_FILE:${_basisu_strip_target}>"
+                        VERBATIM)
+                endforeach()
                 if (BASISU_BUILD_IMAGE_TOOL)
-                    add_custom_command(TARGET basisu_image POST_BUILD COMMAND ${BASISU_STRIP_CMD} -g -X -x ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/basisu_image)
+                    add_custom_command(TARGET basisu_image POST_BUILD
+                        COMMAND "${CMAKE_STRIP}" ${_basisu_strip_flags} "$<TARGET_FILE:basisu_image>"
+                        VERBATIM)
                 endif()
-                #message("strip command: strip -g -X -x ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/basisu")
+            else()
+                message(STATUS "BASISU_STRIP=ON: CMAKE_STRIP not found; skipping post-build strip")
             endif()
         endif()
     endif()
 endif()
 
 if (MSVC)
-    set_target_properties(basisu PROPERTIES 
+    set_target_properties(basisu PROPERTIES
         RUNTIME_OUTPUT_NAME "basisu"
         RUNTIME_OUTPUT_DIRECTORY_DEBUG ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}
         RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}
         RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}
         RUNTIME_OUTPUT_DIRECTORY_MINSIZEREL ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}
-    )   
+    )
 
-    set_target_properties(basisu_test PROPERTIES 
-        RUNTIME_OUTPUT_NAME "basisu_test"
-        RUNTIME_OUTPUT_DIRECTORY_DEBUG ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}
-        RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}
-        RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}
-        RUNTIME_OUTPUT_DIRECTORY_MINSIZEREL ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}
-    )   
+    if (BASISU_BUILD_TESTS)
+        set_target_properties(basisu_test PROPERTIES
+            RUNTIME_OUTPUT_NAME "basisu_test"
+            RUNTIME_OUTPUT_DIRECTORY_DEBUG ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}
+            RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}
+            RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}
+            RUNTIME_OUTPUT_DIRECTORY_MINSIZEREL ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}
+        )
+    endif()
 
     set_target_properties(basisu_pack PROPERTIES 
         RUNTIME_OUTPUT_NAME "basisu_pack"
@@ -1491,7 +1517,9 @@ if (BASISU_BUILD_WASM)
     target_compile_options(basisu_encoder_core PRIVATE -fno-exceptions -fno-rtti)
     target_compile_options(basisu_encoder PRIVATE -fno-exceptions -fno-rtti)
     target_compile_options(basisu        PRIVATE -fno-exceptions -fno-rtti)
-    target_compile_options(basisu_test   PRIVATE -fno-exceptions -fno-rtti)
+    if (BASISU_BUILD_TESTS)
+        target_compile_options(basisu_test   PRIVATE -fno-exceptions -fno-rtti)
+    endif()
     target_compile_options(basisu_pack   PRIVATE -fno-exceptions -fno-rtti)
     target_compile_options(basisu_unpack PRIVATE -fno-exceptions -fno-rtti)
 
@@ -1707,7 +1735,7 @@ endif()
 # Not built for WASM. Run: bin/basisu_api_test (quick) or bin/basisu_api_test --full. Like the other tools, a Debug build is named
 # basisu_api_testD (see BASISU_DEBUG_D_TARGETS below) and prints "DEBUG build (assertions enabled)" first.
 # ------------------------------------------------------------
-if (NOT BASISU_BUILD_WASM)
+if (BASISU_BUILD_TESTS AND NOT BASISU_BUILD_WASM AND NOT EMSCRIPTEN)
     add_executable(basisu_api_test api_test/api_test_main.cpp api_test/at_inputs.cpp api_test/at_api.cpp api_test/at_checks.cpp api_test/at_div4.cpp api_test/at_orient.cpp api_test/at_lowlevel.cpp api_test/at_golden.cpp api_test/at_etc1valid.cpp api_test/at_rtenc.cpp
         api_test/at_bc7opaque.cpp api_test/at_astc4x4.cpp api_test/at_astclrdo.cpp api_test/at_ktx2bc.cpp api_test/at_ktx2astchdr.cpp api_test/at_ktx2astchdrwxh.cpp api_test/at_etc1sdef.cpp api_test/at_channels.cpp api_test/at_image.cpp api_test/at_hdrimage.cpp api_test/at_util.cpp api_test/at_metrics.cpp api_test/at_transcoder.cpp api_test/at_capi.cpp api_test/at_kernels_sse.cpp encoder/basisu_wasm_api.cpp "${CMAKE_CURRENT_SOURCE_DIR}/basisu.manifest")
     target_link_libraries(basisu_api_test PRIVATE basisu_encoder_core)
@@ -1748,7 +1776,13 @@ endif()
 # Not applied to WASI builds: the _st/_mt .wasm names (and the Python loaders' basisu_module_*/basisu_transcoder_module_* names) are fixed.
 # ------------------------------------------------------------
 if (NOT BASISU_BUILD_WASM)
-    set(BASISU_DEBUG_D_TARGETS basisu basisu_test basisu_pack basisu_unpack basisu_api_test)
+    set(BASISU_DEBUG_D_TARGETS basisu basisu_pack basisu_unpack)
+    if (BASISU_BUILD_TESTS)
+        list(APPEND BASISU_DEBUG_D_TARGETS basisu_test)
+        if (NOT EMSCRIPTEN)
+            list(APPEND BASISU_DEBUG_D_TARGETS basisu_api_test)
+        endif()
+    endif()
     if (BASISU_BUILD_IMAGE_TOOL)
         list(APPEND BASISU_DEBUG_D_TARGETS basisu_image)
     endif()
@@ -1756,4 +1790,43 @@ if (NOT BASISU_BUILD_WASM)
         list(APPEND BASISU_DEBUG_D_TARGETS example example_capi example_transcoding)
     endif()
     set_target_properties(${BASISU_DEBUG_D_TARGETS} PROPERTIES DEBUG_POSTFIX "D")
+endif()
+
+# ------------------------------------------------------------
+# Install rules for user-facing CLI tools (supports DESTDIR & CMAKE_INSTALL_PREFIX)
+# ------------------------------------------------------------
+if (BASISU_INSTALL AND NOT BASISU_BUILD_WASM AND NOT EMSCRIPTEN)
+    include(GNUInstallDirs)
+    set(_basisu_install_tools basisu basisu_pack basisu_unpack)
+    if (BASISU_BUILD_IMAGE_TOOL)
+        list(APPEND _basisu_install_tools basisu_image)
+    endif()
+    install(TARGETS ${_basisu_install_tools}
+        RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+    )
+endif()
+
+# ------------------------------------------------------------
+# CTest smoke checks (top-level native builds only)
+# ------------------------------------------------------------
+if (_basisu_is_top_level AND NOT BASISU_BUILD_WASM AND NOT EMSCRIPTEN AND NOT CMAKE_CROSSCOMPILING AND (NOT DEFINED BUILD_TESTING OR BUILD_TESTING))
+    enable_testing()
+    add_test(NAME basisu_version
+        COMMAND $<TARGET_FILE:basisu> -version)
+
+    # -test_determinism requires strict IEEE-754 little-endian SHA-256 bit-exactness (skip on 32-bit x87 or big-endian).
+    set(_basisu_is_x87_32 FALSE)
+    if (_basisu_is_x86 AND NOT BASISU_ACTUAL_SSE AND (CMAKE_SIZEOF_VOID_P EQUAL 4 OR _basisu_use_m32))
+        set(_basisu_is_x87_32 TRUE)
+    endif()
+    if (NOT _basisu_is_x87_32 AND NOT CMAKE_CXX_BYTE_ORDER STREQUAL "BIG_ENDIAN")
+        add_test(NAME basisu_determinism
+            COMMAND $<TARGET_FILE:basisu> -test_determinism)
+    endif()
+
+    if (BASISU_BUILD_TESTS)
+        add_test(NAME basisu_api_test_quick
+            COMMAND $<TARGET_FILE:basisu_api_test> --quick -q
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+    endif()
 endif()

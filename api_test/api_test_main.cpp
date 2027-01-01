@@ -47,9 +47,9 @@
 #endif
 
 static const char* g_usage =
-	"Usage: basisu_api_test [--full | --extended] [--group <name>[,<name>...]] [--filter <substring>] [--case <id>] [--seed N]\n"
+	"Usage: basisu_api_test [--quick | --full | --extended] [--group <name>[,<name>...]] [--filter <substring>] [--case <id>] [--seed N]\n"
 	"                       [--golden <file>] [--golden-write <file>] [--golden-dump <dir> [--golden-ref <dir>]] [--ktx2-files <dir>] [--list] [-v|--v|--verbose] [-q|--q|--quiet]\n"
-	"  (default)             the quick tier (seconds in Release on a fast box)\n"
+	"  --quick (default)     the quick tier (seconds in Release on a fast box)\n"
 	"  --full                more inputs, targets and layouts, header field mutants, the low-level classes on every\n"
 	"                        target, and the goldens of the tracked test_files (about a minute in Release)\n"
 	"  --extended            --full plus the nightly heavy parts: about 20,000 seeded mutants of 128x128 files (every image, several\n"
@@ -416,7 +416,9 @@ int main(int argc, char** argv)
 	for (int i = 1; i < argc; i++)
 	{
 		const bool has_arg = (i + 1 < argc);
-		if (!strcmp(argv[i], "--full"))
+		if (!strcmp(argv[i], "--quick"))
+			g_opts.m_tier = basisu::maximum(g_opts.m_tier, tier::cQuick);
+		else if (!strcmp(argv[i], "--full"))
 			g_opts.m_tier = basisu::maximum(g_opts.m_tier, tier::cFull);
 		else if (!strcmp(argv[i], "--extended"))
 			g_opts.m_tier = tier::cExtended;
