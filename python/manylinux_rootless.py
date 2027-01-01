@@ -120,11 +120,19 @@ def sha256_file(path):
     return "sha256:" + h.hexdigest()
 
 
+def digest_hex(digest):
+    if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        sys.exit(f"FAILED: malformed digest {digest!r}")
+    return digest.split(":", 1)[1]
+
+
 def safe_path(root, name):
     # The target path of a layer member: inside root, and not through a symlink (an absolute symlink would lead to the host)
     parts = [p for p in name.split("/") if p not in ("", ".")]
-    if not parts or ".." in parts:
+    if not parts:
         return None
+    if ".." in parts:
+        sys.exit(f"FAILED: layer member {name} contains '..'")
     path = root
     for p in parts[:-1]:
         path = os.path.join(path, p)
@@ -153,19 +161,23 @@ def unpack_layer(blob, root):
             base = os.path.basename(target)
             parent = os.path.dirname(target)
             if base == ".wh..wh..opq":                  # opaque directory: drop what the lower layers put in it
-                if os.path.isdir(parent):
+                if os.path.isdir(parent) and not os.path.islink(parent):
                     for e in os.listdir(parent):
                         remove(os.path.join(parent, e))
                 continue
             if base.startswith(".wh."):                 # whiteout: the lower layers' file is deleted
-                remove(os.path.join(parent, base[4:]))
+                wh_name = base[4:]
+                if wh_name in ("", ".", "..") or "/" in wh_name or "\\" in wh_name or "\x00" in wh_name:
+                    sys.exit(f"FAILED: bad whiteout member {m.name}")
+                if not os.path.islink(parent):
+                    remove(os.path.join(parent, wh_name))
                 continue
             if m.ischr() or m.isblk() or m.isfifo():    # device nodes need root: /dev comes from the host anyway
                 skipped += 1
                 continue
             os.makedirs(parent, exist_ok=True)
             if m.isdir():
-                if os.path.lexists(target) and not os.path.isdir(target):
+                if os.path.islink(target) or (os.path.lexists(target) and not os.path.isdir(target)):
                     remove(target)
                 os.makedirs(target, exist_ok=True)
                 os.chmod(target, (m.mode & 0o7777) | 0o700)
@@ -207,7 +219,7 @@ def fetch(image, dest):
         print(f"  linux/{arch}: {manifest_digest}", flush=True)
     blobs = os.path.join(dest, "blobs")
     os.makedirs(blobs, exist_ok=True)
-    cfg_path = os.path.join(blobs, m["config"]["digest"].split(":")[1])
+    cfg_path = os.path.join(blobs, digest_hex(m["config"]["digest"]))
     reg.blob(m["config"]["digest"], cfg_path)
     with open(cfg_path) as f:
         config = json.load(f)
@@ -217,7 +229,7 @@ def fetch(image, dest):
     for i, layer in enumerate(m["layers"]):
         if layer["mediaType"] not in GZIP_LAYERS:
             sys.exit(f"FAILED: layer {layer['digest']} is {layer['mediaType']} (only gzip layers are supported)")
-        path = os.path.join(blobs, layer["digest"].split(":")[1])
+        path = os.path.join(blobs, digest_hex(layer["digest"]))
         print(f"  layer {i + 1}/{len(m['layers'])}: {layer['digest']} ({layer['size'] / 1e6:.1f} MB)", flush=True)
         reg.blob(layer["digest"], path)
         skipped = unpack_layer(path, rootfs)
@@ -240,8 +252,11 @@ def run(dest, work, cmd):
         info = json.load(f)
     rootfs = os.path.abspath(os.path.join(dest, "rootfs"))
     work = os.path.abspath(work)
-    for d in ("dev", "proc", "work", "tmp", "root"):
-        os.makedirs(os.path.join(rootfs, d), exist_ok=True)
+    for d in ("dev", "proc", "work", "tmp", "root", "etc"):
+        dp = os.path.join(rootfs, d)
+        if os.path.islink(dp):
+            sys.exit(f"FAILED: rootfs/{d} is a symlink")
+        os.makedirs(dp, exist_ok=True)
     resolv = os.path.join(rootfs, "etc", "resolv.conf")
     if os.path.islink(resolv):   # never write through a symlink of the image
         os.unlink(resolv)
