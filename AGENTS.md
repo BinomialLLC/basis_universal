@@ -40,6 +40,9 @@ For developers and AI agents building independent clean-room **XUASTC LDR** deco
    - When editing `cmd_help/*.txt`, run `python3 cmd_help/process.py` and verify `python3 cmd_help/process.py --check` exits `0` (use `python` on Windows).
    - When changing `XUASTC LDR` or `bc7f` behavior, check `rust/` and `csharp/` parity (`rust/PORT_SYNC.json`, C# `PortSyncTests.cs`).
 4. **Fail-Closed Sanitizers & Assertions:** Treat every ASan, UBSan, LSan, TSan, and Valgrind finding as a blocking error (`-DBASISU_SAN=ON`, `-fno-sanitize-recover=all`). Debug builds (`BASISU_DEBUG_CHECKS`) must pass with zero asserts; malformed input files must return clean errors without crashing.
+5. **Never Weaken a Test to Make a Patch Pass:** Do not relax tolerances, skip checks, or silently update golden hashes to get green tests. Any intentional change to golden hashes, tolerances, or regression baselines requires an explicit explanation and supporting evidence.
+6. **Verify You Are Testing the Binary You Built:** Because `CMakeLists.txt` writes executables into shared `./bin/` by default (and system packages may install `basisu` on `PATH`), invoke freshly built binaries by explicit path and isolate output directories (`-DCMAKE_RUNTIME_OUTPUT_DIRECTORY=<build_dir>/bin`) across compilers, architectures, and sanitizer builds.
+7. **Measure Performance & Codec Changes Against Baseline:** Performance or codec PRs must report before/after throughput, compressed size, and quality against the unchanged baseline using identical inputs and settings — for codec changes, PSNR alone is not enough.
 
 ---
 
