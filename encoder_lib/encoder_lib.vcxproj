@@ -136,6 +136,7 @@
     <ClInclude Include="..\encoder\basisu_comp.h" />
     <ClInclude Include="..\encoder\basisu_enc.h" />
     <ClInclude Include="..\encoder\basisu_etc.h" />
+    <ClInclude Include="..\encoder\basisu_etc1s_neon.h" />
     <ClInclude Include="..\encoder\basisu_frontend.h" />
     <ClInclude Include="..\encoder\basisu_gpu_texture.h" />
     <ClInclude Include="..\encoder\basisu_kernels_declares.h" />

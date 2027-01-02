@@ -866,6 +866,7 @@ set(ENCODER_LIB_SRC_LIST
     encoder/basisu_comp.h
     encoder/basisu_enc.h
     encoder/basisu_etc.h
+    encoder/basisu_etc1s_neon.h
     encoder/basisu_frontend.h
     encoder/basisu_gpu_texture.h
     encoder/basisu_kernels_declares.h

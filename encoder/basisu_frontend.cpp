@@ -27,6 +27,7 @@
 
 #include "../transcoder/basisu.h"
 #include "basisu_frontend.h"
+#include "basisu_etc1s_neon.h"
 #include "basisu_opencl.h"
 #include <unordered_set>
 #include <unordered_map>
@@ -1795,6 +1796,10 @@ namespace basisu
 
 						const color_rgba* pSubblock_pixels = get_source_pixel_block(block_index).get_ptr();
 						const uint32_t num_subblock_pixels = 16;
+#if BASISU_ETC1S_NEON
+						const etc1s_neon::block16 neon_pixels(pSubblock_pixels);
+						const bool use_neon = g_use_simd_if_available && m_params.m_perceptual;
+#endif
 
 						uint64_t best_cluster_err = INT64_MAX;
 						uint32_t best_cluster_index = 0;
@@ -1822,6 +1827,16 @@ namespace basisu
 								total_err = INT64_MAX;
 								goto skip_cluster;
 							}
+
+#if BASISU_ETC1S_NEON
+							if (use_neon)
+							{
+								const color_rgba scaled_base_color((cluster_etc_base_color.r << 3) | (cluster_etc_base_color.r >> 2), (cluster_etc_base_color.g << 3) | (cluster_etc_base_color.g >> 2),
+									(cluster_etc_base_color.b << 3) | (cluster_etc_base_color.b >> 2), 255);
+								total_err = neon_pixels.error(scaled_base_color, cluster_etc_inten, best_cluster_err);
+								goto skip_cluster;
+							}
+#endif
 
 							etc_block::get_block_colors5(subblock_colors, cluster_etc_base_color, cluster_etc_inten);
 
