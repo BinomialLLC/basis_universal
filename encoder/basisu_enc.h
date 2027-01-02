@@ -5062,7 +5062,9 @@ namespace basisu
 		return (basist::half_float)h;
 	}
 
+#if BASISD_SUPPORT_XUASTC_ARITH
 	bool arith_test();
+#endif
 
 	void set_image_alpha(image& img, uint32_t a);
 

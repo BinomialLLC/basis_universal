@@ -12562,7 +12562,8 @@ static bool xuastc_ldr_self_validate(
 			first_block_row, num_block_rows,
 			stripe_index, num_stripes,
 			stripe_flags) :
-		whole_level ?
+		// The reference writer self-checks before an external packer can wrap its bytes.
+		(whole_level && (pComp_data[0] != basist::astc_ldr_t::XUASTC_LDR_CUSTOM_SYNTAX)) ?
 		basist::astc_ldr_t::xuastc_ldr_decompress_image(
 			pComp_data, comp_data_size,
 			dec_block_width, dec_block_height, dec_width, dec_height, dec_has_alpha, dec_srgb,
@@ -14116,24 +14117,25 @@ static bool xuastc_ldr_code_zstd_rows(const xuastc_ldr_level_ctx& ctx, uint32_t 
 // (zstd_level, see xuastc_ldr_full_zstd_level(); empty if the stream is empty), except the sign bits, which are stored raw.
 // tuned_zstd: astc_ldr_encode_config::m_tuned_zstd (see zstd_compress()). job_pool, parallel_frames, debug_output: see xuastc_ldr_zstd_compress_streams().
 // pSection_sizes (optional): receives the 20 sections' stored sizes, in blob order.
+// uncompressed: use the same section table but store all streams verbatim, tagged as a custom slice.
 static bool xuastc_ldr_assemble_legacy_zstd_blob(const xuastc_ldr_coded_rows& coded, uint32_t zstd_level, bool tuned_zstd,
-	job_pool& job_pool, bool parallel_frames, bool debug_output, uint8_vec& blob, uint64_t* pSection_sizes = nullptr)
+	job_pool& job_pool, bool parallel_frames, bool debug_output, uint8_vec& blob, uint64_t* pSection_sizes, bool uncompressed)
 {
 	// The sections after raw_bits, in order: every stream Zstd compressed, except the sign bits (raw).
 	uint8_vec comp_side[cXUASTC_LDR_FULL_ZSTD_NUM_SIDE_STREAMS];
 	const uint32_t zstd_mask = ((1u << cXUASTC_LDR_FULL_ZSTD_NUM_SIDE_STREAMS) - 1u) & ~(1u << cXUASTC_LDR_FULL_ZSTD_SIDE_SIGN);
-	if (!xuastc_ldr_zstd_compress_streams(cXUASTC_LDR_FULL_ZSTD_NUM_SIDE_STREAMS, coded.m_side, comp_side, zstd_mask, zstd_level, tuned_zstd,
+	if (!uncompressed && !xuastc_ldr_zstd_compress_streams(cXUASTC_LDR_FULL_ZSTD_NUM_SIDE_STREAMS, coded.m_side, comp_side, zstd_mask, zstd_level, tuned_zstd,
 		job_pool, parallel_frames, debug_output))
 		return false;
 
 	const uint8_vec* pSections[cXUASTC_LDR_FULL_ZSTD_NUM_SIDE_STREAMS];
 	for (uint32_t i = 0; i < cXUASTC_LDR_FULL_ZSTD_NUM_SIDE_STREAMS; i++)
-		pSections[i] = (i == cXUASTC_LDR_FULL_ZSTD_SIDE_SIGN) ? &coded.m_side[i] : &comp_side[i];
+		pSections[i] = (uncompressed || (i == cXUASTC_LDR_FULL_ZSTD_SIDE_SIGN)) ? &coded.m_side[i] : &comp_side[i];
 
 	basist::astc_ldr_t::xuastc_ldr_full_zstd_header hdr;
 	clear_obj(hdr);
 
-	hdr.m_flags = (uint8_t)basist::astc_ldr_t::xuastc_ldr_syntax::cFullZStd;
+	hdr.m_flags = uncompressed ? basist::astc_ldr_t::XUASTC_LDR_CUSTOM_SYNTAX : (uint8_t)basist::astc_ldr_t::xuastc_ldr_syntax::cFullZStd;
 
 	hdr.m_raw_bits_len = (uint32_t)coded.m_primary.size();
 	hdr.m_mode_bytes_len = (uint32_t)pSections[cXUASTC_LDR_FULL_ZSTD_SIDE_MODE]->size();
@@ -14538,7 +14540,8 @@ static bool compress_image_full_zstd(
 			raw_sizes[1 + i] = coded.m_side[i].size();
 
 		if (!xuastc_ldr_assemble_legacy_zstd_blob(coded, xuastc_ldr_full_zstd_level(global_cfg), global_cfg.m_tuned_zstd,
-			job_pool, global_cfg.m_parallel_stripes, global_cfg.m_debug_output, comp_data, stored_sizes))
+			job_pool, global_cfg.m_parallel_stripes, global_cfg.m_debug_output, comp_data, stored_sizes,
+			BASISD_SUPPORT_XUASTC_PACK_NONE && global_cfg.m_compressed_syntax == basist::astc_ldr_t::xuastc_ldr_syntax::cCustom))
 			return false;
 	}
 	else if (!xuastc_ldr_code_striped_zstd_level(ctx, num_stripes, stripe_rows, comp_data, raw_sizes, stored_sizes, job_pool))
@@ -16557,9 +16560,11 @@ enum xuastc_ldr_hybrid_side_stream
 };
 static_assert(cXUASTC_LDR_HYBRID_NUM_SIDE_STREAMS == basist::astc_ldr_t::XUASTC_LDR_HYBRID_NUM_SIDE_SECTIONS, "one container side section per hybrid side stream");
 
+#if BASISD_SUPPORT_XUASTC_ARITH
 // The Zstd level of every hybrid side section (legacy blob or striped container), with ZSTD_c_minMatch XUASTC_LDR_TUNED_ZSTD_MIN_MATCH if
 // astc_ldr_encode_config::m_tuned_zstd.
 const uint32_t XUASTC_LDR_HYBRID_ZSTD_LEVEL = 9;
+#endif
 
 static_assert(cXUASTC_LDR_HYBRID_NUM_SIDE_STREAMS <= XUASTC_LDR_MAX_CODED_SIDE_STREAMS, "xuastc_ldr_coded_rows must hold the hybrid side streams");
 
@@ -16572,6 +16577,7 @@ static_assert(cXUASTC_LDR_HYBRID_NUM_SIDE_STREAMS <= XUASTC_LDR_MAX_CODED_SIDE_S
 // Plain ASTC LDR output (astc_ldr_encode_config::m_plain_astc_output) and its LZ-RDO stage
 #include "basisu_astc_ldr_lzrdo.inl"
 
+#if BASISD_SUPPORT_XUASTC_ARITH
 // The arith models (and partition hashes) of one xuastc_ldr_code_block_rows() call, in one heap block (see there). Every model is default constructed
 // (arith_bit_model: reset, arith_data_model: empty); xuastc_ldr_code_block_rows() init()s the data models (and primes them, for a primed container).
 struct xuastc_ldr_row_models
@@ -18216,6 +18222,8 @@ static bool xuastc_ldr_assemble_legacy_blob(const xuastc_ldr_coded_rows& coded, 
 #endif
 }
 
+#endif // BASISD_SUPPORT_XUASTC_ARITH
+
 // Stripe count heuristic thresholds (encoder only, not part of the format).
 // Every extra stripe restarts the arith models (re-learning) and cuts the references at its seam. Measured (arith, default settings, Q30/Q80,
 // 4x4-12x12, photos up to 3840x2160): an extra stripe costs ~300 blocks' worth of bytes (median; p90 ~700), nearly independent of the level size.
@@ -18233,12 +18241,14 @@ const uint32_t XUASTC_LDR_MIN_STRIPE_ROWS = 16; // must be >= 8 (comfortably abo
 // threads them (they're transcoded serially), so stripes there would only cost size. It matches the transcoder's default BASISU_XUASTC_LDR_MIN_THREADED_TRANSCODE_BLOCKS (64), but deliberately doesn't use
 // that macro: applications may override it in their own builds, and the encoder's output must not depend on it.
 const uint32_t XUASTC_LDR_MIN_STRIPED_LEVEL_BLOCKS = 64;
+#if BASISD_SUPPORT_XUASTC_ARITH
 // With model priming, unsplit levels with fewer than this many blocks stay legacy (unprimed) blobs: there the prior doesn't pay for the 4-byte compact
 // container header. Measured on the mips of 13 images, 8 block sizes, no DCT/Q40/Q75 (3144 levels): 1-block levels +3.9 bytes (+19%) and 2-block levels
 // +2.4 bytes (+6%) with a primed compact container, consistently in every block size and DCT setting; 3-4 blocks -1%, 5-8 blocks -4.5%, 9+ blocks
 // -6..-12%. Old transcoders can still decode such levels. Independent of XUASTC_LDR_MIN_STRIPED_LEVEL_BLOCKS (64): levels with [3, 64] blocks are primed
 // 1-stripe containers, larger ones primed containers with 1 or more stripes (split levels always have > 64 blocks).
 const uint32_t XUASTC_LDR_MIN_PRIMED_LEVEL_BLOCKS = 3;
+#endif
 
 // Hybrid files follow the arith profile's rules: their hybrid levels are split and primed exactly like full arith levels (xuastc_ldr_calc_num_stripes(),
 // the same options, astc_ldr_encode_config::m_model_priming; the striped hybrid container, XUASTC_LDR_STRIPED_HYBRID_SYNTAX; a primed level that isn't split
@@ -18381,6 +18391,7 @@ static bool xuastc_ldr_write_striped_container(const basist::astc_ldr_t::xuastc_
 	return true;
 }
 
+#if BASISD_SUPPORT_XUASTC_ARITH
 // One stripe of a striped arith/hybrid level, as coded by xuastc_ldr_code_stripe() (compress_image() merges them in stripe order).
 struct xuastc_ldr_stripe_result
 {
@@ -18433,6 +18444,28 @@ static bool xuastc_ldr_code_stripe(const xuastc_ldr_level_ctx& ctx, uint32_t str
 	res.m_ok = true;
 	return true;
 }
+#endif // BASISD_SUPPORT_XUASTC_ARITH
+
+basist::astc_ldr_t::xuastc_ldr_syntax get_first_xuastc_syntax()
+{
+	using basist::astc_ldr_t::xuastc_ldr_syntax;
+	return BASISD_SUPPORT_XUASTC_ARITH ? xuastc_ldr_syntax::cFullArith : xuastc_ldr_syntax::cFullZStd;
+}
+
+bool pack_xuastc_mip(basist::astc_ldr_t::xuastc_ldr_syntax requested, const xuastc_mip_writer& write_mip, uint8_vec& slice)
+{
+	return write_mip(requested, slice);
+}
+
+bool pack_uncompressed_mip(basist::astc_ldr_t::xuastc_ldr_syntax, const xuastc_mip_writer& write_mip, uint8_vec& slice)
+{
+	return write_mip(basist::astc_ldr_t::xuastc_ldr_syntax::cCustom, slice);
+}
+
+static bool pack_xuastc_blocks(
+	const image& orig_img, uint8_vec& comp_data, vector2D<astc_helpers::log_astc_block>& coded_blocks,
+	const astc_ldr_encode_config& global_cfg, job_pool& job_pool,
+	ldr_astc_block_encode_image_high_level_config& enc_cfg, const ldr_astc_block_encode_image_output& enc_out);
 
 bool compress_image(
 	const image& actual_orig_img, uint8_vec& comp_data, vector2D<astc_helpers::log_astc_block>& coded_blocks,
@@ -18483,9 +18516,6 @@ bool compress_image(
 
 	const uint32_t block_width = global_cfg.m_astc_block_width;
 	const uint32_t block_height = global_cfg.m_astc_block_height;
-	const uint32_t total_block_pixels = block_width * block_height;
-
-	const uint32_t total_pixels = width * height;
 	const uint32_t num_blocks_x = (width + block_width - 1) / block_width;
 	const uint32_t num_blocks_y = (height + block_height - 1) / block_height;
 	const uint32_t total_blocks = num_blocks_x * num_blocks_y;
@@ -18785,20 +18815,61 @@ bool compress_image(
 			pFull_blocks, pFull_extras);
 	}
 
-	basist::astc_ldr_t::xuastc_ldr_syntax syntax = global_cfg.m_compressed_syntax;
-	
-	if (syntax >= basist::astc_ldr_t::xuastc_ldr_syntax::cTotal)
+	using namespace basist::astc_ldr_t;
+	if (!global_cfg.m_pack || !is_xuastc_pack_syntax(global_cfg.m_compressed_syntax))
+		return false;
+
+	// Each writer call consumes this slice's fitted blocks. A packer may wrap the resulting native slice.
+	bool written = false;
+	auto write_mip = [&](xuastc_ldr_syntax syntax, uint8_vec& slice)
 	{
-		assert(0);
+		if (written || !is_xuastc_pack_syntax(syntax))
+			return false;
+		global_cfg.m_compressed_syntax = syntax;
+		slice.resize(0);
+		written = pack_xuastc_blocks(orig_img, slice, coded_blocks, global_cfg, job_pool, enc_cfg, enc_out);
+		return written;
+	};
+	if (!global_cfg.m_pack(global_cfg.m_compressed_syntax, std::ref(write_mip), comp_data) || !written ||
+		comp_data.empty() || (comp_data.size() > UINT32_MAX) ||
+		((comp_data[0] > XUASTC_LDR_STRIPED_ZSTD_SYNTAX) && (comp_data[0] != XUASTC_LDR_CUSTOM_SYNTAX)))
+	{
+		comp_data.resize(0);
 		return false;
 	}
+	return true;
+}
 
+static bool pack_xuastc_blocks(
+	const image& orig_img, uint8_vec& comp_data, vector2D<astc_helpers::log_astc_block>& coded_blocks,
+	const astc_ldr_encode_config& global_cfg, job_pool& job_pool,
+	ldr_astc_block_encode_image_high_level_config& enc_cfg, const ldr_astc_block_encode_image_output& enc_out)
+{
+	using basist::astc_ldr_t::xuastc_ldr_syntax;
+	xuastc_ldr_syntax syntax = global_cfg.m_compressed_syntax;
+	const uint32_t num_blocks_x = enc_out.m_image_block_info.get_width(), num_blocks_y = enc_out.m_image_block_info.get_height();
+	const uint32_t block_height = enc_cfg.m_block_height;
+
+	if (syntax == xuastc_ldr_syntax::cCustom)
+	{
+#if BASISD_SUPPORT_XUASTC_PACK_NONE
+		// One unstriped stream table per slice, including the smallest mip levels.
+		return compress_image_full_zstd(orig_img, comp_data, coded_blocks, global_cfg, job_pool, enc_cfg, enc_out, 1, nullptr);
+#else
+		fmt_error_printf("Uncompressed XUASTC packing requires BASISU_XUASTC_PACK_NONE\n");
+		return false;
+#endif
+	}
+
+#if BASISD_SUPPORT_XUASTC_ARITH
+	const uint32_t total_blocks = num_blocks_x * num_blocks_y;
 	// Switch to full adaptive arithmetic coding on the smallest mipmaps to avoid ZStd overhead.
 	const uint32_t DISABLE_FASTER_FORMAT_TOTAL_BLOCKS_THRESH = 64;
 	// The stripe/priming rules below rely on these small auto-switched full arith levels never being split.
 	static_assert(DISABLE_FASTER_FORMAT_TOTAL_BLOCKS_THRESH <= XUASTC_LDR_MIN_STRIPED_LEVEL_BLOCKS, "small auto-switched full arith levels must never be split");
 	if (total_blocks <= DISABLE_FASTER_FORMAT_TOTAL_BLOCKS_THRESH)
 		syntax = basist::astc_ldr_t::xuastc_ldr_syntax::cFullArith;
+#endif
 
 	if (syntax == basist::astc_ldr_t::xuastc_ldr_syntax::cFullZStd)
 	{
@@ -18821,6 +18892,15 @@ bool compress_image(
 #endif
 	}
 
+#if !BASISD_SUPPORT_XUASTC_ARITH
+	fmt_error_printf("XUASTC arithmetic packing requires BASISU_XUASTC_PACK_ARITHMETIC\n");
+	return false;
+#else
+	const uint32_t width = orig_img.get_width(), height = orig_img.get_height();
+	const uint32_t block_width = enc_cfg.m_block_width;
+	const uint32_t total_block_pixels = block_width * block_height, total_pixels = width * height;
+	const bool has_alpha = orig_img.has_alpha();
+	const int int_q = (int)(enc_cfg.m_base_q * 2.0f);
 	const bool use_faster_format = (syntax == basist::astc_ldr_t::xuastc_ldr_syntax::cHybridArithZStd);
 
 #if !BASISD_SUPPORT_KTX2_ZSTD
@@ -19177,6 +19257,7 @@ bool compress_image(
 	}
 		
 	return true;
+#endif // BASISD_SUPPORT_XUASTC_ARITH
 }
 
 // Name-based access to xuastc_ldr_rdo_tuning (always present: basis_compressor_params and the WASM encoder use it even when LRDO isn't compiled in).

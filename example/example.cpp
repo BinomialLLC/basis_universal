@@ -1401,7 +1401,7 @@ static void choose_artificial_settings(test_rand& rnd, const artificial_format_f
     case codec_class::cXUASTC_LDR:
     {
         // XUASTC LDR 4x4-12x12: random profile (full arith, hybrid, full ZStd)
-        const uint32_t xuastc_ldr_syntax = rnd.irand(0, (uint32_t)basist::astc_ldr_t::xuastc_ldr_syntax::cTotal - 1);
+        const uint32_t xuastc_ldr_syntax = rnd.irand((uint32_t)astc_ldr::get_first_xuastc_syntax(), (uint32_t)basist::astc_ldr_t::xuastc_ldr_syntax::cFullZStd);
         flags |= (xuastc_ldr_syntax << cFlagXUASTCLDRSyntaxShift);
 
         // Random effort level
@@ -2540,6 +2540,62 @@ static bool test_compress_xuastc_ldr_6x6()
     return true;
 }
 
+// Wrap a mip from an available built-in packer in a custom payload.
+static bool test_xuastc_custom_pack()
+{
+    using syntax = basist::astc_ldr_t::xuastc_ldr_syntax;
+    static const syntax inner = astc_ldr::get_first_xuastc_syntax();
+    static_assert((int)syntax::cCustom == 3 && (int)syntax::cTotal == 4, "XUASTC profile IDs");
+    static_assert(std::is_trivially_copyable<param<float>>::value && std::is_trivially_copyable<param<uint32_t>>::value,
+        "Ordinary floating-point and unsigned parameters must remain trivially copyable");
+
+    job_pool jobs(1);
+    basis_compressor_params params;
+    params.set_format_mode_and_quality_effort(basist::basis_tex_format::cXUASTC_LDR_4x4, 100, 1);
+    params.m_pJob_pool = &jobs;
+    params.m_status_output = false;
+    param<int>& profile = params.m_xuastc_ldr_syntax;
+    profile = param<int>(0, 0, (int)syntax::cFullZStd);
+    profile = (int)syntax::cCustom;
+    params.m_xuastc_pack = [](syntax requested, const astc_ldr::xuastc_mip_writer& write_mip, uint8_vec& output)
+    {
+        uint8_vec native;
+        if (requested != syntax::cCustom || !write_mip(inner, native))
+            return false;
+        output.push_back(basist::astc_ldr_t::XUASTC_LDR_CUSTOM_SYNTAX);
+        return output.try_append(native);
+    };
+
+    // Each 4x4 block has an exactly representable color.
+    image src(8, 4);
+    for (uint32_t y = 0; y < src.get_height(); ++y)
+        for (uint32_t x = 0; x < src.get_width(); ++x)
+            src(x, y) = (x < 4) ? color_rgba(255, 0, 0, 255) : color_rgba(0, 0, 255, 255);
+    params.m_source_images.push_back(src);
+
+    basis_compressor compressor;
+    if (!compressor.init(params) || compressor.process() != basis_compressor::cECSuccess)
+        return false;
+    const uint8_vec& file = compressor.get_output_basis_file();
+    basist::basisu_transcoder transcoder;
+    basist::basisu_image_level_info level;
+    if (!transcoder.start_transcoding(file.data(), file.size_u32()) ||
+        !transcoder.get_image_level_info(file.data(), file.size_u32(), level, 0, 0) ||
+        level.m_rgb_file_ofs >= file.size() || file[level.m_rgb_file_ofs] != basist::astc_ldr_t::XUASTC_LDR_CUSTOM_SYNTAX)
+        return false;
+
+    image decoded(src.get_width(), src.get_height());
+    basist::astc_ldr_t::set_xuastc_custom_unpacker([](const uint8_t* data, size_t size, uint8_vec& native)
+    {
+        return size > 1 && data[0] == basist::astc_ldr_t::XUASTC_LDR_CUSTOM_SYNTAX && data[1] == (uint8_t)inner &&
+            native.try_append(data + 1, size - 1);
+    });
+    const bool ok = transcoder.transcode_image_level(file.data(), file.size_u32(), 0, 0,
+        decoded.get_ptr(), decoded.get_total_pixels(), basist::transcoder_texture_format::cTFRGBA32);
+    basist::astc_ldr_t::set_xuastc_custom_unpacker(nullptr);
+    return ok && decoded.get_pixels() == src.get_pixels();
+}
+
 static bool test_compress_xubc7()
 {
     printf("test_compress_xubc7:\n");
@@ -3003,6 +3059,14 @@ static bool parse_uint32(const char* pStr, uint32_t& val)
 int main(int arg_c, char* arg_v[])
 {
     basisu_print_debug_build_banner(); // first line of Debug builds: "DEBUG build (assertions enabled)" (encoder/basisu_debug_build.h)
+
+#if USE_ENCODER
+    if ((arg_c == 2) && (strcmp(arg_v[1], "--test-xuastc-custom-pack") == 0))
+    {
+        basisu_encoder_init(USE_OPENCL, false);
+        return test_xuastc_custom_pack() ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+#endif
 
     // Command line options. With none, everything runs as before.
     bool artificial_only = false;

@@ -39,6 +39,8 @@ option(BASISU_INSTALL "Generate install rules for CLI tools" ${_basisu_is_top_le
 option(BASISU_WASM_THREADING "Enable WASI threading support" OFF)
 option(BASISU_BUILD_PYTHON "Build native Python module via pybind11" OFF)
 option(BASISU_DISABLE_ANDROID_ASTC_DECOMP "Disable Android ASTC decompressor" OFF)
+option(BASISU_XUASTC_PACK_ARITHMETIC "Support XUASTC arithmetic and hybrid mip packing and unpacking" ON)
+option(BASISU_XUASTC_PACK_NONE "Support uncompressed XUASTC mip packing and unpacking" OFF)
 option(BASISU_SUPPORT_XUASTC_LDR_LRDO "Enable the XUASTC LDR lossy RDO supercompressor (the XUASTC RDO level) in the encoder" TRUE)
 option(BASISU_SUPPORT_WEBP "Support .WEBP source images (Wuffs WEBP/VP8 modules, ~80 KB)" TRUE)
 option(BASISU_SUPPORT_FPNG "Use fpng2 as the default fast PNG writer (falls back to miniz when OFF)" ON)
@@ -1082,6 +1084,15 @@ target_compile_features(basisu_encoder PUBLIC cxx_std_17)
 # The library's own compile definitions (on top of the global flags). basisu_api_test compiles its own copy of the transcoder with
 # exactly these (linked against basisu_encoder_core), so keep them in this one list.
 set(BASISU_LIB_DEFS BASISD_SUPPORT_KTX2_ZSTD=1)
+# The standalone tools also build their own copies of the transcoder.
+if (NOT BASISU_XUASTC_PACK_ARITHMETIC)
+    add_compile_definitions(BASISD_SUPPORT_XUASTC_ARITH=0)
+    target_compile_definitions(basisu_encoder_deps INTERFACE BASISD_SUPPORT_XUASTC_ARITH=0)
+endif()
+if (BASISU_XUASTC_PACK_NONE)
+    add_compile_definitions(BASISD_SUPPORT_XUASTC_PACK_NONE=1)
+    target_compile_definitions(basisu_encoder_deps INTERFACE BASISD_SUPPORT_XUASTC_PACK_NONE=1)
+endif()
 if (BASISU_ASTCG_SELF_TESTS)
     list(APPEND BASISU_LIB_DEFS BASISU_ASTCG_ENABLE_SELF_TESTS=1)
     target_compile_definitions(basisu_encoder_deps INTERFACE BASISU_ASTCG_ENABLE_SELF_TESTS=1)
@@ -1813,6 +1824,11 @@ if (_basisu_is_top_level AND NOT BASISU_BUILD_WASM AND NOT EMSCRIPTEN AND NOT CM
     enable_testing()
     add_test(NAME basisu_version
         COMMAND $<TARGET_FILE:basisu> -version)
+
+    if (BASISU_EXAMPLES)
+        add_test(NAME basisu_xuastc_custom_pack
+            COMMAND $<TARGET_FILE:example> --test-xuastc-custom-pack)
+    endif()
 
     # -test_determinism requires strict IEEE-754 little-endian SHA-256 bit-exactness (skip on 32-bit x87 or big-endian).
     set(_basisu_is_x87_32 FALSE)

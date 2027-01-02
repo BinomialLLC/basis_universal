@@ -93,6 +93,7 @@ typedef uint32_t wasm_bool_t;
 #define BU_COMP_FLAGS_XUASTC_LDR_FULL_ARITH  	(0u)
 #define BU_COMP_FLAGS_XUASTC_LDR_HYBRID       	(1u << 23)
 #define BU_COMP_FLAGS_XUASTC_LDR_FULL_ZSTD    	(2u << 23)
+#define BU_COMP_FLAGS_XUASTC_LDR_CUSTOM         (3u << 23)
 #define BU_COMP_FLAGS_XUASTC_LDR_SYNTAX_SHIFT  	(23u)
 #define BU_COMP_FLAGS_XUASTC_LDR_SYNTAX_MASK   	(3u)
 

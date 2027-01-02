@@ -3,6 +3,8 @@ project(basisu_encoder_js)
 
 # The encoder always includes Zstd (encoder/basisu_enc.h: #error if BASISD_SUPPORT_KTX2_ZSTD is 0): it has no Zstd option.
 # Only the transcoder can be built without Zstd (webgl/transcoder: -DKTX2_ZSTANDARD=OFF).
+option(BASISU_XUASTC_PACK_ARITHMETIC "Support XUASTC arithmetic and hybrid mip packing and unpacking" ON)
+option(BASISU_XUASTC_PACK_NONE "Support uncompressed XUASTC mip packing and unpacking" OFF)
 option(BASISU_SUPPORT_XUASTC_LDR_LRDO "Enable the XUASTC LDR lossy RDO supercompressor (the XUASTC RDO level)" TRUE)
 # The JS wrappers don't load .WEBP, so the Wuffs WEBP/VP8 modules (~80 KB) are left out by default.
 option(BASISU_SUPPORT_WEBP "Compile the encoder library's .WEBP loading (Wuffs WEBP/VP8 modules)" FALSE)
@@ -182,6 +184,8 @@ if(EMSCRIPTEN)
     BASISD_SUPPORT_ETC2_EAC_RG11=1
     BASISU_SUPPORT_ENCODING=1
     BASISD_SUPPORT_XUASTC=1
+    BASISD_SUPPORT_XUASTC_ARITH=$<BOOL:${BASISU_XUASTC_PACK_ARITHMETIC}>
+    BASISD_SUPPORT_XUASTC_PACK_NONE=$<BOOL:${BASISU_XUASTC_PACK_NONE}>
     BASISU_SUPPORT_AVX2=0
     BASISU_SUPPORT_NEON=0
     BASISU_SUPPORT_FPNG=0

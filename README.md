@@ -161,6 +161,22 @@ cd bin
 
 *Standalone transcoder note:* When compiling `transcoder/basisu_transcoder.cpp` directly, use `-O2 -DNDEBUG -std=c++17 -fno-strict-aliasing -ffp-contract=off` (plus `-msse4.1` on GCC/Clang x86/x64 for SSE 4.1; see [`BUILDING.md`](BUILDING.md) for ARM64/MSVC/Wuffs flags), never enable `-ffast-math` / `/fp:fast`, compile `zstd/zstddeclib.c` as C (unless building with `-DBASISD_SUPPORT_KTX2_ZSTD=0`), and call `basist::basisu_transcoder_init(true)` at startup.
 
+### Custom XUASTC mip packing
+
+The C++ encoder calls `basis_compressor_params::m_xuastc_pack` once per 2D slice at each mip level after fitting the blocks. A packer calls `write_mip` once to emit a native slice and can wrap it in an application-specific payload beginning with `basist::astc_ldr_t::XUASTC_LDR_CUSTOM_SYNTAX`. Register the matching reader with `basist::astc_ldr_t::set_xuastc_custom_unpacker` before decoding. See [the round-trip example](example/example.cpp).
+
+To store the streams verbatim for compression by an asset archive, enable `-DBASISU_XUASTC_PACK_NONE=ON` on both sides (default OFF) and select the reference packer.
+
+```cpp
+basisu::basis_compressor_params params;
+params.set_format_mode_and_quality_effort(basist::basis_tex_format::cXUASTC_LDR_4x4, 100, 1);
+params.m_xuastc_pack = basisu::astc_ldr::pack_uncompressed_mip;
+```
+
+Profile ID `cCustom = 3` fits the existing two-bit encoder option. The custom slice starts with byte `7`. Bytes `3`–`5` keep their striped meanings. Stock readers cannot decode custom slices. The reference layout uses one unstriped stream table, including for small mips.
+
+`-DBASISU_XUASTC_PACK_ARITHMETIC=OFF` omits arithmetic and hybrid coding (default ON). Full Zstd then uses Zstd even on small mips. The encoder still requires Zstd. A standalone transcoder can omit both entropy coders with `BASISD_SUPPORT_XUASTC_ARITH=0`, `BASISD_SUPPORT_KTX2_ZSTD=0` and `BASISD_SUPPORT_XUASTC_PACK_NONE=1`. Set `BASISD_SUPPORT_UASTC=0` to also omit UASTC LDR and HDR decoding.
+
 ### Rust (`rust/`, Rust 1.87+)
 
 ```sh

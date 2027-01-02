@@ -2628,14 +2628,28 @@ namespace basist
 		const uint32_t XUASTC_LDR_MODE_BYTE_TM_HASH_HIT_FLAG = 1 << 6;
 		const uint32_t XUASTC_LDR_MODE_BYTE_USE_DCT = 1 << 7;
 
+		// Profile IDs are not necessarily syntax bytes: 3, 4 and 5 already identify striped levels.
+		const uint8_t XUASTC_LDR_CUSTOM_SYNTAX = 7;
+
 		enum class xuastc_ldr_syntax
 		{
 			cFullArith = 0,
 			cHybridArithZStd = 1,
 			cFullZStd = 2,
+			cCustom = 3, // A custom payload, including the optional uncompressed reference layout.
 
 			cTotal
 		};
+
+		inline bool is_xuastc_pack_syntax(xuastc_ldr_syntax syntax)
+		{
+			return (uint32_t)syntax < (uint32_t)xuastc_ldr_syntax::cTotal;
+		}
+
+		// Called once for a whole XUASTC_LDR_CUSTOM_SYNTAX slice, before stripe dispatch. Return a complete mip in a native syntax or the uncompressed
+		// reference layout. An empty output leaves the input for the reference reader.
+		typedef bool (*xuastc_custom_unpack_func)(const uint8_t* pSlice, size_t size, basisu::uint8_vec& unpacked);
+		void set_xuastc_custom_unpacker(xuastc_custom_unpack_func unpacker);
 
 		void create_encoder_trial_modes_table(uint32_t block_width, uint32_t block_height,
 			basisu::vector<trial_mode>& encoder_trial_modes, grouped_trial_modes& grouped_encoder_trial_modes,

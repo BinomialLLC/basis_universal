@@ -311,9 +311,9 @@ namespace basisu
 	};
 
 	template<typename T>
-	struct param
+	struct bounded_param
 	{
-		param(T def, T min_v, T max_v) :
+		bounded_param(T def, T min_v, T max_v) :
 			m_value(def),
 			m_def(def),
 			m_min(min_v),
@@ -356,6 +356,52 @@ namespace basisu
 		T m_min;
 		T m_max;
 		bool m_changed;
+	};
+
+	template<typename T>
+	struct param : bounded_param<T>
+	{
+		using bounded_param<T>::bounded_param;
+		using bounded_param<T>::operator=;
+	};
+
+	// An XUASTC syntax can be assigned through a param<int>&. Keep its requested ID until validation.
+	template<>
+	struct param<int> : bounded_param<int>
+	{
+		using bounded_param<int>::bounded_param;
+		param(const param& other) noexcept : bounded_param<int>(other) {}
+
+		param& operator=(const param& other) noexcept
+		{
+			if (m_clamp_on_assign == other.m_clamp_on_assign)
+				bounded_param<int>::operator=(other);
+			else
+				*this = other.m_value;
+			m_changed = other.m_changed;
+			return *this;
+		}
+
+		int operator=(int value)
+		{
+			if (m_clamp_on_assign)
+				return bounded_param<int>::operator=(value);
+			m_changed = true;
+			return m_value = value;
+		}
+
+	protected:
+		bool m_clamp_on_assign = true;
+	};
+
+	struct xuastc_ldr_syntax_param : param<int>
+	{
+		xuastc_ldr_syntax_param();
+		xuastc_ldr_syntax_param(const xuastc_ldr_syntax_param& other) noexcept : param<int>(other) { m_clamp_on_assign = false; }
+		xuastc_ldr_syntax_param& operator=(const xuastc_ldr_syntax_param&) = default;
+		static bool is_builtin_supported(int syntax);
+
+		using param<int>::operator=;
 	};
 
 	// True if fmt is a texture format the encoder can produce (and so a valid basis_compressor_params::set_format_mode() / basis_compress() mode).
@@ -447,7 +493,6 @@ namespace basisu
 			m_ldr_hdr_upconversion_nit_multiplier(0.0f, 0.0f, basist::MAX_HALF_FLOAT),
 			m_ldr_hdr_upconversion_black_bias(0.0f, 0.0f, 1.0f),
 			m_xuastc_ldr_effort_level(astc_ldr::EFFORT_LEVEL_DEF, astc_ldr::EFFORT_LEVEL_MIN, astc_ldr::EFFORT_LEVEL_MAX),
-			m_xuastc_ldr_syntax((int)basist::astc_ldr_t::xuastc_ldr_syntax::cFullZStd, (int)basist::astc_ldr_t::xuastc_ldr_syntax::cFullArith, (int)basist::astc_ldr_t::xuastc_ldr_syntax::cFullZStd),
 			m_xuastc_ldr_deblocking_mode((int)xuastc_ldr_deblocking_mode::cUseSCDAndFilteringOnlyLargestBlocks, (int)xuastc_ldr_deblocking_mode::cDisabled, (int)xuastc_ldr_deblocking_mode::cTotal - 1),
 			m_xuastc_ldr_num_deblocking_passes(256, 2, 256), // 256=automatic depending on XUASTC LDR effort level
 			m_xuastc_ldr_max_stripes(astc_ldr::DEFAULT_MAX_STRIPES, 0, 16),
@@ -581,6 +626,7 @@ namespace basisu
 			m_xuastc_ldr_force_disable_subsets.clear();
 			m_xuastc_ldr_force_disable_rgb_dual_plane.clear();
 			m_xuastc_ldr_syntax.clear();
+			m_xuastc_pack = astc_ldr::pack_xuastc_mip;
 
 			m_xuastc_ldr_debug_block_x.clear();
 			m_xuastc_ldr_debug_block_y.clear();
@@ -1124,8 +1170,11 @@ namespace basisu
 		// Disable RGB dual plane usage (still can use dual plane on alpha blocks), for faster transcoding to BC7 but lower quality.
 		bool_param<false> m_xuastc_ldr_force_disable_rgb_dual_plane; 
 
-		// Entropy coding syntax: Default is basist::astc_ldr_t::xuastc_ldr_syntax::cFullZStd (fastest transcoding but lower ratio).
-		param<int> m_xuastc_ldr_syntax; 
+		// Entropy coding syntax. Defaults to full Zstandard.
+		xuastc_ldr_syntax_param m_xuastc_ldr_syntax;
+
+		// Override the requested XUASTC profile's packing for each image slice.
+		astc_ldr::xuastc_pack_func m_xuastc_pack;
 
 		// ASTC/XUASTC/XUBC7 weights - these per-channel weights are also used when encoding .DDS files
 		// Each component channel weight must be >= 1 (no 0 weights allowed). 
@@ -1580,6 +1629,7 @@ namespace basisu
 		cFlagXUASTCLDRSyntaxFullArith	= 0 << 23,
 		cFlagXUASTCLDRSyntaxHybrid		= 1 << 23,
 		cFlagXUASTCLDRSyntaxFullZStd	= 2 << 23,
+		cFlagXUASTCLDRSyntaxCustom		= 3 << 23, // Uncompressed reference packer (BASISU_XUASTC_PACK_NONE)
 		
 		cFlagXUASTCLDRSyntaxShift		= 23,
 		cFlagXUASTCLDRSyntaxMask		= 3,

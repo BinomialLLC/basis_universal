@@ -437,23 +437,10 @@ namespace tc_fp_probe_detail
 	#define BASISD_SUPPORT_UASTC_HDR 1
 #endif
 
-// The codecs are layered: each later one reuses code from earlier ones (ETC1S, then UASTC LDR 4x4, then UASTC HDR
-// 4x4 / ASTC HDR 6x6 / UASTC HDR 6x6i, then XUASTC LDR / XUBC7). So disabling a codec requires disabling the later
-// ones too: UASTC=0 needs UASTC_HDR=0, which needs XUASTC=0.
-#if BASISD_SUPPORT_XUASTC
-	#if !BASISD_SUPPORT_UASTC_HDR
-		// XUASTC LDR shares tables and helpers with the UASTC HDR code (astc_6x6_hdr). To drop UASTC HDR, set BASISD_SUPPORT_XUASTC to 0 too.
-		#error BASISD_SUPPORT_UASTC_HDR must be 1 if BASISD_SUPPORT_XUASTC is 1
-	#endif
+// XUASTC needs the shared tables and block helpers, but can omit the UASTC decoders.
+#if BASISD_SUPPORT_UASTC_HDR && !BASISD_SUPPORT_UASTC
+	#error BASISD_SUPPORT_UASTC must be 1 if BASISD_SUPPORT_UASTC_HDR is 1
 #endif
-
-#if BASISD_SUPPORT_UASTC_HDR
-	#if !BASISD_SUPPORT_UASTC
-		// UASTC HDR's BC6H/ASTC code (and XUASTC LDR's EAC packing) use UASTC LDR 4x4 tables and helpers. To drop UASTC LDR, set BASISD_SUPPORT_UASTC_HDR (and BASISD_SUPPORT_XUASTC) to 0 too.
-		#error BASISD_SUPPORT_UASTC must be 1 if BASISD_SUPPORT_UASTC_HDR is 1
-	#endif
-#endif
-
 // Real-time ASTC HDR 4x4 block encoder (basisu_astc_hdr_4x4_rt_enc.h/.inl). Also requires BASISD_SUPPORT_UASTC_HDR.
 #ifndef BASISD_SUPPORT_ASTC_HDR_4X4_RT_ENC
 	#define BASISD_SUPPORT_ASTC_HDR_4X4_RT_ENC 1
@@ -506,7 +493,7 @@ namespace tc_fp_probe_detail
 	#endif
 #endif
 
-#if BASISD_SUPPORT_UASTC_HDR
+#if BASISD_SUPPORT_UASTC_HDR || BASISD_SUPPORT_XUASTC
 using namespace basist::astc_6x6_hdr;
 #endif
 
@@ -749,8 +736,8 @@ namespace basist
 		run_tasks(pJob_pool, num_bands, etc1s_chroma_filter_band_task<FILTER>, &task_data);
 	}
 
-#if BASISD_SUPPORT_XUASTC
-	// Used by arith encoder/decoder
+#if BASISD_SUPPORT_XUASTC && (BASISD_SUPPORT_XUASTC_ARITH || BASISD_SUPPORT_KTX2_ZSTD)
+	// Also used by the offline encoder for Zstd LRDO.
 	namespace arith_fastbits_f32
 	{
 		bool  g_initialized;
@@ -1758,7 +1745,7 @@ namespace basist
 	};
 #endif // BASISD_SUPPORT_DXT1
 
-#if BASISD_SUPPORT_DXT1 || BASISD_SUPPORT_UASTC
+#if BASISD_SUPPORT_DXT1 || BASISD_SUPPORT_UASTC || BASISD_SUPPORT_XUASTC
 	// First saw the idea for optimal BC1 single-color block encoding using lookup tables in ryg_dxt.
 	struct bc1_match_entry
 	{
@@ -2080,7 +2067,7 @@ namespace basist
 	}
 #endif
 
-#if BASISD_SUPPORT_UASTC || BASISD_SUPPORT_ETC2_EAC_A8 || BASISD_SUPPORT_ETC2_EAC_RG11
+#if BASISD_SUPPORT_UASTC || BASISD_SUPPORT_ETC2_EAC_A8 || BASISD_SUPPORT_ETC2_EAC_RG11 || BASISD_SUPPORT_XUASTC
 	static const int8_t g_eac_modifier_table[16][8] =
 	{
 		{ -3, -6, -9, -15, 2, 5, 8, 14 },
@@ -2724,9 +2711,9 @@ namespace basist
 	static void create_etc1_to_bc7_m5_alpha_conversion_table();
 #endif
 
-#if BASISD_SUPPORT_BC7_MODE5 && !BASISD_SUPPORT_UASTC
+#if BASISD_SUPPORT_BC7_MODE5 && !BASISD_SUPPORT_UASTC && !BASISD_SUPPORT_XUASTC
 	// ETC1S -> BC7 needs this BC7 weight table, which is normally defined with the UASTC LDR 4x4 tables (only compiled
-	// when BASISD_SUPPORT_UASTC is 1). Same values as there.
+	// when UASTC or XUASTC is enabled). Same values as there.
 	const uint32_t g_bc7_weights2[4] = { 0, 21, 43, 64 };
 #endif
 
@@ -2746,11 +2733,11 @@ namespace basist
 	static void transcoder_init_pvrtc2();
 #endif
 
-#if BASISD_SUPPORT_UASTC
+#if BASISD_SUPPORT_UASTC || BASISD_SUPPORT_XUASTC
 	void uastc_init();
 #endif
 
-#if BASISD_SUPPORT_UASTC_HDR	
+#if BASISD_SUPPORT_UASTC_HDR || BASISD_SUPPORT_XUASTC
 	namespace astc_6x6_hdr
 	{
 		static void init_quantize_tables();
@@ -3095,11 +3082,11 @@ namespace basist
          
 		BASISU_DEVEL_ERROR("basisu_transcoder::basisu_transcoder_init: Initializing (this is not an error)\n");      
 
-#if BASISD_SUPPORT_UASTC
+#if BASISD_SUPPORT_UASTC || BASISD_SUPPORT_XUASTC
 		uastc_init();
 #endif
 
-#if BASISD_SUPPORT_UASTC_HDR
+#if BASISD_SUPPORT_UASTC_HDR || BASISD_SUPPORT_XUASTC
 		// TODO: Examine this, optimize for startup time/mem utilization.
 		// XUASTC LDR decompressors need the rank tables
 		astc_helpers::init_tables();
@@ -3148,7 +3135,7 @@ namespace basist
 		exit(0);
 #endif
 
-#if BASISD_SUPPORT_DXT1 || BASISD_SUPPORT_UASTC
+#if BASISD_SUPPORT_DXT1 || BASISD_SUPPORT_UASTC || BASISD_SUPPORT_XUASTC
 		uint8_t bc1_expand5[32];
 		for (int i = 0; i < 32; i++)
 			bc1_expand5[i] = static_cast<uint8_t>((i << 3) | (i >> 2));
@@ -3245,8 +3232,9 @@ namespace basist
 		
 		astc_ldr_t::init_transcoding_tables();
 
-		// Used by arith encoder/decoder
+#if BASISD_SUPPORT_XUASTC_ARITH || BASISD_SUPPORT_KTX2_ZSTD
 		arith_fastbits_f32::init();
+#endif
 								
 		// Used by astc ldr transcoding
 		bc7f::init();
@@ -3998,7 +3986,7 @@ namespace basist
 
 	// PVRTC
 
-#if BASISD_SUPPORT_PVRTC1 || BASISD_SUPPORT_UASTC
+#if BASISD_SUPPORT_PVRTC1 || BASISD_SUPPORT_UASTC || BASISD_SUPPORT_XUASTC
 	static const  uint16_t g_pvrtc_swizzle_table[256] =
 	{
 		0x0000, 0x0001, 0x0004, 0x0005, 0x0010, 0x0011, 0x0014, 0x0015, 0x0040, 0x0041, 0x0044, 0x0045, 0x0050, 0x0051, 0x0054, 0x0055, 0x0100, 0x0101, 0x0104, 0x0105, 0x0110, 0x0111, 0x0114, 0x0115, 0x0140, 0x0141, 0x0144, 0x0145, 0x0150, 0x0151, 0x0154, 0x0155,
@@ -6095,7 +6083,7 @@ namespace basist
 	}
 #endif // BASISD_ETC1S_CHROMA_FILTER_ETC2
 
-#if BASISD_SUPPORT_ETC2_EAC_A8 || BASISD_SUPPORT_ETC2_EAC_RG11 || BASISD_SUPPORT_UASTC
+#if BASISD_SUPPORT_ETC2_EAC_A8 || BASISD_SUPPORT_ETC2_EAC_RG11 || BASISD_SUPPORT_UASTC || BASISD_SUPPORT_XUASTC
 	static const uint8_t g_etc2_eac_a8_sel4[6] = { 0x92, 0x49, 0x24, 0x92, 0x49, 0x24 };
 #endif
 
@@ -6735,7 +6723,7 @@ namespace basist
 
 #endif
 
-#if BASISD_SUPPORT_UASTC || BASISD_SUPPORT_ASTC
+#if BASISD_SUPPORT_UASTC || BASISD_SUPPORT_ASTC || BASISD_SUPPORT_XUASTC
 	// Table encodes 5 trits to 8 output bits. 3^5 entries.
 	// Inverse of the trit bit manipulation process in https://www.khronos.org/registry/DataFormat/specs/1.2/dataformat.1.2.html#astc-integer-sequence-encoding
 	static const uint8_t g_astc_trit_encode[243] = { 0, 1, 2, 4, 5, 6, 8, 9, 10, 16, 17, 18, 20, 21, 22, 24, 25, 26, 3, 7, 11, 19, 23, 27, 12, 13, 14, 32, 33, 34, 36, 37, 38, 40, 41, 42, 48, 49, 50, 52, 53, 54, 56, 57, 58, 35, 39,
@@ -18712,7 +18700,7 @@ namespace basist
 	// UASTC LDR 4x4
 	// ------------------------------------------------------------------------------------------------------ 
 
-#if BASISD_SUPPORT_UASTC
+#if BASISD_SUPPORT_UASTC || BASISD_SUPPORT_XUASTC
 	const astc_bc7_common_partition2_desc g_astc_bc7_common_partitions2[TOTAL_ASTC_BC7_COMMON_PARTITIONS2] =
 	{
 		{ 0, 28, false  }, { 1, 20, false }, { 2, 16, true }, { 3, 29, false },
@@ -26849,7 +26837,7 @@ namespace basist
 #endif
 	}
 
-#endif // #if BASISD_SUPPORT_UASTC
+#endif // BASISD_SUPPORT_UASTC || BASISD_SUPPORT_XUASTC
 
 // ------------------------------------------------------------------------------------------------------ 
 // KTX2
@@ -28206,9 +28194,9 @@ namespace basist
 			*pPrimed_models = (stripe_flags & astc_ldr_t::XUASTC_LDR_STRIPES_FLAG_PRIMED_MODELS) != 0;
 		if (pPriming_applies)
 		{
-			// Level byte 0 (image_len >= 1 as num_stripes != 0): every level but a legacy or striped full Zstd one (2 or 5).
+			// Only arithmetic and hybrid headers can report priming. A custom payload is opaque here.
 			const uint32_t syntax = m_pData[(size_t)image_ofs];
-			*pPriming_applies = (syntax != (uint32_t)astc_ldr_t::xuastc_ldr_syntax::cFullZStd) && (syntax != astc_ldr_t::XUASTC_LDR_STRIPED_ZSTD_SYNTAX);
+			*pPriming_applies = (syntax != astc_ldr_t::XUASTC_LDR_CUSTOM_SYNTAX) && (syntax != (uint32_t)astc_ldr_t::xuastc_ldr_syntax::cFullZStd) && (syntax != astc_ldr_t::XUASTC_LDR_STRIPED_ZSTD_SYNTAX);
 		}
 		if (pValid)
 			*pValid = true;
@@ -29490,7 +29478,7 @@ namespace basist
 
 	//-------------------------------
 
-#if BASISD_SUPPORT_UASTC_HDR
+#if BASISD_SUPPORT_UASTC_HDR || BASISD_SUPPORT_XUASTC
 	// This float->half conversion matches how "F32TO16" works on Intel GPU's.
 	basist::half_float float_to_half(float val)
 	{
@@ -33660,9 +33648,10 @@ namespace basist
 #include "basisu_astc_hdr_4x4_rt_enc.inl"
 #endif
 
-#endif // BASISD_SUPPORT_UASTC_HDR
+#endif // BASISD_SUPPORT_UASTC_HDR || BASISD_SUPPORT_XUASTC
 
 #if BASISD_SUPPORT_XUASTC
+#if BASISD_SUPPORT_XUASTC_ARITH
 namespace arith
 {
 	// XUASTC LDR model priming, prior set 0 (see xuastc_ldr_prior_models). The shapes, constants and strengths were fitted offline to the symbol statistics
@@ -34078,6 +34067,16 @@ namespace arith
 		return xuastc_ldr_prime_models_internal(models);
 	}
 } // namespace arith
+#else
+namespace arith
+{
+	// Model priming is unavailable in builds without the XUASTC arithmetic profiles.
+	bool xuastc_ldr_prime_models(const xuastc_ldr_prior_models&) { return false; }
+#if BASISU_XUASTC_LDR_PRIMING_SELF_CHECK
+	bool xuastc_ldr_prime_models_self_check() { return false; }
+#endif
+}
+#endif
 
 // Reusable Zstd decompression context for serial multi-section loops (XUASTC LDR and XUBC7).
 // Lazily allocates one ZSTD_DCtx on first use and frees it on scope exit; avoids repeating ~96 KB
@@ -34209,8 +34208,10 @@ namespace astc_ldr_t
 
 		compute_base_ofs_requantize_tabs();
 
+#if BASISD_SUPPORT_XUASTC_ARITH
 		// The XUASTC LDR model priming counts (encoder and decoder).
 		arith::xuastc_ldr_init_prior_counts();
+#endif
 	}
 		
 	color_rgba blue_contract_enc(color_rgba orig, bool& did_clamp, int encoded_b)
@@ -38193,16 +38194,32 @@ namespace astc_ldr_t
 		if (!xuastc_ldr_locate_legacy_full_zstd_sections(pComp_data_all, comp_data_size_all, pRaw_bits, raw_bits_len, pSide, side_len))
 			return false;
 
-		uint32_t side_uncomp_len[XUASTC_LDR_FULL_ZSTD_NUM_SIDE];
-		if (!xuastc_ldr_check_full_zstd_sizes(pRaw_bits, raw_bits_len, pSide, side_len, side_uncomp_len))
-			return false;
-
 		xuastc_ldr_level_streams streams;
-		if (!xuastc_ldr_open_side_sections(pSide, side_len, side_uncomp_len, XUASTC_LDR_FULL_ZSTD_NUM_SIDE, XUASTC_LDR_FULL_ZSTD_ZSTD_SIDE_MASK, streams, nullptr))
-			return false;
+#if BASISD_SUPPORT_XUASTC_PACK_NONE
+		if (pComp_data_all[0] == XUASTC_LDR_CUSTOM_SYNTAX)
+		{
+			// The reference packer stores the same sections verbatim. Borrow the validated spans.
+			for (uint32_t k = 0; k < XUASTC_LDR_FULL_ZSTD_NUM_SIDE; k++)
+			{
+				streams.m_spans.m_pData[k] = pSide[k];
+				streams.m_spans.m_len[k] = side_len[k];
+			}
+		}
+		else
+#endif
+		{
+			uint32_t side_uncomp_len[XUASTC_LDR_FULL_ZSTD_NUM_SIDE];
+			if (!xuastc_ldr_check_full_zstd_sizes(pRaw_bits, raw_bits_len, pSide, side_len, side_uncomp_len))
+				return false;
+			if (!xuastc_ldr_open_side_sections(pSide, side_len, side_uncomp_len, XUASTC_LDR_FULL_ZSTD_NUM_SIDE, XUASTC_LDR_FULL_ZSTD_ZSTD_SIDE_MASK, streams, nullptr))
+				return false;
+		}
 
 		xuastc_ldr_row_decode_args zstd_args = args;
 		zstd_args.m_pSide_spans = &streams.m_spans;
+#if BASISD_SUPPORT_XUASTC_PACK_NONE
+		zstd_args.m_exact_side_spans = (pComp_data_all[0] == XUASTC_LDR_CUSTOM_SYNTAX);
+#endif
 
 		return xuastc_ldr_decode_full_zstd_rows(pRaw_bits, raw_bits_len,
 			astc_block_width, astc_block_height, actual_width, actual_height, has_alpha, uses_srgb_astc_decode_mode,
@@ -38210,6 +38227,7 @@ namespace astc_ldr_t
 			zstd_args);
 	}
 		
+#if BASISD_SUPPORT_XUASTC_ARITH
 	// Reads and validates the level header from a freshly initialized arith decoder. Returns false if it's invalid.
 	// Force inlined: if the decoder's address escaped into an out of line call, the row-range decoder couldn't keep its state in registers (~3% slower).
 	static BASISD_ARITH_FORCE_INLINE bool xuastc_ldr_decode_arith_level_header(arith::arith_dec& dec, xuastc_ldr_arith_level_header& hdr)
@@ -38331,6 +38349,8 @@ namespace astc_ldr_t
 		return true;
 	}
 
+#endif
+
 	// FT-ZSTD-CONTENT-BOUND-1 [size bound check] (hybrid only): a conservative upper bound on the decompressed bytes per block of a hybrid level's 8 Zstd side sections, from the
 	// hybrid encoder's writes and the hybrid decoder's reads. A block has at most 64 grid weights in total, both planes included (every trial mode is a legal
 	// ASTC config, and ASTC allows at most 64 weights; see also astc_helpers::MAX_GRID_WEIGHTS;
@@ -38349,6 +38369,7 @@ namespace astc_ldr_t
 	//   1 stripe, a striped level has far more blocks than stripes) fit in the margin.
 	const uint32_t XUASTC_LDR_MAX_HYBRID_SIDE_BYTES_PER_BLOCK = 576;
 
+#if BASISD_SUPPORT_XUASTC_ARITH
 	// Hybrid only (legacy blob path; the full Zstd profile has xuastc_ldr_check_full_zstd_sizes()): before anything is decompressed or allocated, rejects a
 	// hybrid level whose 8 Zstd side sections claim more than num_blocks * XUASTC_LDR_MAX_HYBRID_SIDE_BYTES_PER_BLOCK bytes in total (see
 	// xuastc_ldr_check_side_content_sizes()) and outputs each section's validated decompressed length in out_uncomp_len[]. The block count comes from the level
@@ -39618,6 +39639,8 @@ namespace astc_ldr_t
 		return true;
 	}
 
+#endif // BASISD_SUPPORT_XUASTC_ARITH
+
 	// xuastc_ldr_decompress_image_block_rows() on a legacy blob (syntax byte 0, 1 or 2), with the row range, stripe and stop flag in args (args.m_pSide_spans
 	// must be nullptr: hybrid's and full Zstd's side sections are opened here, or in xuastc_ldr_decompress_image_full_zstd()). Full arith and hybrid go to
 	// xuastc_ldr_decode_arith_rows(), full Zstd to xuastc_ldr_decompress_image_full_zstd() (its opener, then xuastc_ldr_decode_full_zstd_rows()).
@@ -39681,11 +39704,12 @@ namespace astc_ldr_t
 		}
 
 		const uint8_t first_comp_byte = pComp_data_all[0];
+		const bool uncompressed = BASISD_SUPPORT_XUASTC_PACK_NONE && (first_comp_byte == XUASTC_LDR_CUSTOM_SYNTAX);
 
 		// Syntax byte: 0 = full arith, 1 = hybrid arith+Zstd, 2 = full Zstd.
 		// 3/4/5 = the striped arith/hybrid/full Zstd containers, which only the whole-level entry xuastc_ldr_decompress_image() accepts (a stripe can't be a
 		// container, and a container can't be decoded as a row range). Anything else is invalid.
-		if (first_comp_byte > (uint8_t)xuastc_ldr_syntax::cFullZStd)
+		if (!uncompressed && (first_comp_byte > (uint8_t)xuastc_ldr_syntax::cFullZStd))
 		{
 			if (xuastc_ldr_get_striped_syntax_desc(first_comp_byte))
 			{
@@ -39698,7 +39722,7 @@ namespace astc_ldr_t
 			return false;
 		}
 
-		if (first_comp_byte == (uint8_t)xuastc_ldr_syntax::cFullZStd)
+		if (uncompressed || (first_comp_byte == (uint8_t)xuastc_ldr_syntax::cFullZStd))
 		{
 			return xuastc_ldr_decompress_image_full_zstd(
 				pComp_data_all, comp_data_size_all,
@@ -39710,6 +39734,7 @@ namespace astc_ldr_t
 				args);
 		}
 
+#if BASISD_SUPPORT_XUASTC_ARITH
 		if (first_comp_byte == (uint8_t)xuastc_ldr_syntax::cHybridArithZStd)
 		{
 			const uint8_t* pArith_data = nullptr;
@@ -39741,6 +39766,9 @@ namespace astc_ldr_t
 			astc_block_width, astc_block_height, actual_width, actual_height, has_alpha, uses_srgb_astc_decode_mode,
 			debug_output, pInit_callback, pInit_callback_data, pBlock_callback, pBlock_callback_data,
 			args);
+#else
+		return false;
+#endif
 	}
 
 	bool xuastc_ldr_decompress_image_block_rows(
@@ -39833,10 +39861,14 @@ namespace astc_ldr_t
 				args);
 		}
 
+#if BASISD_SUPPORT_XUASTC_ARITH
 		return xuastc_ldr_decode_arith_rows(pPrimary, primary_size,
 			astc_block_width, astc_block_height, actual_width, actual_height, has_alpha, uses_srgb_astc_decode_mode,
 			debug_output, pInit_callback, pInit_callback_data, pBlock_callback, pBlock_callback_data,
 			args);
+#else
+		return false;
+#endif
 	}
 
 	// One stripe of a striped hybrid level, from its parts (see the declaration).
@@ -40008,12 +40040,16 @@ namespace astc_ldr_t
 		}
 		else
 		{
+#if BASISD_SUPPORT_XUASTC_ARITH
 			slot.m_status = xuastc_ldr_decode_arith_rows(pPrimary, primary_size,
 				slot.m_block_width, slot.m_block_height, slot.m_width, slot.m_height, slot.m_has_alpha, slot.m_srgb,
 				ctx.m_debug_output,
 				nullptr, nullptr,
 				ctx.m_pBlock_callback, ctx.m_pBlock_callback_data,
 				args);
+#else
+			slot.m_status = false;
+#endif
 		}
 
 		// A failed stripe (a real error, or an early exit because another stripe had already failed) fails the level, and makes the other stripes stop early.
@@ -40225,7 +40261,9 @@ namespace astc_ldr_t
 
 		// Every stripe's primary section and level header (the same checks the row-range decoder does), before any callback is called.
 		xuastc_ldr_arith_level_header& level_hdr = layout.m_level_hdr;
+#if BASISD_SUPPORT_XUASTC_ARITH
 		const uint32_t prefix = pDesc->m_primary_prefix;
+#endif
 
 		for (uint32_t i = 0; i < num_stripes; i++)
 		{
@@ -40254,6 +40292,7 @@ namespace astc_ldr_t
 			}
 			else
 			{
+#if BASISD_SUPPORT_XUASTC_ARITH
 				// Syntax 3: every stripe is a complete legacy full arith blob (stripe_size[i] > 0), so all stripes use the same syntax and containers can't be nested.
 				if ((prefix) && (pStripe[0] != (uint8_t)xuastc_ldr_syntax::cFullArith))
 				{
@@ -40277,6 +40316,9 @@ namespace astc_ldr_t
 
 				if (!xuastc_ldr_decode_arith_level_header(dec, stripe_hdr))
 					return false;
+#else
+				return false;
+#endif
 			}
 
 			if (!i)
@@ -40536,6 +40578,13 @@ namespace astc_ldr_t
 		return true;
 	}
 
+	static std::atomic<xuastc_custom_unpack_func> g_custom_unpacker{nullptr};
+
+	void set_xuastc_custom_unpacker(xuastc_custom_unpack_func unpacker)
+	{
+		g_custom_unpacker.store(unpacker);
+	}
+
 	// Decodes a whole XUASTC LDR level: a legacy full arith, hybrid or full Zstd blob, or a striped arith, hybrid or full Zstd container.
 	bool xuastc_ldr_decompress_image(
 		const uint8_t* pComp_data_all, size_t comp_data_size_all,
@@ -40547,6 +40596,22 @@ namespace astc_ldr_t
 	{
 		// Both callbacks are required.
 		BASIST_ASSERT(pInit_callback && pBlock_callback);
+
+		// Unwrap once. A returned native level may itself be striped. Keep the buffer alive through decoding.
+		basisu::uint8_vec unpacked;
+		if (comp_data_size_all && (pComp_data_all[0] == XUASTC_LDR_CUSTOM_SYNTAX))
+		{
+			if (auto unpack = g_custom_unpacker.load())
+			{
+				if (!unpack(pComp_data_all, comp_data_size_all, unpacked) || unpacked.size() > UINT32_MAX)
+					return false;
+				if (!unpacked.empty())
+				{
+					pComp_data_all = unpacked.data();
+					comp_data_size_all = unpacked.size();
+				}
+			}
+		}
 
 		// Striped container. Only whole levels can be striped: the row-range decoder rejects syntax bytes > 2 (stripes can't be nested).
 		if ((comp_data_size_all >= 1) && (xuastc_ldr_get_striped_syntax_desc(pComp_data_all[0])))

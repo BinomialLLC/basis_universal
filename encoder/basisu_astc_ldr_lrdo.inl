@@ -732,6 +732,7 @@ namespace lrdo
 		}
 	};
 
+#if BASISD_SUPPORT_XUASTC_ARITH
 	// The hybrid side stream models, indexed by xuastc_ldr_hybrid_side_stream, cold (the start of a xuastc_ldr_code_block_rows() call)
 	static void init_hybrid_side_models(stream_model (&models)[cXUASTC_LDR_HYBRID_NUM_SIDE_STREAMS])
 	{
@@ -745,6 +746,7 @@ namespace lrdo
 		models[cXUASTC_LDR_HYBRID_SIDE_WEIGHT4].init(4, false);
 		models[cXUASTC_LDR_HYBRID_SIDE_WEIGHT8].init(8, false);
 	}
+#endif
 
 	struct zstd_stripe; // full ZStd profile: its per-stripe state (basisu_astc_ldr_lrdo_zstd.inl)
 

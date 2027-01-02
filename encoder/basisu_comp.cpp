@@ -62,6 +62,22 @@ using namespace buminiz;
 
 namespace basisu
 {
+	using basist::astc_ldr_t::xuastc_ldr_syntax;
+
+	xuastc_ldr_syntax_param::xuastc_ldr_syntax_param() :
+		param<int>((int)xuastc_ldr_syntax::cFullZStd, (int)astc_ldr::get_first_xuastc_syntax(),
+			(int)(BASISD_SUPPORT_XUASTC_PACK_NONE ? xuastc_ldr_syntax::cCustom : xuastc_ldr_syntax::cFullZStd))
+	{
+		// m_max describes the built-in packers. Preserve the requested ID for validation and custom packers.
+		m_clamp_on_assign = false;
+	}
+
+	bool xuastc_ldr_syntax_param::is_builtin_supported(int syntax)
+	{
+		const xuastc_ldr_syntax_param range;
+		return (syntax >= range.m_min) && (syntax <= range.m_max);
+	}
+
 	// The max texture/image dimension constants must agree: the encoder's limit is the transcoder's, and the resampler
 	// (read_source_images() -resample/-resample_factor, mipmap generation) must handle any supported dimension.
 	// (XBC7's own limit is tied to the transcoder's in basisu_xbc7_decoder.inl.)
@@ -906,6 +922,13 @@ namespace basisu
 					return false;
 				}
 												 
+				if (basis_tex_format_is_astc_ldr(m_fmt_mode))
+				{
+					// Plain ASTC bypasses XUASTC packing. Keep its profile in the native range.
+					auto& syntax = m_params.m_xuastc_ldr_syntax;
+					syntax.m_value = clamp<int>(syntax, (int)astc_ldr::get_first_xuastc_syntax(), (int)xuastc_ldr_syntax::cFullZStd);
+				}
+
 				basist::get_basis_tex_format_block_size(m_fmt_mode, m_fmt_mode_block_width, m_fmt_mode_block_height);
 			}
 		}
@@ -1090,6 +1113,7 @@ namespace basisu
 						case basist::astc_ldr_t::xuastc_ldr_syntax::cFullArith: return "Arithmetic";
 						case basist::astc_ldr_t::xuastc_ldr_syntax::cHybridArithZStd: return "Hybrid";
 						case basist::astc_ldr_t::xuastc_ldr_syntax::cFullZStd: return "Zstd";
+						case basist::astc_ldr_t::xuastc_ldr_syntax::cCustom: return "Custom";
 						default: return "Unknown";
 						}
 					};
@@ -1830,7 +1854,7 @@ namespace basisu
 		cfg.m_sharpen_sigma = m_params.m_xuastc_ldr_sharpen_sigma;
 		
 		cfg.m_compressed_syntax = (basist::astc_ldr_t::xuastc_ldr_syntax)(int)m_params.m_xuastc_ldr_syntax;
-		if (cfg.m_compressed_syntax >= basist::astc_ldr_t::xuastc_ldr_syntax::cTotal)
+		if (!basist::astc_ldr_t::is_xuastc_pack_syntax(cfg.m_compressed_syntax))
 		{
 			error_printf("basis_compressor::encode_slices_to_xuastc_or_astc_ldr: Invalid XUASTC LDR syntax\n");
 			return cECFailedInvalidParameters;
@@ -1838,6 +1862,7 @@ namespace basisu
 
 		if (basist::basis_tex_format_is_xuastc_ldr(m_fmt_mode))
 		{
+			cfg.m_pack = m_params.m_xuastc_pack;
 			if ((m_params.m_quality_level >= astc_ldr::DCT_QUALITY_MIN) && (m_params.m_quality_level < astc_ldr::DCT_QUALITY_MAX))
 			{
 				// Enable weight grid DCT
@@ -2214,6 +2239,7 @@ namespace basisu
 					case basist::astc_ldr_t::xuastc_ldr_syntax::cFullArith: pSyntax_str = "Full Arithmetic (cFullArith)"; break;
 					case basist::astc_ldr_t::xuastc_ldr_syntax::cHybridArithZStd: pSyntax_str = "Hybrid Arithmetic + Zstd (cHybridArithZStd)"; break;
 					case basist::astc_ldr_t::xuastc_ldr_syntax::cFullZStd: pSyntax_str = "Full Zstd (cFullZStd)"; break;
+					case basist::astc_ldr_t::xuastc_ldr_syntax::cCustom: pSyntax_str = "Custom (cCustom)"; break;
 					default: break;
 					}
 					fmt_debug_printf("    - XUASTC supercompressor: syntax {}, RDO level {}{}\n",
@@ -7325,11 +7351,6 @@ namespace basisu
 			{
 				// Set XUASTC LDR syntax
 				comp_params.m_xuastc_ldr_syntax = (flags_and_quality >> cFlagXUASTCLDRSyntaxShift) & cFlagXUASTCLDRSyntaxMask;
-				if (comp_params.m_xuastc_ldr_syntax >= (int)basist::astc_ldr_t::xuastc_ldr_syntax::cTotal)
-				{
-					error_printf("basis_compress: basis_compressor::init() failed - invalid XUASTC LDR syntax\n");
-					return nullptr;
-				}
 
 				// Model priming and stripes opt-outs (both on by default; priming affects full arith and hybrid files, stripes all three profiles).
 				// m_xuastc_ldr_force_stripes is always 0 here (it would override the automatic stripe count, but never cFlagXUASTCLDRNoStripes).

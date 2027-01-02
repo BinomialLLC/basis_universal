@@ -1,6 +1,7 @@
 // File: basisu_astc_ldr_encode.cpp
 #pragma once
 #include "basisu_enc.h"
+#include <functional>
 #include "../transcoder/basisu_astc_helpers.h"
 
 // XUASTC LDR lossy RDO supercompressor ("LRDO", encoder/basisu_astc_ldr_lrdo.inl + basisu_astc_ldr_lrdo_zstd.inl, used when astc_ldr_encode_config::m_rdo_level > 0).
@@ -285,6 +286,19 @@ namespace astc_ldr {
 		void debug_print(const char* pPrefix) const;
 	};
 
+	// The packer is called after block fitting for each 2D slice at each mip level (one per face or layer).
+	// Call write_mip once to emit a native slice, or request cCustom for the uncompressed reference slice.
+	// A custom payload starts with XUASTC_LDR_CUSTOM_SYNTAX and is read by the matching set_xuastc_custom_unpacker() callback.
+	typedef std::function<bool(basist::astc_ldr_t::xuastc_ldr_syntax, uint8_vec&)> xuastc_mip_writer;
+	typedef bool (*xuastc_pack_func)(basist::astc_ldr_t::xuastc_ldr_syntax requested, const xuastc_mip_writer& write_mip, uint8_vec& slice);
+
+	// Lowest built-in profile available in this encoder.
+	basist::astc_ldr_t::xuastc_ldr_syntax get_first_xuastc_syntax();
+	bool pack_xuastc_mip(basist::astc_ldr_t::xuastc_ldr_syntax requested, const xuastc_mip_writer& write_mip, uint8_vec& slice);
+
+	// Assign this packer to write uncompressed mips. Requires BASISU_XUASTC_PACK_NONE.
+	bool pack_uncompressed_mip(basist::astc_ldr_t::xuastc_ldr_syntax, const xuastc_mip_writer& write_mip, uint8_vec& slice);
+
 	struct astc_ldr_encode_config
 	{
 		astc_ldr_encode_config()
@@ -309,7 +323,8 @@ namespace astc_ldr {
 		// If false, favor highest compression, but slower decompression.
 		//bool m_use_faster_format = true;
 		
-		basist::astc_ldr_t::xuastc_ldr_syntax m_compressed_syntax = basist::astc_ldr_t::xuastc_ldr_syntax::cFullArith;
+		basist::astc_ldr_t::xuastc_ldr_syntax m_compressed_syntax = get_first_xuastc_syntax();
+		xuastc_pack_func m_pack = pack_xuastc_mip;
 
 		// Encoder CPU effort vs. quality. [0,10], higher=better.
 		// 0=extremely fast (legacy cBasisU has no subsets except 4x4 bc7f->ASTC; default cAuto/cASTCG encodes natively)
@@ -455,6 +470,7 @@ namespace astc_ldr {
 			case basist::astc_ldr_t::xuastc_ldr_syntax::cFullArith: pSyntax_name = "Arithmetic"; break;
 			case basist::astc_ldr_t::xuastc_ldr_syntax::cHybridArithZStd: pSyntax_name = "Hybrid"; break;
 			case basist::astc_ldr_t::xuastc_ldr_syntax::cFullZStd: pSyntax_name = "Zstd"; break;
+			case basist::astc_ldr_t::xuastc_ldr_syntax::cCustom: pSyntax_name = "Custom"; break;
 			default: break;
 			}
 			fmt_debug_printf("Syntax: {} ({})\n", pSyntax_name, (uint32_t)m_compressed_syntax);

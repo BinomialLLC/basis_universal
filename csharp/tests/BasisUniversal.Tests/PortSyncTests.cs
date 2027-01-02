@@ -67,7 +67,7 @@ namespace BasisUniversal.Tests
         // Pinned LF-normalized length & SHA-256 of rust/PORT_SYNC.json so updating transcoder/ + rust/PORT_SYNC.json
         // without syncing csharp/ fails this test immediately.
         private const int PinnedPortSyncBytesLf = 2293;
-        private const string PinnedPortSyncSha256Lf = "b4bb53b24c236dae4475aec3b102c24724adfea23a99d208c6d5fe2faf3485d7";
+        private const string PinnedPortSyncSha256Lf = "54700385174251a54ab0f7ff41a253692dbe853520bbbf790c26bae9cdce16ac";
 
         [Fact]
         public void CppOracleFilesMatchPortSyncJson()
