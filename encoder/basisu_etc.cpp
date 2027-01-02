@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #include "basisu_etc.h"
+#include "basisu_etc1s_neon.h"
 
 #if BASISU_SUPPORT_SSE
 #define CPPSPMD_NAME(a) a##_sse41
@@ -1142,7 +1143,36 @@ namespace basisu
 
 		const uint8_t *pSelectors_to_use = m_pParams->m_pForce_selectors;
 
-		for (uint32_t inten_table = 0; inten_table < cETC1IntenModifierValues; inten_table++)
+		uint32_t first_inten_table = 0;
+#if BASISU_ETC1S_NEON
+		if (g_use_simd_if_available && m_pParams->m_perceptual && !pSelectors_to_use)
+		{
+			uint32_t table_mask = 0;
+			for (uint32_t inten_table = 0; inten_table < cETC1IntenModifierValues; inten_table++)
+				if ((m_pParams->m_quality > cETCQualityMedium) || g_eval_dist_tables[inten_table][m_max_comp_spread])
+					table_mask |= (1U << inten_table);
+
+			uint64_t errors[cETC1IntenModifierValues];
+			etc1s_neon::table_errors(m_pParams->m_pSrc_pixels, n, base_color, table_mask, errors);
+
+			for (uint32_t inten_table = 0; inten_table < cETC1IntenModifierValues; inten_table++)
+			{
+				if ((table_mask & (1U << inten_table)) && (errors[inten_table] < trial_solution.m_error))
+				{
+					trial_solution.m_error = errors[inten_table];
+					trial_solution.m_coords.m_inten_table = inten_table;
+					trial_solution.m_valid = true;
+				}
+			}
+
+			if (trial_solution.m_valid)
+				etc1s_neon::find_selectors(m_pParams->m_pSrc_pixels, n, base_color, trial_solution.m_coords.m_inten_table, trial_solution.m_selectors.data());
+
+			first_inten_table = cETC1IntenModifierValues; // done
+		}
+#endif
+
+		for (uint32_t inten_table = first_inten_table; inten_table < cETC1IntenModifierValues; inten_table++)
 		{
 			if (m_pParams->m_quality <= cETCQualityMedium)
 			{

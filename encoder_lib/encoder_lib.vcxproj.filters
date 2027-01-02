@@ -248,6 +248,9 @@
     <ClInclude Include="..\encoder\basisu_etc.h">
       <Filter>Source Files\encoder</Filter>
     </ClInclude>
+    <ClInclude Include="..\encoder\basisu_etc1s_neon.h">
+      <Filter>Source Files\encoder</Filter>
+    </ClInclude>
     <ClInclude Include="..\encoder\basisu_frontend.h">
       <Filter>Source Files\encoder</Filter>
     </ClInclude>

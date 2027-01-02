@@ -14,6 +14,14 @@
 // limitations under the License.
 #include "basisu_bc7enc.h"
 
+// NEON for the selector searches that UASTC LDR uses. Integers, and floats without fused multiply-adds, so the results are those of the plain code.
+#if defined(BASISU_SUPPORT_NEON) && (BASISU_SUPPORT_NEON) && defined(__aarch64__) && defined(__ARM_NEON) && !defined(__AARCH64EB__)
+	#include <arm_neon.h>
+	#define BC7ENC_NEON 1
+#else
+	#define BC7ENC_NEON 0
+#endif
+
 #if BASISU_DEBUG_CHECKS
 #define BC7ENC_CHECK_OVERALL_ERROR 1
 #else
@@ -579,6 +587,134 @@ static inline uint64_t compute_color_distance_rgba(const color_quad_u8 *pE1, con
 	return compute_color_distance_rgb(pE1, pE2, perceptual, weights) + (weights[3] * (uint32_t)(da * da));
 }
 
+#if BC7ENC_NEON
+
+// Up to 16 pixels with their channels apart, padded with zeros.
+struct bc7enc_neon_pixels
+{
+	int16x8_t m_lo[4], m_hi[4];
+	uint8x16_t m_c[4];
+	uint32x4_t m_used[4]; // all ones for the pixels there are
+
+	bc7enc_neon_pixels(const color_quad_u8* pPixels, uint32_t n)
+	{
+		uint8_t buf[64] = { 0 };
+		memcpy(buf, pPixels, n * 4);
+		const uint8x16x4_t v = vld4q_u8(buf);
+		static const uint32_t s_i[16] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+		for (uint32_t c = 0; c < 4; c++)
+		{
+			m_c[c] = v.val[c];
+			m_lo[c] = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(v.val[c])));
+			m_hi[c] = vreinterpretq_s16_u16(vmovl_high_u8(v.val[c]));
+			m_used[c] = vcltq_u32(vld1q_u32(s_i + c * 4), vdupq_n_u32(n));
+		}
+	}
+
+	// (pixel - l) . d for all pixels
+	void dots(const int l[4], const int d[4], uint32_t nc, int32x4_t r[4]) const
+	{
+		int k = 0;
+		for (uint32_t c = 0; c < nc; c++)
+			k -= l[c] * d[c];
+		for (uint32_t i = 0; i < 4; i++)
+			r[i] = vdupq_n_s32(k);
+		for (uint32_t c = 0; c < nc; c++)
+		{
+			const int16_t m = (int16_t)d[c];
+			r[0] = vmlal_n_s16(r[0], vget_low_s16(m_lo[c]), m);
+			r[1] = vmlal_high_n_s16(r[1], m_lo[c], m);
+			r[2] = vmlal_n_s16(r[2], vget_low_s16(m_hi[c]), m);
+			r[3] = vmlal_high_n_s16(r[3], m_hi[c], m);
+		}
+	}
+
+	// squared distances to the colors sel[] of a palette with its channels apart
+	void errors(const uint8_t pal[4][32], uint8x16_t sel, uint32_t nc, uint32x4_t e[4]) const
+	{
+		for (uint32_t i = 0; i < 4; i++)
+			e[i] = vdupq_n_u32(0);
+		for (uint32_t c = 0; c < nc; c++)
+		{
+			const uint8x16_t d = vabdq_u8(vqtbl2q_u8(vld1q_u8_x2(pal[c]), sel), m_c[c]);
+			const uint16x8_t lo = vmull_u8(vget_low_u8(d), vget_low_u8(d)), hi = vmull_high_u8(d, d);
+			e[0] = vaddw_u16(e[0], vget_low_u16(lo));
+			e[1] = vaddw_high_u16(e[1], lo);
+			e[2] = vaddw_u16(e[2], vget_low_u16(hi));
+			e[3] = vaddw_high_u16(e[3], hi);
+		}
+	}
+};
+
+static inline uint8x16_t bc7enc_neon_narrow(const uint32x4_t v[4])
+{
+	return vcombine_u8(vmovn_u16(vcombine_u16(vmovn_u32(v[0]), vmovn_u32(v[1]))), vmovn_u16(vcombine_u16(vmovn_u32(v[2]), vmovn_u32(v[3]))));
+}
+
+// The search of evaluate_solution() without perceptual errors and with weights of 1: the same selectors and the same error, 16 pixels at a time.
+static uint64_t evaluate_solution_neon(const color_cell_compressor_params* pParams, const color_quad_u8* pColors, uint32_t N, float f, const int l[4], const int d[4], uint8_t* pSelectors)
+{
+	const uint32_t n = pParams->m_num_pixels, nc = pParams->m_has_alpha ? 4 : 3;
+	const bc7enc_neon_pixels px(pParams->m_pPixels, n);
+
+	uint8_t pal[4][32];
+	for (uint32_t c = 0; c < nc; c++)
+		for (uint32_t i = 0; i < N; i++)
+			pal[c][i] = pColors[i].m_c[c];
+
+	int32x4_t dot[4];
+	px.dots(l, d, nc, dot);
+
+	const int32x4_t one = vdupq_n_s32(1), top = vdupq_n_s32((int)N - 1);
+	uint32x4_t sel[4];
+	for (uint32_t i = 0; i < 4; i++)
+		sel[i] = vreinterpretq_u32_s32(vminq_s32(vmaxq_s32(vcvtq_s32_f32(vaddq_f32(vmulq_n_f32(vcvtq_f32_s32(dot[i]), f), vdupq_n_f32(.5f))), one), top));
+
+	const uint8x16_t s1 = bc7enc_neon_narrow(sel), s0 = vsubq_u8(s1, vdupq_n_u8(1));
+	uint32x4_t e0[4], e1[4], use0[4], total = vdupq_n_u32(0);
+	px.errors(pal, s0, nc, e0);
+	px.errors(pal, s1, nc, e1);
+	for (uint32_t i = 0; i < 4; i++)
+	{
+		// the color before is taken if it is nearer, or as near and the first one: prefer non-interpolation
+		use0[i] = vorrq_u32(vcltq_u32(e0[i], e1[i]), vandq_u32(vceqq_u32(e0[i], e1[i]), vceqq_u32(sel[i], vreinterpretq_u32_s32(one))));
+		total = vaddq_u32(total, vandq_u32(vminq_u32(e0[i], e1[i]), px.m_used[i]));
+	}
+
+	uint8_t res[16];
+	vst1q_u8(res, vaddq_u8(s1, bc7enc_neon_narrow(use0)));
+	memcpy(pSelectors, res, n);
+	return vaddvq_u32(total);
+}
+
+// The search of color_cell_compression_est_astc() with weights of 1. The thresholds go up, so the selector is the number of them that are reached.
+static uint64_t est_astc_neon(uint32_t num_weights, uint32_t nc, uint32_t n, const color_quad_u8* pPixels, const color_quad_u8* pColors, const int* pThresh, const int a[4])
+{
+	const bc7enc_neon_pixels px(pPixels, n);
+
+	uint8_t pal[4][32];
+	for (uint32_t c = 0; c < nc; c++)
+		for (uint32_t i = 0; i < num_weights; i++)
+			pal[c][i] = pColors[i].m_c[c];
+
+	static const int s_zero[4] = { 0, 0, 0, 0 };
+	int32x4_t dot[4];
+	px.dots(s_zero, a, nc, dot);
+
+	uint32x4_t sel[4], e[4], total = vdupq_n_u32(0);
+	for (uint32_t i = 0; i < 4; i++)
+	{
+		sel[i] = vdupq_n_u32(0);
+		for (uint32_t j = 0; j < num_weights - 1; j++)
+			sel[i] = vsubq_u32(sel[i], vcgeq_s32(dot[i], vdupq_n_s32(pThresh[j])));
+	}
+	px.errors(pal, bc7enc_neon_narrow(sel), nc, e);
+	for (uint32_t i = 0; i < 4; i++)
+		total = vaddq_u32(total, vandq_u32(e[i], px.m_used[i]));
+	return vaddvq_u32(total);
+}
+#endif
+
 static uint64_t pack_mode1_to_one_color(const color_cell_compressor_params *pParams, color_cell_compressor_results *pResults, uint32_t r, uint32_t g, uint32_t b, uint8_t *pSelectors)
 {
 	uint32_t best_err = UINT_MAX;
@@ -898,6 +1034,15 @@ static uint64_t evaluate_solution(const color_quad_u8 *pLow, const color_quad_u8
 			pResults->m_pSelectors_temp[i] = sel;
 		}
 	}
+#if BC7ENC_NEON
+	else if (g_use_simd_if_available && !pParams->m_perceptual && pParams->m_num_pixels <= 16 && pParams->m_weights[0] == 1 && pParams->m_weights[1] == 1 && pParams->m_weights[2] == 1 && (!pParams->m_has_alpha || pParams->m_weights[3] == 1))
+	{
+		const int l[4] = { lr, lg, lb, actualMinColor.m_c[3] };
+		const int d[4] = { dr, dg, db, actualMaxColor.m_c[3] - actualMinColor.m_c[3] };
+		const float f = N / (float)(squarei(dr) + squarei(dg) + squarei(db) + (pParams->m_has_alpha ? squarei(d[3]) : 0) + .00000125f);
+		total_err = evaluate_solution_neon(pParams, weightedColors, N, f, l, d, pResults->m_pSelectors_temp);
+	}
+#endif
 	else if (!pParams->m_perceptual)
 	{
 		if (pParams->m_has_alpha)
@@ -1865,6 +2010,13 @@ uint64_t color_cell_compression_est_astc(
 		thresh[i] = (dots[i] + dots[i + 1] + 1) >> 1;
 
 	uint64_t total_err = 0;
+#if BC7ENC_NEON
+	if (g_use_simd_if_available && ((weights[0] | weights[1] | weights[2] | weights[3]) == 1) && (num_pixels <= 16))
+	{
+		const int a[4] = { ar, ag, ab, aa };
+		return est_astc_neon(num_weights, num_comps, num_pixels, pPixels, weightedColors, thresh, a);
+	}
+#endif
 	if ((weights[0] | weights[1] | weights[2] | weights[3]) == 1)
 	{
 		if (num_comps == 4)

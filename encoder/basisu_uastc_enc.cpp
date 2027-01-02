@@ -2704,6 +2704,193 @@ namespace basisu
 		return ((int64_t)y_delta * y_delta * 4) + ((int64_t)cr_delta * cr_delta) + ((int64_t)cb_delta * cb_delta);
 	}
 
+	// One half of an ETC1 block, for compute_etc1_hints(). The four colors of an ETC1 half are its base color moved along the gray axis. As long as no channel
+	// clamps, that adds 256 times the modifier to y and leaves cb and cr as they are. So what cb and cr add to color_diff() is the same for all four colors and
+	// all intensity tables, and summed over the pixels it needs only three sums that are made once per half.
+	// The best intensity table of a half and its error depend on the base color of that half only (not on the other half, the bias or the diff bit), and many
+	// bias modes lead to the same base color, so they are kept.
+	class etc1_half
+	{
+	public:
+		void init(const ycbcr decoded[4][4], const ycbcr orig[4][4], uint32_t flip, uint32_t subset)
+		{
+			m_num_tried = 0;
+			m_flip = flip != 0;
+			m_decoded_sums.clear();
+			m_orig_sums.clear();
+			for (uint32_t i = 0; i < 8; i++)
+			{
+				const etc_coord2& c = g_etc1_pixel_coords[flip][subset][i];
+				m_decoded[i] = decoded[c.m_y][c.m_x];
+				m_orig[i] = orig[c.m_y][c.m_x];
+				m_decoded_y[i] = m_decoded[i].m_y;
+				m_orig_y[i] = m_orig[i].m_y;
+				m_decoded_sums.add(m_decoded[i]);
+				m_orig_sums.add(m_orig[i]);
+			}
+		}
+
+		// Returns the error against the original pixels with the intensity table that has the lowest error against the decoded UASTC pixels.
+		uint64_t evaluate(const color_rgba& base, uint32_t inten_table_limit, uint32_t& best_inten_table)
+		{
+			const uint32_t key = base.r | (base.g << 8) | (base.b << 16);
+			for (uint32_t i = 0; i < m_num_tried; i++)
+			{
+				if (m_tried[i].m_key == key)
+				{
+					best_inten_table = m_tried[i].m_inten_table;
+					return m_tried[i].m_err;
+				}
+			}
+
+			ycbcr base_ycbcr;
+			rgb_to_y_cb_cr(base, base_ycbcr);
+
+			const int lo = minimum<int>(base.r, base.g, base.b), hi = maximum<int>(base.r, base.g, base.b);
+			const int largest_modifier = minimum(lo, 255 - hi); // the largest one that doesn't clamp
+
+			const uint64_t chroma_err = m_decoded_sums.chroma_err(base_ycbcr);
+
+			uint64_t best_err = UINT64_MAX;
+			best_inten_table = 0;
+			for (uint32_t inten_table = 0; inten_table < inten_table_limit; inten_table++)
+			{
+				const int* pModifiers = g_etc1_inten_tables[inten_table];
+				const uint64_t err = (pModifiers[3] <= largest_modifier) ? (chroma_err + luma_err(base_ycbcr.m_y, pModifiers)) : clamped_err(base, pModifiers);
+				if (err < best_err)
+				{
+					best_err = err;
+					best_inten_table = inten_table;
+				}
+				else if (!m_flip)
+					break;
+			}
+
+			const int* pModifiers = g_etc1_inten_tables[best_inten_table];
+			const uint64_t orig_err = (pModifiers[3] <= largest_modifier) ? (m_orig_sums.chroma_err(base_ycbcr) + orig_luma_err(base_ycbcr.m_y, pModifiers)) : clamped_orig_err(base, pModifiers);
+
+			if (m_num_tried < cMaxTried)
+			{
+				m_tried[m_num_tried].m_key = key;
+				m_tried[m_num_tried].m_inten_table = best_inten_table;
+				m_tried[m_num_tried].m_err = orig_err;
+				m_num_tried++;
+			}
+			return orig_err;
+		}
+
+	private:
+		struct chroma_sums
+		{
+			int64_t m_cb, m_cr, m_squares;
+
+			void clear() { m_cb = 0; m_cr = 0; m_squares = 0; }
+
+			void add(const ycbcr& c)
+			{
+				m_cb += c.m_cb;
+				m_cr += c.m_cr;
+				m_squares += (int64_t)c.m_cb * c.m_cb + (int64_t)c.m_cr * c.m_cr;
+			}
+
+			// The sum of (base.cb - cb)^2 + (base.cr - cr)^2 over the 8 pixels
+			uint64_t chroma_err(const ycbcr& base) const
+			{
+				const int64_t cb = base.m_cb, cr = base.m_cr;
+				return (uint64_t)(8 * (cb * cb + cr * cr) - 2 * (cb * m_cb + cr * m_cr) + m_squares);
+			}
+		};
+
+		// The modifiers of a table are -b, -a, a, b, so the nearest color is found from the distance to the base color alone. |y| < 2^16, so a square fits in 32 bits.
+		uint64_t luma_err(int base_y, const int* pModifiers) const
+		{
+			const int a = pModifiers[2] * 256, b = pModifiers[3] * 256;
+			uint32_t e[8];
+			for (uint32_t i = 0; i < 8; i++)
+			{
+				const int d = iabs(base_y - m_decoded_y[i]);
+				const int da = iabs(d - a), db = iabs(d - b);
+				const uint32_t n = (uint32_t)((da < db) ? da : db);
+				e[i] = n * n;
+			}
+			uint64_t total = 0;
+			for (uint32_t i = 0; i < 8; i++)
+				total += e[i];
+			return total * 4;
+		}
+
+		// Against the original pixels, with the colors that are the nearest to the decoded ones (the first one if two are as near)
+		uint64_t orig_luma_err(int base_y, const int* pModifiers) const
+		{
+			const int a = pModifiers[2] * 256, b = pModifiers[3] * 256;
+			uint64_t total = 0;
+			for (uint32_t i = 0; i < 8; i++)
+			{
+				const int d = m_decoded_y[i] - base_y, ad = iabs(d);
+				const bool neg = d <= 0; // the colors below the base color come first
+				const int da = iabs(ad - a), db = iabs(ad - b);
+				const bool far_one = neg ? (db <= da) : (db < da); // order: -b, -a, a, b
+				const int m = far_one ? b : a;
+				const int64_t o = base_y + (neg ? -m : m) - m_orig_y[i];
+				total += (uint64_t)(o * o);
+			}
+			return total * 4;
+		}
+
+		static void get_colors(const color_rgba& base, const int* pModifiers, ycbcr colors[4])
+		{
+			for (uint32_t i = 0; i < 4; i++)
+			{
+				const int m = pModifiers[i];
+				rgb_to_y_cb_cr(color_rgba(clamp255(base.r + m), clamp255(base.g + m), clamp255(base.b + m), 255), colors[i]);
+			}
+		}
+
+		uint64_t clamped_err(const color_rgba& base, const int* pModifiers) const
+		{
+			ycbcr colors[4];
+			get_colors(base, pModifiers, colors);
+
+			uint64_t total = 0;
+			for (uint32_t i = 0; i < 8; i++)
+			{
+				const ycbcr& c = m_decoded[i];
+				total += minimum(color_diff(colors[0], c), color_diff(colors[1], c), color_diff(colors[2], c), color_diff(colors[3], c));
+			}
+			return total;
+		}
+
+		uint64_t clamped_orig_err(const color_rgba& base, const int* pModifiers) const
+		{
+			ycbcr colors[4];
+			get_colors(base, pModifiers, colors);
+
+			uint64_t total = 0;
+			for (uint32_t i = 0; i < 8; i++)
+			{
+				const ycbcr& c = m_decoded[i];
+				const uint64_t best = minimum(color_diff(colors[0], c) << 2, (color_diff(colors[1], c) << 2) + 1, (color_diff(colors[2], c) << 2) + 2, (color_diff(colors[3], c) << 2) + 3);
+				total += color_diff(m_orig[i], colors[best & 3]);
+			}
+			return total;
+		}
+
+		struct tried
+		{
+			uint32_t m_key, m_inten_table;
+			uint64_t m_err;
+		};
+
+		enum { cMaxTried = 64 }; // 32 bias modes, with and without the diff bit
+
+		int m_decoded_y[8], m_orig_y[8];
+		chroma_sums m_decoded_sums, m_orig_sums;
+		ycbcr m_decoded[8], m_orig[8];
+		bool m_flip;
+		uint32_t m_num_tried;
+		tried m_tried[cMaxTried];
+	};
+
 	static inline int gray_distance2(const color_rgba& c, int r, int g, int b)
 	{
 		int gray_dist = (((int)c[0] - r) + ((int)c[1] - g) + ((int)c[2] - b) + 1) / 3;
@@ -2857,6 +3044,10 @@ namespace basisu
 		{
 			trial_block.set_flip_bit(flip != 0);
 
+			etc1_half halves[2];
+			for (uint32_t subset = 0; subset < 2; subset++)
+				halves[subset].init(decoded_uastc_block_ycbcr, block_ycbcr, flip, subset);
+
 			for (uint32_t individ = first_individ; individ < last_individ; individ++)
 			{
 				const uint32_t mul = individ ? 15 : 31;
@@ -2910,7 +3101,9 @@ namespace basisu
 					else
 						trial_block.set_block_color5_clamp(block_colors[0], block_colors[1]);
 
-					uint32_t range[2];
+					// The error against the ORIGINAL block.
+					uint64_t err = 0;
+
 					for (uint32_t subset = 0; subset < 2; subset++)
 					{
 						const color_rgba base_c(trial_block.get_block_color(subset, true));
@@ -2924,127 +3117,14 @@ namespace basisu
 						const int pos_b = iabs(max_b[subset] - base_c.b);
 						const int neg_b = iabs(base_c.b - min_b[subset]);
 
-						range[subset] = maximum(maximum(pos_r, neg_r, pos_g, neg_g), pos_b, neg_b);
-					}
+						const uint32_t range = maximum(maximum(pos_r, neg_r, pos_g, neg_g), pos_b, neg_b);
 
-					uint32_t best_inten_table[2] = { 0, 0 };
+						const uint32_t inten_table_limit = (level == cPackUASTCLevelVerySlow) ? 8 : ((range > 51) ? 8 : (range >= 7 ? 4 : 2));
 
-					for (uint32_t subset = 0; subset < 2; subset++)
-					{
-						uint64_t best_subset_err = UINT64_MAX;
+						uint32_t best_inten_table;
+						err += halves[subset].evaluate(base_c, inten_table_limit, best_inten_table);
 
-						const uint32_t inten_table_limit = (level == cPackUASTCLevelVerySlow) ? 8 : ((range[subset] > 51) ? 8 : (range[subset] >= 7 ? 4 : 2));
-						
-						for (uint32_t inten_table = 0; inten_table < inten_table_limit; inten_table++)
-						{
-							trial_block.set_inten_table(subset, inten_table);
-
-							color_rgba color_table[4];
-							trial_block.get_block_colors(color_table, subset);
-
-							ycbcr color_table_ycbcr[4];
-							for (uint32_t i = 0; i < 4; i++)
-								rgb_to_y_cb_cr(color_table[i], color_table_ycbcr[i]);
-
-							uint64_t total_error = 0;
-							if (flip)
-							{
-								for (uint32_t y = 0; y < 2; y++)
-								{
-									{
-										const ycbcr& c = decoded_uastc_block_ycbcr[subset * 2 + y][0];
-										total_error += minimum(color_diff(color_table_ycbcr[0], c), color_diff(color_table_ycbcr[1], c), color_diff(color_table_ycbcr[2], c), color_diff(color_table_ycbcr[3], c));
-									}
-									{
-										const ycbcr& c = decoded_uastc_block_ycbcr[subset * 2 + y][1];
-										total_error += minimum(color_diff(color_table_ycbcr[0], c), color_diff(color_table_ycbcr[1], c), color_diff(color_table_ycbcr[2], c), color_diff(color_table_ycbcr[3], c));
-									}
-									{
-										const ycbcr& c = decoded_uastc_block_ycbcr[subset * 2 + y][2];
-										total_error += minimum(color_diff(color_table_ycbcr[0], c), color_diff(color_table_ycbcr[1], c), color_diff(color_table_ycbcr[2], c), color_diff(color_table_ycbcr[3], c));
-									}
-									{
-										const ycbcr& c = decoded_uastc_block_ycbcr[subset * 2 + y][3];
-										total_error += minimum(color_diff(color_table_ycbcr[0], c), color_diff(color_table_ycbcr[1], c), color_diff(color_table_ycbcr[2], c), color_diff(color_table_ycbcr[3], c));
-									}
-									if (total_error >= best_subset_err)
-										break;
-								}
-							}
-							else
-							{
-								for (uint32_t y = 0; y < 4; y++)
-								{
-									{
-										const ycbcr& c = decoded_uastc_block_ycbcr[y][subset * 2 + 0];
-										total_error += minimum(color_diff(color_table_ycbcr[0], c), color_diff(color_table_ycbcr[1], c), color_diff(color_table_ycbcr[2], c), color_diff(color_table_ycbcr[3], c));
-									}
-									{
-										const ycbcr& c = decoded_uastc_block_ycbcr[y][subset * 2 + 1];
-										total_error += minimum(color_diff(color_table_ycbcr[0], c), color_diff(color_table_ycbcr[1], c), color_diff(color_table_ycbcr[2], c), color_diff(color_table_ycbcr[3], c));
-									}
-								}
-								if (total_error >= best_subset_err)
-									break;
-							}
-
-							if (total_error < best_subset_err)
-							{
-								best_subset_err = total_error;
-								best_inten_table[subset] = inten_table;
-							}
-
-						} // inten_table
-
-					} // subset
-
-					trial_block.set_inten_table(0, best_inten_table[0]);
-					trial_block.set_inten_table(1, best_inten_table[1]);
-
-					// Compute error against the ORIGINAL block.
-					uint64_t err = 0;
-
-					for (uint32_t subset = 0; subset < 2; subset++)
-					{
-						color_rgba color_table[4];
-						trial_block.get_block_colors(color_table, subset);
-
-						ycbcr color_table_ycbcr[4];
-						for (uint32_t i = 0; i < 4; i++)
-							rgb_to_y_cb_cr(color_table[i], color_table_ycbcr[i]);
-
-						if (flip)
-						{
-							for (uint32_t y = 0; y < 2; y++)
-							{
-								for (uint32_t x = 0; x < 4; x++)
-								{
-									const ycbcr& c = decoded_uastc_block_ycbcr[subset * 2 + y][x];
-									const uint64_t best_index_err = minimum(color_diff(color_table_ycbcr[0], c) << 2, (color_diff(color_table_ycbcr[1], c) << 2) + 1, (color_diff(color_table_ycbcr[2], c) << 2) + 2, (color_diff(color_table_ycbcr[3], c) << 2) + 3);
-
-									const uint32_t best_index = (uint32_t)best_index_err & 3;
-									err += color_diff(block_ycbcr[subset * 2 + y][x], color_table_ycbcr[best_index]);
-								}
-								if (err >= best_err)
-									break;
-							}
-						}
-						else
-						{
-							for (uint32_t y = 0; y < 4; y++)
-							{
-								for (uint32_t x = 0; x < 2; x++)
-								{
-									const ycbcr& c = decoded_uastc_block_ycbcr[y][subset * 2 + x];
-									const uint64_t best_index_err = minimum(color_diff(color_table_ycbcr[0], c) << 2, (color_diff(color_table_ycbcr[1], c) << 2) + 1, (color_diff(color_table_ycbcr[2], c) << 2) + 2, (color_diff(color_table_ycbcr[3], c) << 2) + 3);
-
-									const uint32_t best_index = (uint32_t)best_index_err & 3;
-									err += color_diff(block_ycbcr[y][subset * 2 + x], color_table_ycbcr[best_index]);
-								}
-								if (err >= best_err)
-									break;
-							}
-						}
+						trial_block.set_inten_table(subset, best_inten_table);
 
 					} // subset
 
