@@ -1,4 +1,18 @@
 ﻿// example_capi.c - Plain C API examples
+// Copyright (C) 2019-2026 Binomial LLC. All Rights Reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 // Compresses a procedurally generated 32bpp 512x512 test image to a XUASTC LDR 8x5 .ktx2 file with mipmaps and writes a .ktx2 file.
 // The .ktx2 file is then opened by the transcoder module, examined and unpacked to RGBA 32bpp and ASTC textures which are saved to disk as .tga and .astc files.
 // The .tga image files can be viewed by many common image editors/viewers.
@@ -15,9 +29,13 @@ typedef int BOOL;
 #define TRUE (1)
 #define FALSE (0)
 
-// Include compressor and transcoder C API definitions
+// Include compressor and transcoder C API definitions. BT_NO_UNPREFIXED_NAMES: only the prefixed constant names (BT_TF_*, BT_DECODE_FLAGS_*,
+// BT_RT_ENCODE_*), without the old unprefixed aliases (TF_*, DECODE_FLAGS_*, RT_ENCODE_*), so this example shows (and checks) that the
+// prefixed names are complete.
+#define BT_NO_UNPREFIXED_NAMES
 #include "../encoder/basisu_wasm_api.h"
 #include "../encoder/basisu_wasm_transcoder_api.h"
+#include "../encoder/basisu_debug_build.h"
 
 // Write a blob of data in memory to a file
 int write_blob_to_file(const char* pFilename, const void* pData, size_t len)
@@ -59,6 +77,14 @@ int write_tga_image(const char* pFilename, int w, int h, int has_alpha, const ui
     if ((!pFilename) || (!pPixelsRGBA) || (w <= 0) || (h <= 0))
         return -1;  // invalid argument
 
+    uint64_t bytes_per_pixel = has_alpha ? 4ULL : 3ULL;
+    uint64_t pixel_bytes_u64 = (uint64_t)w * (uint64_t)h * bytes_per_pixel;
+    size_t   pixel_bytes = (size_t)pixel_bytes_u64;
+
+    /* Checked before fopen(), so this early return can't leak the FILE */
+    if ((uint64_t)pixel_bytes != pixel_bytes_u64)
+        return -6; // overflow bogus dimensions
+
     FILE* pFile = fopen(pFilename, "wb");
     if (!pFile)
         return -2;  // cannot open file
@@ -79,13 +105,6 @@ int write_tga_image(const char* pFilename, int w, int h, int has_alpha, const ui
         fclose(pFile);
         return -3; // header write failed
     }
-
-    uint64_t bytes_per_pixel = has_alpha ? 4ULL : 3ULL;
-    uint64_t pixel_bytes_u64 = (uint64_t)w * (uint64_t)h * bytes_per_pixel;
-    size_t   pixel_bytes = (size_t)pixel_bytes_u64;
-
-    if ((uint64_t)pixel_bytes != pixel_bytes_u64)
-        return -6; // overflow bogus dimensions
 
     /* allocate one scanline for BGRA/BGR output */
     size_t row_bytes = (size_t)((size_t)w * bytes_per_pixel);
@@ -304,7 +323,7 @@ int transcode_ktx2_file(const void* pKTX2_data, size_t ktx2_data_size, const cha
     if (!ktx2_data_ofs)
         return FALSE;
 
-    memcpy((void*)ktx2_data_ofs, pKTX2_data, ktx2_data_size);
+    memcpy((void*)(uintptr_t)ktx2_data_ofs, pKTX2_data, ktx2_data_size);
 
     uint64_t ktx2_handle = bt_ktx2_open(ktx2_data_ofs, (uint32_t)ktx2_data_size);
     if (!ktx2_handle)
@@ -347,6 +366,18 @@ int transcode_ktx2_file(const void* pKTX2_data, size_t ktx2_data_size, const cha
     printf("is video: %u\n", is_video);
     printf("deblocking filter index: %u\n", deblocking_filter_index);
 
+    // List the KTX2 key/value entries (names are UTF-8, values are raw bytes)
+    uint32_t total_key_values = bt_ktx2_get_total_key_values(ktx2_handle);
+    printf("Total key/values: %u\n", total_key_values);
+    for (uint32_t i = 0; i < total_key_values; i++)
+    {
+        uint32_t name_size = bt_ktx2_get_key_name_size(ktx2_handle, i);
+        uint64_t name_ofs = bt_alloc(name_size + 1);
+        if ((name_ofs) && (bt_ktx2_get_key_name(ktx2_handle, i, name_ofs, name_size + 1))) // + 1: also writes a terminating 0 byte
+            printf("  Key %u: \"%s\", value size: %u bytes\n", i, (const char*)(uintptr_t)name_ofs, bt_ktx2_get_key_value_size(ktx2_handle, i));
+        bt_free(name_ofs);
+    }
+
     assert((width >= 1) && (height >= 1));
     assert(levels >= 1);
     assert((faces == 6) || (faces == 1));
@@ -388,16 +419,18 @@ int transcode_ktx2_file(const void* pKTX2_data, size_t ktx2_data_size, const cha
                     char tga_filename[256];
                     snprintf(tga_filename, sizeof(tga_filename), "transcoded_%s_L%u_Y%u_F%u.tga", pDesc, level_index, layer_index, face_index);
 
-                    uint32_t transcode_buf_size = bt_basis_compute_transcoded_image_size_in_bytes(TF_RGBA32, orig_width, orig_height);
-                    assert(transcode_buf_size);
+                    // Buffer size in bytes (for bt_alloc()), and in the unit bt_ktx2_transcode_image_level() takes (blocks or pixels, not bytes)
+                    uint32_t transcode_buf_size = bt_ktx2_get_level_transcoded_size_in_bytes(ktx2_handle, level_index, layer_index, face_index, BT_TF_RGBA32);
+                    uint32_t transcode_buf_size_in_pixels = bt_ktx2_get_level_transcoded_size_in_blocks_or_pixels(ktx2_handle, level_index, layer_index, face_index, BT_TF_RGBA32);
+                    assert(transcode_buf_size && transcode_buf_size_in_pixels);
 
                     uint64_t transcode_buf_ofs = bt_alloc(transcode_buf_size);
 
                     uint32_t decode_flags = 0;
 
                     if (!bt_ktx2_transcode_image_level(ktx2_handle, level_index, layer_index, face_index,
-                        transcode_buf_ofs, transcode_buf_size / sizeof(uint32_t), // it wants blocks or pixels, not bytes
-                        TF_RGBA32,
+                        transcode_buf_ofs, transcode_buf_size_in_pixels,
+                        BT_TF_RGBA32,
                         decode_flags,
                         0, 0, -1, -1, transcode_state_handle))
                     {
@@ -408,8 +441,28 @@ int transcode_ktx2_file(const void* pKTX2_data, size_t ktx2_data_size, const cha
                         return FALSE;
                     }
 
-                    write_tga_image(tga_filename, orig_width, orig_height, TRUE, (uint8_t*)transcode_buf_ofs);
+                    write_tga_image(tga_filename, orig_width, orig_height, TRUE, (uint8_t*)(uintptr_t)transcode_buf_ofs);
                     printf("Wrote file %s\n", tga_filename);
+
+                    // With a job pool (main() sets one where threads exist): the same transcode, allowed to use the pool, must give the same pixels.
+                    if (bt_get_job_pool_threads())
+                    {
+                        uint64_t pooled_buf_ofs = bt_alloc(transcode_buf_size);
+                        if ((!bt_ktx2_transcode_image_level(ktx2_handle, level_index, layer_index, face_index, pooled_buf_ofs, transcode_buf_size_in_pixels,
+                            BT_TF_RGBA32, decode_flags | BT_DECODE_FLAGS_ALLOW_JOB_POOL, 0, 0, -1, -1, transcode_state_handle)) ||
+                            (memcmp((const void*)(uintptr_t)pooled_buf_ofs, (const void*)(uintptr_t)transcode_buf_ofs, transcode_buf_size) != 0))
+                        {
+                            fprintf(stderr, "The job pool transcode differs from the serial one, or failed\n");
+                            bt_free(pooled_buf_ofs);
+                            bt_free(transcode_buf_ofs);
+                            bt_ktx2_destroy_transcode_state(transcode_state_handle);
+                            bt_ktx2_close(ktx2_handle);
+                            bt_free(ktx2_data_ofs);
+                            return FALSE;
+                        }
+                        printf("  Job pool transcode (%u extra threads) matches\n", bt_get_job_pool_threads());
+                        bt_free(pooled_buf_ofs);
+                    }
 
                     bt_free(transcode_buf_ofs);
                     transcode_buf_ofs = 0;
@@ -423,15 +476,16 @@ int transcode_ktx2_file(const void* pKTX2_data, size_t ktx2_data_size, const cha
                     // Determine the correct ASTC transcode texture format from the ktx2 format
                     uint32_t target_transcode_fmt = bt_basis_get_transcoder_texture_format_from_basis_tex_format(basis_tex_format);
 
-                    uint32_t transcode_buf_size = bt_basis_compute_transcoded_image_size_in_bytes(target_transcode_fmt, orig_width, orig_height);
-                    assert(transcode_buf_size);
+                    uint32_t transcode_buf_size = bt_ktx2_get_level_transcoded_size_in_bytes(ktx2_handle, level_index, layer_index, face_index, target_transcode_fmt);
+                    uint32_t transcode_buf_size_in_blocks = bt_ktx2_get_level_transcoded_size_in_blocks_or_pixels(ktx2_handle, level_index, layer_index, face_index, target_transcode_fmt);
+                    assert(transcode_buf_size && transcode_buf_size_in_blocks);
 
                     uint64_t transcode_buf_ofs = bt_alloc(transcode_buf_size);
 
                     uint32_t decode_flags = 0;
 
                     if (!bt_ktx2_transcode_image_level(ktx2_handle, level_index, layer_index, face_index,
-						transcode_buf_ofs, transcode_buf_size / 16, // API wants blocks or pixels, not bytes - ASTC is always 16 bytes per block
+                        transcode_buf_ofs, transcode_buf_size_in_blocks,
                         target_transcode_fmt,
                         decode_flags,
                         0, 0, -1, -1, transcode_state_handle))
@@ -443,7 +497,7 @@ int transcode_ktx2_file(const void* pKTX2_data, size_t ktx2_data_size, const cha
                         return FALSE;
                     }
 
-                    write_astc_file(astc_filename, (void*)transcode_buf_ofs, block_width, block_height, orig_width, orig_height);
+                    write_astc_file(astc_filename, (void*)(uintptr_t)transcode_buf_ofs, block_width, block_height, orig_width, orig_height);
                     printf("Wrote .astc file %s\n", astc_filename);
 
                     bt_free(transcode_buf_ofs);
@@ -494,7 +548,7 @@ int test_2D()
     }
 
     // Copy the test image into the allocated memory
-    memcpy((void*)img_ofs, pSrc_image, W * H * 4);
+    memcpy((void*)(uintptr_t)img_ofs, pSrc_image, W * H * 4);
 
     // Supply the image to the compressor - it'll immediately make a copy of the data
     if (!bu_comp_params_set_image_rgba32(comp_params, 0, img_ofs, W, H, W * 4))
@@ -516,15 +570,34 @@ int test_2D()
     uint32_t quality_level = 85;
     uint32_t effort_level = 2;
 
-    uint32_t flags = BU_COMP_FLAGS_KTX2_OUTPUT | BU_COMP_FLAGS_SRGB |
+    uint64_t flags = BU_COMP_FLAGS_KTX2_OUTPUT | BU_COMP_FLAGS_SRGB |
         BU_COMP_FLAGS_THREADED | BU_COMP_FLAGS_GEN_MIPS_CLAMP |
         BU_COMP_FLAGS_PRINT_STATS | BU_COMP_FLAGS_PRINT_STATUS;
 
+    // Optionally enable the unified LRDO level (0-100, 0=off; the CLI's -lrdo). It lives in flag bits 34-40, so flags must be a uint64_t.
+    // XUASTC LDR and XUBC7 use it (higher = smaller files at lower quality), other formats ignore it. bu_is_lrdo_supported() says
+    // whether it has an effect for a format in this build (XUASTC LDR LRDO is build-optional).
+    // Note: for XUASTC LDR 8x5 (a 40-texel block size), an LRDO level > 20 also enables SCD + the deblocking filter in the default
+    // deblocking mode, so this example's output differs from LRDO 0 by more than just the LRDO.
+    uint32_t lrdo_level = 30;
+    if (bu_is_lrdo_supported(basis_tex_format))
+        flags |= bu_comp_flags_lrdo_level(lrdo_level);
+    printf("LRDO supported for format %u: %u, known flags: 0x%llX\n", basis_tex_format, bu_is_lrdo_supported(basis_tex_format), (unsigned long long)bu_get_known_flags());
+
     if (!bu_compress_texture(comp_params, basis_tex_format, quality_level, effort_level, flags, 0.0f))
     {
-        fprintf(stderr, "bu_compress_texture() failed\n");
+        char msg[256];
+        const uint32_t err = bu_comp_params_get_error(comp_params);
+        bu_get_error_string(err, (uint64_t)(uintptr_t)msg, sizeof(msg));
+        fprintf(stderr, "bu_compress_texture() failed, error %u: %s\n", err, msg);
         return EXIT_FAILURE;
     }
+
+    // Quality statistics of the first mipmap level, measured on the transcoded output
+    printf("Transcoded RGB PSNR: %3.3f dB, luma 709 PSNR: %3.3f dB, BC7 RGB PSNR: %3.3f dB\n",
+        bu_comp_params_get_stat(comp_params, BU_STAT_RGB_AVG_PSNR),
+        bu_comp_params_get_stat(comp_params, BU_STAT_LUMA_709_PSNR),
+        bu_comp_params_get_stat(comp_params, BU_STAT_BC7_RGB_AVG_PSNR));
 
     // Retrieve the compressed .KTX2 file data
     uint64_t comp_size = bu_comp_params_get_comp_data_size(comp_params);
@@ -534,7 +607,7 @@ int test_2D()
         return EXIT_FAILURE;
     }
 
-    void* pComp_data = (void*)bu_comp_params_get_comp_data_ofs(comp_params);
+    void* pComp_data = (void*)(uintptr_t)bu_comp_params_get_comp_data_ofs(comp_params);
     if (!pComp_data)
     {
         fprintf(stderr, "bu_comp_params_get_comp_data_ofs() failed\n");
@@ -592,7 +665,7 @@ int test_2D_array(BOOL tex_video_flag, int L, BOOL mipmap_flag)
         }
 
         // Copy the test image into the allocated memory
-        memcpy((void*)img_ofs, pSrc_image, W * H * 4);
+        memcpy((void*)(uintptr_t)img_ofs, pSrc_image, W * H * 4);
 
         // Supply the image to the compressor - it'll immediately make a copy of the data
         if (!bu_comp_params_set_image_rgba32(comp_params, layer, img_ofs, W, H, W * 4))
@@ -614,7 +687,7 @@ int test_2D_array(BOOL tex_video_flag, int L, BOOL mipmap_flag)
     uint32_t quality_level = 100;
     uint32_t effort_level = 4;
 
-    uint32_t flags = BU_COMP_FLAGS_KTX2_OUTPUT | BU_COMP_FLAGS_SRGB |
+    uint64_t flags = BU_COMP_FLAGS_KTX2_OUTPUT | BU_COMP_FLAGS_SRGB |
         BU_COMP_FLAGS_THREADED |
         BU_COMP_FLAGS_PRINT_STATS | BU_COMP_FLAGS_PRINT_STATUS;
         
@@ -640,7 +713,7 @@ int test_2D_array(BOOL tex_video_flag, int L, BOOL mipmap_flag)
         return EXIT_FAILURE;
     }
 
-    void* pComp_data = (void*)bu_comp_params_get_comp_data_ofs(comp_params);
+    void* pComp_data = (void*)(uintptr_t)bu_comp_params_get_comp_data_ofs(comp_params);
     if (!pComp_data)
     {
         fprintf(stderr, "bu_comp_params_get_comp_data_ofs() failed\n");
@@ -666,6 +739,8 @@ int test_2D_array(BOOL tex_video_flag, int L, BOOL mipmap_flag)
 
 int main(int argc, char **argv)
 {
+    basisu_print_debug_build_banner(); // first line of Debug builds: "DEBUG build (assertions enabled)" (encoder/basisu_debug_build.h)
+
     (void)argc;
     (void)argv;
     printf("example_capi.c:\n");
@@ -674,17 +749,30 @@ int main(int argc, char **argv)
     printf("bu_init:\n");
 	bu_init();
 	
-	// bu_init() already does this for us, but it's harmless to call again.
+	// bu_init() already does this for us, but it's harmless to call again (the flag is ignored; bu_init() already chose).
     printf("bt_init:\n");
-	bt_init();
+	bt_init(TRUE);
 
     // Control debug output from the compressor
     bu_enable_debug_printf(FALSE);
+
+    // Opt-in multithreaded transcoding: a job pool with 3 extra worker threads, where this build has threads (native, threaded WASI). The
+    // transcodes below also run once with BT_DECODE_FLAGS_ALLOW_JOB_POOL and check the output is the same.
+    printf("Transcoder capabilities: 0x%X, job pool supported: %u\n", bt_get_capabilities(), bt_is_job_pool_supported());
+    if (bt_is_job_pool_supported())
+    {
+        if (!bt_set_job_pool_threads(3))
+        {
+            fprintf(stderr, "bt_set_job_pool_threads(3) failed!\n");
+            return EXIT_FAILURE;
+        }
+    }
 
     // simple 2D
     if (test_2D() != EXIT_SUCCESS)
     {
         fprintf(stderr, "test_2D() failed!\n");
+        bt_set_job_pool_threads(0);
         return EXIT_FAILURE;
     }
 
@@ -692,6 +780,7 @@ int main(int argc, char **argv)
     if (test_2D_array(FALSE, 8, FALSE) != EXIT_SUCCESS)
     {
         fprintf(stderr, "test_2D_array() (array mode) failed!\n");
+        bt_set_job_pool_threads(0);
         return EXIT_FAILURE;
     }
 
@@ -699,8 +788,12 @@ int main(int argc, char **argv)
     if (test_2D_array(TRUE, 8, TRUE) != EXIT_SUCCESS)
     {
         fprintf(stderr, "test_2D_array() (texture video mode) failed!\n");
+        bt_set_job_pool_threads(0);
         return EXIT_FAILURE;
     }
+
+    // Stop and join the job pool's threads before exiting.
+    bt_set_job_pool_threads(0);
 
     printf("Success\n");
 

@@ -1,0 +1,18 @@
+<Project>
+  <PropertyGroup>
+    <!-- Unity 2021.2+ / Unity 6 / Godot 4.x compatible C# 9.0 baseline -->
+    <LangVersion>9.0</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <Deterministic>true</Deterministic>
+    <EnableNETAnalyzers>true</EnableNETAnalyzers>
+    <AnalysisLevel>latest</AnalysisLevel>
+    <Company>Binomial LLC</Company>
+    <Product>Basis Universal</Product>
+    <Copyright>Copyright (C) 2019-2026 Binomial LLC. All Rights Reserved.</Copyright>
+    <!-- Suppress style rules that clash with C++/Rust 1-to-1 symbol parity -->
+    <NoWarn>$(NoWarn);CA1707;CA1051;CA1819;CA1814;CA1034;CA1062;CA1711;CA1720;CA1028;CA1815;CA2225;CA1066;CA1805;CA1024;CA1716;CA1822</NoWarn>
+  </PropertyGroup>
+</Project>

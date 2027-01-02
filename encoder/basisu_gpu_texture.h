@@ -126,6 +126,7 @@ namespace basisu
 		// Unpacks LDR textures only. Asserts and returns false otherwise.
 		// astc_srgb: true to use the ASTC sRGB decode profile, false for linear. 
 		// For XUASTC LDR, this should match what was used during encoding. For ETC1S/UASTC LDR 4x4, this should be false.
+		// If a block fails to decode (e.g. an invalid ASTC block), this keeps going and returns false; that block's pixels are undefined (see unpack_block()).
 		bool unpack(image& img, bool astc_srgb) const;
 
 		// Unpacks HDR textures only. Asserts and returns false otherwise.
@@ -152,7 +153,30 @@ namespace basisu
 	// KTX1 file writing - compatible with ARM's astcenc tool, and some other tools.
 	// Note astc_linear_flag used to be always effectively true in older code. It's ignored for ASTC HDR formats.
 	bool create_ktx_texture_file(uint8_vec &ktx_data, const basisu::vector<gpu_image_vec>& gpu_images, bool cubemap_flag, bool astc_srgb_flag);
-	
+
+	// The GL description of a raw-payload KTX1 texture, for create_ktx_texture_file_raw(). Compressed formats: glType 0, glFormat 0,
+	// glTypeSize 1, bytes_per_pixel 0 and the block fields set. Uncompressed: the GL type/format enums, glTypeSize (1 for byte
+	// types, 2 for packed 16-bit types, ...) and bytes_per_pixel.
+	struct ktx1_raw_format
+	{
+		uint32_t m_gl_type = 0;
+		uint32_t m_gl_type_size = 1;
+		uint32_t m_gl_format = 0;
+		uint32_t m_gl_internal_format = 0;
+		uint32_t m_gl_base_internal_format = 0;
+
+		uint32_t m_bytes_per_pixel = 0;		// uncompressed: bytes per pixel; 0 for compressed
+		uint32_t m_block_width = 0, m_block_height = 0, m_bytes_per_block = 0;	// compressed
+		uint32_t m_min_blocks_x = 1, m_min_blocks_y = 1;						// compressed: e.g. 2 for PVRTC1
+	};
+
+	// KTX1 writer for already-packed payloads (any format the caller can describe with ktx1_raw_format), sharing the header code
+	// with create_ktx_texture_file(). images is indexed (layer * faces + face) * num_levels + level; each must be exactly the
+	// level's tight size: blocks in raster order, or uncompressed rows of width * bytes_per_pixel with no padding (this writer pads
+	// rows to 4 bytes, as KTX1 requires). num_layers is the number of cubes for cubemaps. No key/value data. Returns false on bad input.
+	bool create_ktx_texture_file_raw(uint8_vec& ktx_data, const ktx1_raw_format& f, uint32_t width, uint32_t height,
+		uint32_t num_layers, bool cubemap_flag, uint32_t num_levels, const basisu::vector<uint8_vec>& images);
+
 	bool does_dds_support_format(texture_format fmt);
 
 	// Returns true if create_ktx_texture_file() can write this (compressed) texture
@@ -189,20 +213,23 @@ namespace basisu
 	// (BC4/BC5/BC6H/etc.). decode_flags is passed straight to
 	// ktx2_transcoder::transcode_image_level() (a cDecodeFlags* bitmask), letting the
 	// caller control the transcode -- e.g. force/disable deblocking, high quality, etc.
-	bool transcode_ktx2_to_dds(basist::ktx2_transcoder& transcoder, basist::transcoder_texture_format fmt, uint8_vec& dds_data, int srgb_mode = -1, uint32_t decode_flags = 0);
+	// channel0/channel1 are passed straight to transcode_image_level() too: source channels (0-3 = R,G,B,A) for BC4/EAC R11
+	// (channel0) and BC5/EAC RG11 (both); -1 = auto (the default): BC4/R11 R; BC5/RG11 R,G, or R,A if a .ktx2/.basis written by basisu has alpha. (EAC R11/RG11: only
+	// transcode_ktx2_to_ktx().) Ignored for HDR and other formats. A value above 3 (or ETC1S channel 3 without alpha) makes those transcodes fail.
+	bool transcode_ktx2_to_dds(basist::ktx2_transcoder& transcoder, basist::transcoder_texture_format fmt, uint8_vec& dds_data, int srgb_mode = -1, uint32_t decode_flags = 0, int channel0 = -1, int channel1 = -1);
 
 	// Like transcode_ktx2_to_dds(), but serializes a KTX1 (.ktx) file instead, via
-	// create_ktx_texture_file(). COMPRESSED formats only -- BC1-7, ETC1/ETC2,
+	// create_ktx_texture_file(). COMPRESSED formats only -- BC1-7, ETC1/ETC2 RGB/ETC2 RGBA,
 	// ETC2 EAC R11/RG11, PVRTC1, PVRTC2 (RGBA), ASTC LDR/HDR, UASTC; uncompressed
 	// (RGBA32/half/float) is not supported here yet. fmt must pass
 	// does_ktx_support_format(). Supports 2D, 2D arrays, cubemaps, and cubemap
 	// arrays (with or without mips). srgb_mode is as above; it selects the sRGB GL
 	// enum variants for the formats that have them (BC1/BC3/BC7, ETC2, PVRTC1, ASTC LDR)
-	// and is ignored for formats with no sRGB variant (BC4/BC5/BC6H/ETC1/PVRTC2). decode_flags is
-	// passed straight to transcode_image_level() (a cDecodeFlags* bitmask). The
+	// and is ignored for formats with no sRGB variant (BC4/BC5/BC6H/ETC1/PVRTC2/ASTC HDR). decode_flags is
+	// passed straight to transcode_image_level() (a cDecodeFlags* bitmask), and channel0/channel1 as above. The
 	// transcoder need only have been init()'d. Returns false (and clears ktx_data)
 	// on any error.
-	bool transcode_ktx2_to_ktx(basist::ktx2_transcoder& transcoder, basist::transcoder_texture_format fmt, uint8_vec& ktx_data, int srgb_mode = -1, uint32_t decode_flags = 0);
+	bool transcode_ktx2_to_ktx(basist::ktx2_transcoder& transcoder, basist::transcoder_texture_format fmt, uint8_vec& ktx_data, int srgb_mode = -1, uint32_t decode_flags = 0, int channel0 = -1, int channel1 = -1);
 
 	// Currently reads 2D 32bpp RGBA, 16-bit HALF RGBA, or 32-bit FLOAT RGBA, with or without mipmaps. No tex arrays or cubemaps, yet.
 	bool read_uncompressed_dds_file(const char* pFilename, basisu::vector<image>& ldr_mips, basisu::vector<imagef>& hdr_mips);
@@ -238,7 +265,24 @@ namespace basisu
 	// For ETC1, use in basisu_etc.h: bool unpack_etc1(const etc_block& block, color_rgba *pDst, bool preserve_alpha)
 	void unpack_etc2_eac(const void *pBlock_bits, color_rgba *pPixels);
 
-	bool unpack_bc6h(const void* pSrc_block, void* pDst_block, bool is_signed, uint32_t dest_pitch_in_halfs = 4 * 3); // full format, outputs HALF values, RGB texels only (not RGBA)
+	// Full ETC2 RGB color block decoder (COMPRESSED_RGB8_ETC2/SRGB8_ETC2, and the second 8 bytes of RGBA8_ETC2_EAC): individual,
+	// differential, T, H and planar modes, per the Khronos Data Format Specification section 22.1 (GL ES 3.0 Appendix C.1.1).
+	// pBlock points to the 8-byte block, pPixels receives 16 pixels in row-major order with alpha=255. Total: every 64-bit pattern
+	// is a valid ETC2 RGB block, so this always returns true.
+	bool unpack_etc2_rgb(const void* pBlock, color_rgba* pPixels);
+
+	// The mode an 8-byte ETC1/ETC2 RGB block (any alignment) uses, as unpack_etc2_rgb() decodes it: D (diff) bit 0 = individual, else R base5+delta3
+	// overflowing [0,31] = T, else G = H, else B = planar, else differential. Never fails.
+	enum class etc2_rgb_block_mode { cIndividual, cDifferential, cT, cH, cPlanar };
+	etc2_rgb_block_mode get_etc2_rgb_block_mode(const void* pBlock);
+
+	// True for a plain ETC1 block (individual, or differential without overflow), which ETC1-only hardware (GL_ETC1_RGB8_OES) can decode.
+	inline bool is_etc1_compatible_block(const void* pBlock)
+	{
+		const etc2_rgb_block_mode m = get_etc2_rgb_block_mode(pBlock);
+		return (m == etc2_rgb_block_mode::cIndividual) || (m == etc2_rgb_block_mode::cDifferential);
+	}
+
 	void unpack_atc(const void* pBlock_bits, color_rgba* pPixels);
 	// We only support CC_MIXED non-alpha blocks here because that's the only mode the transcoder uses at the moment.
 	bool unpack_fxt1(const void* p, color_rgba* pPixels);
@@ -248,12 +292,30 @@ namespace basisu
 	void unpack_etc2_eac_rg(const void* p, color_rgba* pPixels);
 	
 	// unpack_block() is primarily intended to unpack texture data created by the transcoder.
-	// For some texture formats (like ETC2 RGB, PVRTC2, FXT1) it's not yet a complete implementation.
+	// For some texture formats (like PVRTC2, FXT1) it's not yet a complete implementation.
 	// Unpacks LDR texture formats only.
+	//
+	// ASTC (unpack_block() and unpack_block_hdr()): every ASTC block, LDR (linear and sRGB) and HDR, is decoded exactly once by one decoder,
+	// chosen by BASISU_USE_GOOGLE_ASTC_DECODER in basisu_gpu_texture.cpp: Google's ASTC decoder (default), else astc_helpers. An invalid or
+	// corrupt ASTC block (or, in the LDR profile, an HDR block: an HDR void-extent or any partition declaring an HDR endpoint mode, whether or
+	// not a texel uses it; stricter than the spec's per-texel error color, because some hardware supports only the LDR profile) makes these
+	// functions return false; they don't assert on block data. All block_width * block_height texels are then the error color, magenta: (255, 0, 255, 255) from
+	// unpack_block(), (1, 0, 1, 1) from unpack_block_hdr().
 	bool unpack_block(texture_format fmt, const void *pBlock, color_rgba *pPixels, bool astc_srgb);
 
-	// Unpacks HDR texture formats only.
+	// Unpacks HDR texture formats only. Every ASTC HDR block size (4x4, 6x6, 5x4-12x12) and UASTC HDR 4x4 decodes with the same decoder
+	// (Google's by default), so the ASTC notes above apply to all of them.
 	bool unpack_block_hdr(texture_format fmt, const void* pBlock, vec4F* pPixels);
+
+	// Classifies one ASTC block (any valid 2D block size) with the same decoder unpack_block() / unpack_block_hdr() use (selected by
+	// BASISU_USE_GOOGLE_ASTC_DECODER), without decoding texels: cInvalid if that decoder's HDR-profile decode rejects it; cHDR if any partition
+	// declares an HDR color endpoint mode (whether or not a texel uses it) or it's an HDR void-extent (owner's definition of an HDR block);
+	// else cLDR. A cHDR block always fails in the LDR profile (unpack_block()), so in an LDR texture the invalid blocks are exactly the cInvalid
+	// plus the cHDR ones. For choosing the LDR/HDR profile before decoding when a container doesn't say, and for block statistics; it never
+	// produces texels (decode with unpack_block() / unpack_block_hdr(), which fill a failed block with the error color). Doesn't assert on
+	// block data.
+	enum class astc_block_kind { cInvalid, cLDR, cHDR };
+	astc_block_kind get_astc_block_kind(const void* pBlock, uint32_t block_width, uint32_t block_height);
 	
 	bool read_astc_file(const uint8_t* pImage_data, size_t image_data_size, vector2D<astc_helpers::astc_block>& blocks, uint32_t& block_width, uint32_t& block_height, uint32_t& width, uint32_t& height);
 	bool read_astc_file(const char* pFilename, vector2D<astc_helpers::astc_block>& blocks, uint32_t& block_width, uint32_t& block_height, uint32_t& width, uint32_t& height);

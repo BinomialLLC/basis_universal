@@ -8,6 +8,25 @@
 #include <math.h>
 #include <fenv.h>
 
+// The primary BASIST_ASSERT, BASISU_NOTE_UNUSED, and BASISU_DEBUG_CHECKS definitions are in basisu.h;
+// the same defaults are repeated here so this header stays self-contained.
+#ifndef BASIST_ASSERT
+#define BASIST_ASSERT assert
+#endif
+#ifndef BASISU_NOTE_UNUSED
+#define BASISU_NOTE_UNUSED(x) (void)(x)
+#endif
+#ifndef BASISU_DEBUG_CHECKS
+	#if ((defined(_DEBUG) && ((0 - _DEBUG - 1) != -1)) || (defined(DEBUG) && ((0 - DEBUG - 1) != -1))) && !defined(NDEBUG)
+		#define BASISU_DEBUG_CHECKS 1
+	#else
+		#define BASISU_DEBUG_CHECKS 0
+	#endif
+#endif
+#if BASISU_DEBUG_CHECKS && defined(NDEBUG)
+	#error "BASISU_DEBUG_CHECKS=1 requires NDEBUG to be undefined (assert/BASIST_ASSERT checks inside BASISU_DEBUG_CHECKS blocks would be compiled out)."
+#endif
+
 namespace astc_helpers
 {
 	const uint32_t MIN_GRID_DIM = 2; // the minimum dimension of a block's weight grid
@@ -190,13 +209,13 @@ namespace astc_helpers
 	};
 		
 	// Open interval
-	inline int bounds_check(int v, int l, int h) { (void)v; (void)l; (void)h; assert(v >= l && v < h); return v; }
-	inline uint32_t bounds_check(uint32_t v, uint32_t l, uint32_t h) { (void)v; (void)l; (void)h; assert(v >= l && v < h); return v; }
+	inline int bounds_check(int v, int l, int h) { (void)v; (void)l; (void)h; BASIST_ASSERT(v >= l && v < h); return v; }
+	inline uint32_t bounds_check(uint32_t v, uint32_t l, uint32_t h) { (void)v; (void)l; (void)h; BASIST_ASSERT(v >= l && v < h); return v; }
 
 	inline uint32_t get_bits(uint32_t val, int low, int high)
 	{
 		const int num_bits = (high - low) + 1;
-		assert((num_bits >= 1) && (num_bits <= 32));
+		BASIST_ASSERT((num_bits >= 1) && (num_bits <= 32));
 
 		val >>= low;
 		if (num_bits != 32)
@@ -208,8 +227,8 @@ namespace astc_helpers
 	// Returns the number of levels in the given ISE range.
 	inline uint32_t get_ise_levels(uint32_t ise_range) 
 	{ 
-		assert(ise_range < TOTAL_ISE_RANGES);
-		assert(g_bise_levels[ise_range] == ((1 + 2 * g_ise_range_table[ise_range][1] + 4 * g_ise_range_table[ise_range][2]) << g_ise_range_table[ise_range][0]));
+		BASIST_ASSERT(ise_range < TOTAL_ISE_RANGES);
+		BASIST_ASSERT(g_bise_levels[ise_range] == ((1 + 2 * g_ise_range_table[ise_range][1] + 4 * g_ise_range_table[ise_range][2]) << g_ise_range_table[ise_range][0]));
 		return g_bise_levels[ise_range];
 	}
 
@@ -224,13 +243,13 @@ namespace astc_helpers
 		
 	inline uint32_t weight_interpolate(uint32_t l, uint32_t h, uint32_t w)
 	{
-		assert(w <= MAX_WEIGHT_INTERPOLANT_VALUE);
+		BASIST_ASSERT(w <= MAX_WEIGHT_INTERPOLANT_VALUE);
 		return (l * (64 - w) + h * w + 32) >> 6;
 	}
 
 	inline void set_ldr_solid_block(log_astc_block& blk, uint32_t r, uint32_t g, uint32_t b, uint32_t a)
 	{
-		assert((r | g | b | a) <= 255);
+		BASIST_ASSERT((r | g | b | a) <= 255);
 
 		blk.clear();
 
@@ -242,6 +261,9 @@ namespace astc_helpers
 	}
 
 	void encode_bise(uint32_t* pDst, const uint8_t* pSrc_vals, uint32_t bit_pos, int num_vals, int range, uint32_t *pStats = nullptr);
+
+	// Faster version of encode_bise(), identical output.
+	void encode_bise_fast(uint32_t* pDst, const uint8_t* pSrc_vals, uint32_t bit_pos, int num_vals, int range, uint32_t* pStats = nullptr);
 
 	struct pack_stats
 	{
@@ -259,8 +281,23 @@ namespace astc_helpers
 		cValidateSkipFinalEndpointWeightPacking = 2,
 	};
 	
-	// Packs a logical to physical ASTC block. Note this does not validate the block's dimensions (use is_valid_block_size()), just the grid dimensions.
-	bool pack_astc_block(astc_block &phys_block, const log_astc_block& log_block, int* pExpected_endpoint_range = nullptr, pack_stats *pStats = nullptr, uint32_t validate_flags = 0);
+	// Packs a logical to physical ASTC block.
+	// WARNING: This function does not take (blk_width, blk_height), so it only validates the weight grid itself and NOT that
+	// log_block.m_grid_width <= blk_width && log_block.m_grid_height <= blk_height. Callers must validate the block size (use
+	// is_valid_block_size()) and ensure the weight grid fits within the target block dimensions, or decoders will reject the block.
+	bool pack_astc_block(astc_block &phys_block, const log_astc_block& log_block, int* pExpected_endpoint_range = nullptr, pack_stats *pStats = nullptr, uint32_t pack_flags = 0);
+
+	// Streamlined pack_astc_block() (identical output) for the XUASTC LDR transcoder, whose logical blocks are always valid: no validation in release builds,
+	// the header is built directly, fast BISE encoder. pack_astc_block() stays unchanged as the reference; Debug builds verify the two match.
+	// PRECONDITION: only for logical blocks produced by the XUASTC LDR decoders. Invalid logical blocks (from any other source) are undefined behavior in release builds.
+	bool pack_astc_block_xuastc_ldr(astc_block& phys_block, const log_astc_block& log_block);
+
+	// Regression test (see basisu_test -pack_random): packs num_iters logical blocks with cfg_log_block's configuration (solid color, or grid dims, ISE ranges,
+	// dual plane/CCS, partition count and CEM) and random partition seeds/endpoint/weight values (plus all-min and all-max blocks), using both pack_astc_block()
+	// and pack_astc_block_xuastc_ldr(). Returns the number of blocks where the configuration was rejected or the packed bytes differed (0 = pass).
+	// The random numbers come from the caller: pRand_func(pRand_data) returns 32 random bits.
+	typedef uint32_t (*test_rand_func)(void* pRand_data);
+	uint32_t test_pack_astc_block_xuastc_ldr(const log_astc_block& cfg_log_block, uint32_t num_iters, test_rand_func pRand_func, void* pRand_data);
 
 	// Pack LDR void extent (really solid color) blocks. For LDR, pass in (val | (val << 8)) for each component.
 	void pack_void_extent_ldr(astc_block& blk, uint16_t r, uint16_t g, uint16_t b, uint16_t a, pack_stats *pStats = nullptr);
@@ -307,7 +344,7 @@ namespace astc_helpers
 	bool block_has_any_ldr_cems(const log_astc_block& log_blk);
 	
 	// Returns the # of endpoint values for the given CEM.
-	inline uint32_t get_num_cem_values(uint32_t cem) { assert(cem <= 15); return 2 + 2 * (cem >> 2); }
+	inline uint32_t get_num_cem_values(uint32_t cem) { BASIST_ASSERT(cem <= 15); return 2 + 2 * (cem >> 2); }
 
 	struct dequant_table
 	{
@@ -347,25 +384,25 @@ namespace astc_helpers
 
 		const dequant_table& get_weight_tab(uint32_t range) const
 		{
-			assert((range >= FIRST_VALID_WEIGHT_ISE_RANGE) && (range <= LAST_VALID_WEIGHT_ISE_RANGE));
+			BASIST_ASSERT((range >= FIRST_VALID_WEIGHT_ISE_RANGE) && (range <= LAST_VALID_WEIGHT_ISE_RANGE));
 			return m_weights[range - FIRST_VALID_WEIGHT_ISE_RANGE];
 		}
 
 		dequant_table& get_weight_tab(uint32_t range)
 		{
-			assert((range >= FIRST_VALID_WEIGHT_ISE_RANGE) && (range <= LAST_VALID_WEIGHT_ISE_RANGE));
+			BASIST_ASSERT((range >= FIRST_VALID_WEIGHT_ISE_RANGE) && (range <= LAST_VALID_WEIGHT_ISE_RANGE));
 			return m_weights[range - FIRST_VALID_WEIGHT_ISE_RANGE];
 		}
 
 		const dequant_table& get_endpoint_tab(uint32_t range) const
 		{
-			assert((range >= FIRST_VALID_ENDPOINT_ISE_RANGE) && (range <= LAST_VALID_ENDPOINT_ISE_RANGE));
+			BASIST_ASSERT((range >= FIRST_VALID_ENDPOINT_ISE_RANGE) && (range <= LAST_VALID_ENDPOINT_ISE_RANGE));
 			return m_endpoints[range - FIRST_VALID_ENDPOINT_ISE_RANGE];
 		}
 
 		dequant_table& get_endpoint_tab(uint32_t range)
 		{
-			assert((range >= FIRST_VALID_ENDPOINT_ISE_RANGE) && (range <= LAST_VALID_ENDPOINT_ISE_RANGE));
+			BASIST_ASSERT((range >= FIRST_VALID_ENDPOINT_ISE_RANGE) && (range <= LAST_VALID_ENDPOINT_ISE_RANGE));
 			return m_endpoints[range - FIRST_VALID_ENDPOINT_ISE_RANGE];
 		}
 
@@ -454,7 +491,7 @@ namespace astc_helpers
 	// However, this is not lossless in the general sense.
 	inline half_float qlog16_to_half(int k)
 	{
-		assert((k >= 0) && (k <= 0xFFFF));
+		BASIST_ASSERT((k >= 0) && (k <= 0xFFFF));
 
 		int E = (k & 0xF800) >> 11;
 		int M = k & 0x7FF;
@@ -487,6 +524,7 @@ namespace astc_helpers
 	bool decode_block(const log_astc_block& log_blk, void* pPixels, uint32_t blk_width, uint32_t blk_height, decode_mode dec_mode);
 
 	// Assuming the ASTC logical block is valid, this checks for the extra XUASTC LDR constraints.
+	// WARNING: coarse filter only, NOT a complete XUASTC LDR subset check - see the comment at the definition.
 	bool is_block_xuastc_ldr(const log_astc_block& log_blk);
 	
 	// XUASTC LDR only - primary assumption is the logical block comes directly from our supercompressor. DO NOT call on general ASTC blocks.
@@ -583,9 +621,9 @@ namespace astc_helpers
 	// 8-bit linear8 or sRGB8, le/he are [0,255], w is [0,64]
 	inline int channel_interpolate(int le, int he, int w, bool astc_srgb_decode)
 	{
-		assert((w >= 0) && (w <= 64));
-		assert((le >= 0) && (le <= 255));
-		assert((he >= 0) && (he <= 255));
+		BASIST_ASSERT((w >= 0) && (w <= 64));
+		BASIST_ASSERT((le >= 0) && (le <= 255));
+		BASIST_ASSERT((he >= 0) && (he <= 255));
 
 		if (astc_srgb_decode)
 		{
@@ -678,7 +716,7 @@ namespace astc_helpers
 	{
 		uint8_t* pBuf = reinterpret_cast<uint8_t*>(pDst);
 
-		assert(codesize <= 9);
+		BASIST_ASSERT(codesize <= 9);
 		if (codesize)
 		{
 			uint32_t byte_bit_offset = bit_offset & 7;
@@ -702,8 +740,8 @@ namespace astc_helpers
 	// Writes bits to output in an endian safe way
 	static inline void astc_set_bits(uint32_t* pOutput, uint32_t& bit_pos, uint32_t value, uint32_t total_bits)
 	{
-		assert(total_bits <= 31);
-		assert(value < (1u << total_bits));
+		BASIST_ASSERT(total_bits <= 31);
+		BASIST_ASSERT(value < (1u << total_bits));
 
 		uint8_t* pBytes = reinterpret_cast<uint8_t*>(pOutput);
 
@@ -746,7 +784,7 @@ namespace astc_helpers
 		// Encode the quints, by inverting the bit manipulations done by the decoder, converting 3 quints into 7-bits.
 		// See https://www.khronos.org/registry/DataFormat/specs/1.2/dataformat.1.2.html#astc-integer-sequence-encoding
 
-		assert(quints < 125);
+		BASIST_ASSERT(quints < 125);
 		const int T = g_astc_quint_encode[quints];
 
 		// Now interleave the 7 encoded quint bits with the bits to form the encoded output. See table 95-96.
@@ -783,7 +821,7 @@ namespace astc_helpers
 		// Encode the trits, by inverting the bit manipulations done by the decoder, converting 5 trits into 8-bits.
 		// See https://www.khronos.org/registry/DataFormat/specs/1.2/dataformat.1.2.html#astc-integer-sequence-encoding
 
-		assert(trits < 243);
+		BASIST_ASSERT(trits < 243);
 		const int T = g_astc_trit_encode[trits];
 
 		// Now interleave the 8 encoded trit bits with the bits to form the encoded output. See table 94.
@@ -809,11 +847,12 @@ namespace astc_helpers
 		else if (g_ise_range_table[range][2])
 			group_size = 3;
 
-#ifndef NDEBUG
+#if BASISU_DEBUG_CHECKS
 		const uint32_t num_levels = get_ise_levels(range);
+		BASISU_NOTE_UNUSED(num_levels);
 		for (int i = 0; i < num_vals; i++)
 		{
-			assert(pSrc_vals[i] < num_levels);
+			BASIST_ASSERT(pSrc_vals[i] < num_levels);
 		}
 #endif
 
@@ -859,7 +898,240 @@ namespace astc_helpers
 		return v;
 	}
 
-	static inline bool is_packable(int value, int num_bits) { assert((num_bits >= 1) && (num_bits < 31)); return (value >= 0) && (value < (1 << num_bits)); }
+	// Fast BISE packing (currently only used by the XUASTC LDR->ASTC transcoder, via pack_astc_block_xuastc_ldr()).
+	// Produces output identical to encode_bise(), but accumulates the bits into a 128-bit (lo/hi) accumulator: each trit group (5 values, <= 38 bits),
+	// quint group (3 values, <= 22 bits) or bits-only value (<= 8 bits) is formed as one integer and inserted with a single shift/OR.
+
+	// ORs v into the 128-bit accumulator at bit_pos. v must be < 2^40. Bits landing at positions >= 128 are discarded (like encode_bise()'s temp[4]).
+	static inline void astc_acc128_insert(uint64_t& lo, uint64_t& hi, uint32_t bit_pos, uint64_t v)
+	{
+		BASIST_ASSERT(v < (1ull << 40));
+
+		if (bit_pos < 64)
+		{
+			lo |= v << bit_pos;
+			hi |= (v >> 1) >> (63 - bit_pos); // the bits of v that straddle into hi, never shifts by 64 or more
+		}
+		else if (bit_pos < 128)
+		{
+			hi |= v << (bit_pos - 64);
+		}
+	}
+
+	// Returns the 5*n+8 bit encoding of a group of 5 values, bit-identical to what astc_encode_trits() writes (see table 94).
+	static inline uint64_t astc_encode_trit_group(const uint8_t* pVals, uint32_t n)
+	{
+		const uint32_t bit_mask = (1u << n) - 1;
+		const uint32_t v0 = pVals[0], v1 = pVals[1], v2 = pVals[2], v3 = pVals[3], v4 = pVals[4];
+
+		const uint32_t trits = (v0 >> n) + (v1 >> n) * 3 + (v2 >> n) * 9 + (v3 >> n) * 27 + (v4 >> n) * 81;
+		BASIST_ASSERT(trits < 243);
+		const uint32_t T = g_astc_trit_encode[trits];
+
+		// First part: 2*n+2 bits
+		const uint32_t part0 = (v0 & bit_mask) | ((T & 3) << n) | ((v1 & bit_mask) << (2 + n));
+
+		// Second part: 3*n+6 bits
+		const uint32_t part1 = ((T >> 2) & 3) | ((v2 & bit_mask) << 2) | (((T >> 4) & 1) << (2 + n)) | ((v3 & bit_mask) << (3 + n)) |
+			(((T >> 5) & 3) << (3 + n * 2)) | ((v4 & bit_mask) << (5 + n * 2)) | ((T >> 7) << (5 + n * 3));
+
+		return (uint64_t)part0 | ((uint64_t)part1 << (n * 2 + 2));
+	}
+
+	// Returns the 3*n+7 bit encoding of a group of 3 values, bit-identical to what astc_encode_quints() writes (see tables 95-96).
+	static inline uint32_t astc_encode_quint_group(const uint8_t* pVals, uint32_t n)
+	{
+		const uint32_t bit_mask = (1u << n) - 1;
+		const uint32_t v0 = pVals[0], v1 = pVals[1], v2 = pVals[2];
+
+		const uint32_t quints = (v0 >> n) + (v1 >> n) * 5 + (v2 >> n) * 25;
+		BASIST_ASSERT(quints < 125);
+		const uint32_t T = g_astc_quint_encode[quints];
+
+		return (v0 & bit_mask) | ((T & 7) << n) | ((v1 & bit_mask) << (3 + n)) | (((T >> 3) & 3) << (3 + n * 2)) |
+			((v2 & bit_mask) << (5 + n * 2)) | ((T >> 5) << (5 + n * 3));
+	}
+
+	// ORs the BISE encoding of the values into lo/hi, starting at bit_pos. Same contract and pStats semantics as encode_bise(): a partial last trit/quint group is
+	// written as a full group (the missing values are 0), and the last written bit (bit_pos + the total bits of all full groups/values) must be <= 160.
+	static inline void encode_bise_acc128(uint64_t& lo, uint64_t& hi, const uint8_t* pSrc_vals, uint32_t bit_pos, int num_vals, int range, uint32_t* pStats)
+	{
+		BASIST_ASSERT((range >= 0) && (range < (int)TOTAL_ISE_RANGES));
+		BASIST_ASSERT(num_vals >= 0);
+
+		const uint32_t n = g_ise_range_table[range][0];
+
+#if BASISU_DEBUG_CHECKS
+		const uint32_t num_levels = get_ise_levels(range);
+		BASISU_NOTE_UNUSED(num_levels);
+		for (int i = 0; i < num_vals; i++)
+		{
+			BASIST_ASSERT(pSrc_vals[i] < num_levels);
+		}
+#endif
+
+		// Accumulate in locals (registers), not through the references
+		uint64_t l = lo, h = hi;
+
+		if (g_ise_range_table[range][1])
+		{
+			// Trits: 5 values per group, 5*n+8 bits (<= 38) per group
+			const uint32_t group_bits = n * 5 + 8;
+			const int num_full_groups = num_vals / 5, num_left = num_vals % 5;
+
+			BASIST_ASSERT((bit_pos + (uint32_t)(num_full_groups + (num_left ? 1 : 0)) * group_bits) <= 160);
+
+			for (int group_index = 0; group_index < num_full_groups; group_index++)
+			{
+				astc_acc128_insert(l, h, bit_pos, astc_encode_trit_group(pSrc_vals + group_index * 5, n));
+				bit_pos += group_bits;
+			}
+
+			if (num_left)
+			{
+				// Partial last group: written as a full group, missing values are 0 (like encode_bise())
+				uint8_t temp_vals[5] = { 0 };
+				for (int i = 0; i < num_left; i++)
+					temp_vals[i] = pSrc_vals[num_full_groups * 5 + i];
+
+				astc_acc128_insert(l, h, bit_pos, astc_encode_trit_group(temp_vals, n));
+			}
+
+			if (pStats)
+				*pStats += (uint32_t)(num_full_groups + (num_left ? 1 : 0)) * group_bits;
+		}
+		else if (g_ise_range_table[range][2])
+		{
+			// Quints: 3 values per group, 3*n+7 bits (<= 22) per group
+			const uint32_t group_bits = n * 3 + 7;
+			const int num_full_groups = num_vals / 3, num_left = num_vals % 3;
+
+			BASIST_ASSERT((bit_pos + (uint32_t)(num_full_groups + (num_left ? 1 : 0)) * group_bits) <= 160);
+
+			for (int group_index = 0; group_index < num_full_groups; group_index++)
+			{
+				astc_acc128_insert(l, h, bit_pos, astc_encode_quint_group(pSrc_vals + group_index * 3, n));
+				bit_pos += group_bits;
+			}
+
+			if (num_left)
+			{
+				// Partial last group: written as a full group, missing values are 0 (like encode_bise())
+				uint8_t temp_vals[3] = { 0 };
+				for (int i = 0; i < num_left; i++)
+					temp_vals[i] = pSrc_vals[num_full_groups * 3 + i];
+
+				astc_acc128_insert(l, h, bit_pos, astc_encode_quint_group(temp_vals, n));
+			}
+
+			if (pStats)
+				*pStats += (uint32_t)(num_full_groups + (num_left ? 1 : 0)) * group_bits;
+		}
+		else
+		{
+			// Bits only (n <= 8)
+			BASIST_ASSERT((bit_pos + (uint32_t)num_vals * n) <= 160);
+
+			if (n)
+			{
+				int i = 0;
+
+				// Values entirely within lo
+				for ( ; (i < num_vals) && ((bit_pos + n) <= 64); i++)
+				{
+					l |= (uint64_t)pSrc_vals[i] << bit_pos;
+					bit_pos += n;
+				}
+
+				// The rest (the first may straddle lo/hi, bits at 128 or beyond are discarded)
+				for ( ; (i < num_vals) && (bit_pos < 128); i++)
+				{
+					astc_acc128_insert(l, h, bit_pos, pSrc_vals[i]);
+					bit_pos += n;
+				}
+			}
+
+			if (pStats)
+				*pStats += (uint32_t)num_vals * n;
+		}
+
+		lo = l;
+		hi = h;
+	}
+
+	// Endian-neutral 64-bit little-endian load/store. On little-endian hosts (the check is a compile-time constant in practice) this is a fixed-size memcpy.
+	static inline bool astc_is_little_endian64()
+	{
+		const uint64_t x = 0x0706050403020100ull;
+		uint8_t b[8];
+		memcpy(b, &x, sizeof(b));
+		for (uint32_t i = 0; i < 8; i++)
+		{
+			if (b[i] != i)
+				return false;
+		}
+		return true;
+	}
+
+	static inline uint64_t astc_read_le64(const uint8_t* pBytes)
+	{
+		if (astc_is_little_endian64())
+		{
+			uint64_t v;
+			memcpy(&v, pBytes, sizeof(v));
+			return v;
+		}
+
+		return (uint64_t)pBytes[0] | ((uint64_t)pBytes[1] << 8) | ((uint64_t)pBytes[2] << 16) | ((uint64_t)pBytes[3] << 24) |
+			((uint64_t)pBytes[4] << 32) | ((uint64_t)pBytes[5] << 40) | ((uint64_t)pBytes[6] << 48) | ((uint64_t)pBytes[7] << 56);
+	}
+
+	static inline void astc_write_le64(uint8_t* pBytes, uint64_t v)
+	{
+		if (astc_is_little_endian64())
+		{
+			memcpy(pBytes, &v, sizeof(v));
+			return;
+		}
+
+		pBytes[0] = (uint8_t)v; pBytes[1] = (uint8_t)(v >> 8); pBytes[2] = (uint8_t)(v >> 16); pBytes[3] = (uint8_t)(v >> 24);
+		pBytes[4] = (uint8_t)(v >> 32); pBytes[5] = (uint8_t)(v >> 40); pBytes[6] = (uint8_t)(v >> 48); pBytes[7] = (uint8_t)(v >> 56);
+	}
+
+	// ORs the 128-bit accumulator into 16 bytes, byte k = bits [8k, 8k+7] (the same byte layout encode_bise() produces, on any endianness).
+	static inline void astc_acc128_or_bytes(uint8_t* pDst_bytes, uint64_t lo, uint64_t hi)
+	{
+		astc_write_le64(pDst_bytes, astc_read_le64(pDst_bytes) | lo);
+		astc_write_le64(pDst_bytes + 8, astc_read_le64(pDst_bytes + 8) | hi);
+	}
+
+	// Packs values using ASTC's BISE to output buffer. Output is identical to encode_bise() (and is cross-checked against it in Debug builds).
+	void encode_bise_fast(uint32_t* pDst, const uint8_t* pSrc_vals, uint32_t bit_pos, int num_vals, int range, uint32_t* pStats)
+	{
+#if BASISU_DEBUG_CHECKS
+		uint32_t check_dst[4] = { pDst[0], pDst[1], pDst[2], pDst[3] };
+		encode_bise(check_dst, pSrc_vals, bit_pos, num_vals, range, nullptr);
+#endif
+
+		uint64_t lo = 0, hi = 0;
+		encode_bise_acc128(lo, hi, pSrc_vals, bit_pos, num_vals, range, pStats);
+
+		astc_acc128_or_bytes(reinterpret_cast<uint8_t*>(pDst), lo, hi);
+
+#if BASISU_DEBUG_CHECKS
+		for (uint32_t i = 0; i < 4; i++)
+		{
+			BASIST_ASSERT(check_dst[i] == pDst[i]);
+		}
+#endif
+	}
+
+	static inline uint64_t rev_qword(uint64_t bits)
+	{
+		return ((uint64_t)rev_dword((uint32_t)bits) << 32) | rev_dword((uint32_t)(bits >> 32));
+	}
+
+	static inline bool is_packable(int value, int num_bits) { BASIST_ASSERT((num_bits >= 1) && (num_bits < 31)); return (value >= 0) && (value < (1 << num_bits)); }
 
 	static bool get_config_bits(const log_astc_block &log_block, uint32_t &config_bits)
 	{
@@ -953,26 +1225,26 @@ namespace astc_helpers
 		return false;
 	}
 		
-	bool pack_astc_block(astc_block& phys_block, const log_astc_block& log_block, int* pExpected_endpoint_range, pack_stats *pStats, uint32_t validate_flags)
+	bool pack_astc_block(astc_block& phys_block, const log_astc_block& log_block, int* pExpected_endpoint_range, pack_stats *pStats, uint32_t pack_flags)
 	{
 		// Basic sanity checking
 		if (!log_block.m_dual_plane)
 		{
-			assert(log_block.m_color_component_selector == 0);
+			BASIST_ASSERT(log_block.m_color_component_selector == 0);
 		}
 		else
 		{
-			assert(log_block.m_color_component_selector <= 3);
+			BASIST_ASSERT(log_block.m_color_component_selector <= 3);
 		}
 
-		assert(!log_block.m_solid_color_flag_ldr || !log_block.m_solid_color_flag_hdr); // can't both be enabled
+		BASIST_ASSERT(!log_block.m_solid_color_flag_ldr || !log_block.m_solid_color_flag_hdr); // can't both be enabled
 
 		memset(&phys_block, 0, sizeof(phys_block));
 
 		if (pExpected_endpoint_range)
 			*pExpected_endpoint_range = -1;
 
-		assert(!log_block.m_error_flag);
+		BASIST_ASSERT(!log_block.m_error_flag);
 		if (log_block.m_error_flag)
 			return false;
 				
@@ -1001,7 +1273,8 @@ namespace astc_helpers
 		if (log_block.m_color_component_selector > 3)
 			return false;
 
-		// TODO: sanity check grid width/height vs. block's physical width/height
+		// WARNING / TODO: Does not validate m_grid_width <= blk_width && m_grid_height <= blk_height (block dims aren't passed here);
+		// callers must enforce this or decoders will treat oversized weight grids as error blocks.
 				
 		uint32_t config_bits = 0;
 		if (!get_config_bits(log_block, config_bits))
@@ -1123,7 +1396,7 @@ namespace astc_helpers
 		if (total_cem_vals > MAX_ENDPOINT_VALS)
 			return false;
 				
-		if (validate_flags & cValidateEarlyOutAtEndpointISEChecks)
+		if (pack_flags & cValidateEarlyOutAtEndpointISEChecks)
 			return true;
 
 		int endpoint_ise_range = -1;
@@ -1155,7 +1428,7 @@ namespace astc_helpers
 			pStats->m_weight_bits += get_ise_sequence_bits(total_grid_weights, log_block.m_weight_ise_range);
 		}
 
-		if (validate_flags & cValidateSkipFinalEndpointWeightPacking)
+		if (pack_flags & cValidateSkipFinalEndpointWeightPacking)
 			return true;
 		
 		// Pack endpoints forwards
@@ -1165,16 +1438,141 @@ namespace astc_helpers
 		uint32_t weight_data[4] = { 0 };
 		encode_bise(weight_data, log_block.m_weights, 0, total_grid_weights, log_block.m_weight_ise_range);
 
+		// Assumes little-endian host layout: bit k of the 128-bit ASTC block is bit (k & 31) of m_vals[k >> 5].
 		for (uint32_t i = 0; i < 4; i++)
 			phys_block.m_vals[i] |= rev_dword(weight_data[3 - i]);
 
 		return true;
 	}
 
+	// The body of pack_astc_block_xuastc_ldr(): a streamlined pack_astc_block() for the logical blocks the XUASTC LDR decoders produce. Those are always valid
+	// (the config comes from the trial mode table, all partitions use the same CEM, the endpoint/weight values are in range), so unlike pack_astc_block() nothing is
+	// validated here in release builds: Debug builds assert the assumptions, and pack_astc_block_xuastc_ldr() verifies the output against pack_astc_block().
+	// The header is built directly in a 128-bit accumulator (no memset/astc_set_bits()), and the endpoint ISE range comes from the logical block (no search).
+	static bool pack_astc_block_xuastc_ldr_internal(astc_block& phys_block, const log_astc_block& log_block)
+	{
+		BASIST_ASSERT(!log_block.m_error_flag && !log_block.m_solid_color_flag_hdr && !log_block.m_uses_suboptimal_cem_encoding);
+
+		if (log_block.m_solid_color_flag_ldr)
+		{
+			pack_void_extent_ldr(phys_block, log_block.m_solid_color[0], log_block.m_solid_color[1], log_block.m_solid_color[2], log_block.m_solid_color[3], nullptr);
+			return true;
+		}
+
+		const uint32_t num_parts = log_block.m_num_partitions;
+		const uint32_t cem = log_block.m_color_endpoint_modes[0];
+		const uint32_t total_grid_weights = (log_block.m_dual_plane ? 2 : 1) * (log_block.m_grid_width * log_block.m_grid_height);
+		const uint32_t total_cem_vals = num_parts * (2 + 2 * (cem >> 2));
+
+#if BASISU_DEBUG_CHECKS
+		BASIST_ASSERT((num_parts >= 1) && (num_parts <= MAX_PARTITIONS));
+		BASIST_ASSERT(cem <= 15);
+		for (uint32_t i = 1; i < num_parts; i++)
+			BASIST_ASSERT(log_block.m_color_endpoint_modes[i] == cem);
+		BASIST_ASSERT(log_block.m_weight_ise_range <= LAST_VALID_WEIGHT_ISE_RANGE);
+		BASIST_ASSERT((log_block.m_endpoint_ise_range >= FIRST_VALID_ENDPOINT_ISE_RANGE) && (log_block.m_endpoint_ise_range <= LAST_VALID_ENDPOINT_ISE_RANGE));
+		BASIST_ASSERT(log_block.m_dual_plane ? ((log_block.m_color_component_selector <= 3) && (num_parts <= 3)) : (log_block.m_color_component_selector == 0));
+		BASIST_ASSERT(total_grid_weights && (total_grid_weights <= MAX_GRID_WEIGHTS));
+		BASIST_ASSERT(total_cem_vals <= MAX_ENDPOINT_VALS);
+		{
+			const int total_weight_bits = get_ise_sequence_bits(total_grid_weights, log_block.m_weight_ise_range);
+			BASIST_ASSERT((total_weight_bits >= 24) && (total_weight_bits <= 96));
+
+			// The endpoint ISE range must be the largest one that fits (what pack_astc_block() searches for)
+			const int num_remaining_bits = 128 - ((num_parts > 1) ? 29 : 17) - (log_block.m_dual_plane ? 2 : 0) - total_weight_bits;
+			int endpoint_ise_range = -1;
+			for (int k = 20; k > 0; k--)
+			{
+				if (get_ise_sequence_bits(total_cem_vals, k) <= num_remaining_bits)
+				{
+					endpoint_ise_range = k;
+					break;
+				}
+			}
+			BASIST_ASSERT(endpoint_ise_range == (int)log_block.m_endpoint_ise_range);
+			BASISU_NOTE_UNUSED(endpoint_ise_range);
+		}
+#endif
+
+		// Block mode (11 bits): weight grid dimensions, weight ISE range, dual plane
+		uint32_t config_bits = 0;
+		if (!get_config_bits(log_block, config_bits))
+		{
+			memset(&phys_block, 0, sizeof(phys_block));
+			return false;
+		}
+
+		// Then the partition count-1 (2 bits)
+		uint64_t lo = config_bits | ((num_parts - 1) << 11), hi = 0;
+		uint32_t bit_pos;
+
+		if (num_parts > 1)
+		{
+			// Partition seed (10 bits), then the 6 bit CEM field: all partitions use the same CEM, so it's 00 (class selector "all the same") followed by the CEM (tables 79/80)
+			BASIST_ASSERT(log_block.m_partition_id < NUM_PARTITION_PATTERNS);
+			lo |= ((uint64_t)log_block.m_partition_id << 13) | ((uint64_t)cem << 25);
+			bit_pos = 29;
+		}
+		else
+		{
+			// CEM (4 bits)
+			BASIST_ASSERT(!log_block.m_partition_id);
+			lo |= (uint64_t)cem << 13;
+			bit_pos = 17;
+		}
+
+		if (log_block.m_dual_plane)
+		{
+			// Color component selector (2 bits), just below the weights
+			const uint32_t total_weight_bits = get_ise_sequence_bits(total_grid_weights, log_block.m_weight_ise_range);
+			astc_acc128_insert(lo, hi, 128 - total_weight_bits - 2, log_block.m_color_component_selector & 3);
+		}
+
+		// Pack endpoints forwards, after the header
+		encode_bise_acc128(lo, hi, log_block.m_endpoints, bit_pos, total_cem_vals, log_block.m_endpoint_ise_range, nullptr);
+
+		// Pack weights backwards: bit k of the weight bitstream goes to bit 127-k of the block
+		uint64_t weight_lo = 0, weight_hi = 0;
+		encode_bise_acc128(weight_lo, weight_hi, log_block.m_weights, 0, total_grid_weights, log_block.m_weight_ise_range, nullptr);
+
+		lo |= rev_qword(weight_hi);
+		hi |= rev_qword(weight_lo);
+
+		// Store as 32-bit words (assumes little-endian host layout: bit k of the block is bit (k & 31) of m_vals[k >> 5]),
+		// matching the final weight packing in pack_astc_block() (plain aligned stores, no memcpy).
+		phys_block.m_vals[0] = (uint32_t)lo;
+		phys_block.m_vals[1] = (uint32_t)(lo >> 32);
+		phys_block.m_vals[2] = (uint32_t)hi;
+		phys_block.m_vals[3] = (uint32_t)(hi >> 32);
+
+		return true;
+	}
+
+	bool pack_astc_block_xuastc_ldr(astc_block& phys_block, const log_astc_block& log_block)
+	{
+		const bool status = pack_astc_block_xuastc_ldr_internal(phys_block, log_block);
+
+#if BASISU_DEBUG_CHECKS
+		// Verify against the reference pack_astc_block(): the status and all 16 bytes must match
+		astc_block check_block;
+		const bool check_status = pack_astc_block(check_block, log_block);
+		BASIST_ASSERT(status == check_status);
+		if ((status) && (check_status))
+		{
+			for (uint32_t i = 0; i < 4; i++)
+			{
+				BASIST_ASSERT(check_block.m_vals[i] == phys_block.m_vals[i]);
+			}
+		}
+#endif
+
+		return status;
+	}
+
 	static inline uint32_t bit_replication_scale(uint32_t src, int num_src_bits, int num_dst_bits)
 	{
-		assert(num_src_bits <= num_dst_bits);
-		assert((src & ((1 << num_src_bits) - 1)) == src);
+		BASIST_ASSERT(num_src_bits <= num_dst_bits);
+		BASIST_ASSERT((src & ((1 << num_src_bits) - 1)) == src);
 
 		uint32_t dst = 0;
 		for (int shift = num_dst_bits - num_src_bits; shift > -num_src_bits; shift -= num_src_bits)
@@ -1185,8 +1583,8 @@ namespace astc_helpers
 
 	uint32_t dequant_bise_endpoint(uint32_t val, uint32_t ise_range)
 	{
-		assert((ise_range >= FIRST_VALID_ENDPOINT_ISE_RANGE) && (ise_range <= LAST_VALID_ENDPOINT_ISE_RANGE));
-		assert(val < get_ise_levels(ise_range));
+		BASIST_ASSERT((ise_range >= FIRST_VALID_ENDPOINT_ISE_RANGE) && (ise_range <= LAST_VALID_ENDPOINT_ISE_RANGE));
+		BASIST_ASSERT(val < get_ise_levels(ise_range));
 
 		uint32_t u = 0;
 
@@ -1241,12 +1639,12 @@ namespace astc_helpers
 			// compute Table 103 row index
 			const int range_index = (num_bits * 2 + (num_quints ? 1 : 0)) - 2;
 
-			assert(range_index >= 0 && range_index <= 10);
+			BASIST_ASSERT(range_index >= 0 && range_index <= 10);
 
 			uint32_t bits = val & ((1 << num_bits) - 1);
 			uint32_t tval = val >> num_bits;
 
-			assert(tval < (num_trits ? 3U : 5U));
+			BASIST_ASSERT(tval < (num_trits ? 3U : 5U));
 
 			uint32_t a = bits & 1;
 			uint32_t b = (bits >> 1) & 1;
@@ -1339,7 +1737,7 @@ namespace astc_helpers
 		}
 		default:
 		{
-			assert(0);
+			BASIST_ASSERT(0);
 			break;
 		}
 		}
@@ -1349,7 +1747,7 @@ namespace astc_helpers
 
 	uint32_t dequant_bise_weight(uint32_t val, uint32_t ise_range)
 	{
-		assert(val < get_ise_levels(ise_range));
+		BASIST_ASSERT(val < get_ise_levels(ise_range));
 
 		uint32_t u = 0;
 		switch (ise_range)
@@ -1408,7 +1806,7 @@ namespace astc_helpers
 			const uint32_t bits = val & ((1u << num_bits) - 1);
 			const uint32_t D = val >> num_bits;
 
-			assert(D < (num_trits ? 3U : 5U));
+			BASIST_ASSERT(D < (num_trits ? 3U : 5U));
 
 			// Now dequantize
 			// See Table 103. ASTC weight unquantization parameters
@@ -1434,7 +1832,7 @@ namespace astc_helpers
 			break;
 		}
 		default:
-			assert(0);
+			BASIST_ASSERT(0);
 			break;
 		}
 
@@ -1447,7 +1845,7 @@ namespace astc_helpers
 	// Returns the nearest ISE symbol given a [0,255] endpoint value.
 	uint32_t find_nearest_bise_endpoint(int v, uint32_t ise_range)
 	{
-		assert(ise_range >= FIRST_VALID_ENDPOINT_ISE_RANGE && ise_range <= LAST_VALID_ENDPOINT_ISE_RANGE);
+		BASIST_ASSERT(ise_range >= FIRST_VALID_ENDPOINT_ISE_RANGE && ise_range <= LAST_VALID_ENDPOINT_ISE_RANGE);
 
 		const uint32_t total_levels = get_ise_levels(ise_range);
 		int best_e = INT_MAX, best_index = 0;
@@ -1469,8 +1867,8 @@ namespace astc_helpers
 	// Returns the nearest ISE weight given a [0,64] endpoint value.
 	uint32_t find_nearest_bise_weight(int v, uint32_t ise_range)
 	{
-		assert(ise_range >= FIRST_VALID_WEIGHT_ISE_RANGE && ise_range <= LAST_VALID_WEIGHT_ISE_RANGE);
-		assert(v <= (int)MAX_WEIGHT_INTERPOLANT_VALUE);
+		BASIST_ASSERT(ise_range >= FIRST_VALID_WEIGHT_ISE_RANGE && ise_range <= LAST_VALID_WEIGHT_ISE_RANGE);
+		BASIST_ASSERT(v <= (int)MAX_WEIGHT_INTERPOLANT_VALUE);
 
 		const uint32_t total_levels = get_ise_levels(ise_range);
 		int best_e = INT_MAX, best_index = 0;
@@ -1540,7 +1938,7 @@ namespace astc_helpers
 				}
 				
 				// Sorts by dequantized value
-				std::sort(vals, vals + num_levels);
+				basisu::sort(vals, vals + num_levels);
 				
 				for (uint32_t rank = 0; rank < num_levels; rank++)
 				{
@@ -1668,7 +2066,7 @@ namespace astc_helpers
 		
 	uint32_t get_block_size_index(uint32_t w, uint32_t h)
 	{
-		assert(is_valid_block_size(w, h));
+		BASIST_ASSERT(is_valid_block_size(w, h));
 
 		const uint32_t t = w * h;
 
@@ -1710,7 +2108,7 @@ namespace astc_helpers
 				return cBLOCK_SIZE_12x12;
 		}
 
-		assert(0);
+		BASIST_ASSERT(0);
 		return cBLOCK_SIZE_4x4;
 	}
 
@@ -1745,7 +2143,7 @@ namespace astc_helpers
 
 	bool block_has_any_hdr_cems(const log_astc_block& log_blk)
 	{
-		assert((log_blk.m_num_partitions >= 1) && (log_blk.m_num_partitions <= MAX_PARTITIONS));
+		BASIST_ASSERT((log_blk.m_num_partitions >= 1) && (log_blk.m_num_partitions <= MAX_PARTITIONS));
 
 		for (uint32_t i = 0; i < log_blk.m_num_partitions; i++)
 			if (is_cem_hdr(log_blk.m_color_endpoint_modes[i]))
@@ -1756,7 +2154,7 @@ namespace astc_helpers
 
 	bool block_has_any_ldr_cems(const log_astc_block& log_blk)
 	{
-		assert((log_blk.m_num_partitions >= 1) && (log_blk.m_num_partitions <= MAX_PARTITIONS));
+		BASIST_ASSERT((log_blk.m_num_partitions >= 1) && (log_blk.m_num_partitions <= MAX_PARTITIONS));
 
 		for (uint32_t i = 0; i < log_blk.m_num_partitions; i++)
 			if (!is_cem_hdr(log_blk.m_color_endpoint_modes[i]))
@@ -1818,15 +2216,15 @@ namespace astc_helpers
 		const uint8_t* pSrc_weights,	// these are dequantized [0,64] weights, NOT ISE symbols, [wy][wx]
 		uint8_t* pDst_weights)			// [by][bx]
 	{
-		assert((bx >= 2) && (by >= 2) && (bx <= 12) && (by <= 12));
-		assert((wx >= 2) && (wy >= 2) && (wx <= bx) && (wy <= by));
+		BASIST_ASSERT((bx >= 2) && (by >= 2) && (bx <= 12) && (by <= 12));
+		BASIST_ASSERT((wx >= 2) && (wy >= 2) && (wx <= bx) && (wy <= by));
 
 		const uint32_t total_src_weights = wx * wy;
 		const uint32_t total_dst_weights = bx * by;
 
 		if (total_src_weights == total_dst_weights)
 		{
-			assert((bx == wx) && (by == wy));
+			BASIST_ASSERT((bx == wx) && (by == wy));
 
 			memcpy(pDst_weights, pSrc_weights, total_src_weights);
 			return;
@@ -1846,7 +2244,7 @@ namespace astc_helpers
 				const uint32_t w10 = pS->m_weights[1][0];
 				const uint32_t w11 = pS->m_weights[1][1];
 
-				assert(w00 || w01 || w10 || w11);
+				BASIST_ASSERT(w00 || w01 || w10 || w11);
 
 				const uint32_t sx = pS->m_src_x, sy = pS->m_src_y;
 
@@ -1869,10 +2267,10 @@ namespace astc_helpers
 		const uint8_t* pSrc_weights1,	// these are dequantized [0,64] weights, NOT ISE symbols, [wy][wx]
 		uint8_t* pDst_weights1)			// [by][bx]
 	{
-		assert((bx >= 2) && (by >= 2) && (bx <= 12) && (by <= 12));
-		assert((wx >= 2) && (wy >= 2) && (wx <= bx) && (wy <= by));
+		BASIST_ASSERT((bx >= 2) && (by >= 2) && (bx <= 12) && (by <= 12));
+		BASIST_ASSERT((wx >= 2) && (wy >= 2) && (wx <= bx) && (wy <= by));
 
-		assert((bx != wx) || (by != wy));
+		BASIST_ASSERT((bx != wx) || (by != wy));
 		
 		const uint32_t scaleX = (1024 + bx / 2) / (bx - 1);
 		const uint32_t scaleY = (1024 + by / 2) / (by - 1);
@@ -1903,7 +2301,7 @@ namespace astc_helpers
 				const uint32_t w01 = fX - w11;
 				const uint32_t w00 = 16 - fX - fY + w11;
 
-				assert(w00 || w01 || w10 || w11);
+				BASIST_ASSERT(w00 || w01 || w10 || w11);
 
 				const uint32_t sx = jX, sy = jY;
 
@@ -1944,18 +2342,20 @@ namespace astc_helpers
 
 	bool is_small_block(uint32_t block_width, uint32_t block_height)
 	{
-		assert((block_width >= MIN_BLOCK_DIM) && (block_width <= MAX_BLOCK_DIM));
-		assert((block_height >= MIN_BLOCK_DIM) && (block_height <= MAX_BLOCK_DIM));
+		BASIST_ASSERT((block_width >= MIN_BLOCK_DIM) && (block_width <= MAX_BLOCK_DIM));
+		BASIST_ASSERT((block_height >= MIN_BLOCK_DIM) && (block_height <= MAX_BLOCK_DIM));
 		
 		const uint32_t num_blk_pixels = block_width * block_height;
 
+		// Follows the Khronos ASTC spec (< 31). Another popular decoder uses < 32; this difference is benign
+		// because 31 is prime, so no valid 2D or 3D ASTC footprint (all dims >= 2) can ever have 31 texels.
 		return num_blk_pixels < 31;
 	}
 
 	// small_block = num_blk_pixels < 31
 	int compute_texel_partition(uint32_t seedIn, uint32_t xIn, uint32_t yIn, uint32_t zIn, int num_partitions, bool small_block)
 	{
-		assert(zIn == 0);
+		BASIST_ASSERT(zIn == 0);
 
 		const uint32_t  x = small_block ? xIn << 1 : xIn;
 		const uint32_t  y = small_block ? yIn << 1 : yIn;
@@ -2030,14 +2430,14 @@ namespace astc_helpers
 	void sanity_check_texel_partition_tables()
 	{
 #if 0
-#if defined(_DEBUG) || defined(DEBUG)
+#if BASISU_DEBUG_CHECKS
 		// sanity checking
 		for (uint32_t i = 0; i < cTOTAL_BLOCK_SIZES; i++)
 		{
 			const uint32_t bw = g_astc_block_sizes[i][0], bh = g_astc_block_sizes[i][1];
 			const bool is_small_block_flag = is_small_block(bw, bh);
 
-			assert(get_block_size_index(bw, bh) == i);
+			BASIST_ASSERT(get_block_size_index(bw, bh) == i);
 
 			for (uint32_t s = 0; s < NUM_PARTITION_PATTERNS; s++)
 			{
@@ -2048,8 +2448,8 @@ namespace astc_helpers
 						const uint32_t k2 = compute_texel_partition(s, x, y, 0, 2, is_small_block_flag);
 						const uint32_t k3 = compute_texel_partition(s, x, y, 0, 3, is_small_block_flag);
 
-						assert(get_precomputed_texel_partition(bw, bh, s, x, y, 2) == (int)k2);
-						assert(get_precomputed_texel_partition(bw, bh, s, x, y, 3) == (int)k3);
+						BASIST_ASSERT(get_precomputed_texel_partition(bw, bh, s, x, y, 2) == (int)k2);
+						BASIST_ASSERT(get_precomputed_texel_partition(bw, bh, s, x, y, 3) == (int)k3);
 					} // x
 				} // y
 			} // s
@@ -2072,19 +2472,19 @@ namespace astc_helpers
 					// small block (width*height<31)
 					if ((x <= 6) && (y <= 5))
 					{
-						uint32_t v2 = compute_texel_partition(seed, x, y, 0, 2, true); assert(v2 <= 1);
-						uint32_t v3 = compute_texel_partition(seed, x, y, 0, 3, true); assert(v3 <= 2);
+						uint32_t v2 = compute_texel_partition(seed, x, y, 0, 2, true); BASIST_ASSERT(v2 <= 1);
+						uint32_t v3 = compute_texel_partition(seed, x, y, 0, 3, true); BASIST_ASSERT(v3 <= 2);
 						k |= v2 | (v3 << 2);
 					}
 					
 					// not small block
 					{
-						uint32_t v2 = compute_texel_partition(seed, x, y, 0, 2, false); assert(v2 <= 1);
-						uint32_t v3 = compute_texel_partition(seed, x, y, 0, 3, false); assert(v3 <= 2);
+						uint32_t v2 = compute_texel_partition(seed, x, y, 0, 2, false); BASIST_ASSERT(v2 <= 1);
+						uint32_t v3 = compute_texel_partition(seed, x, y, 0, 3, false); BASIST_ASSERT(v3 <= 2);
 						k |= ((v2 | (v3 << 2)) << 4);
 					}
 
-					assert(k <= 255);
+					BASIST_ASSERT(k <= 255);
 
 					g_texel_partitions[seed][y][x] = (uint8_t)k;
 				} // x
@@ -2095,9 +2495,9 @@ namespace astc_helpers
 	// 2 or 3 subsets ONLY.
 	int get_precomputed_texel_partition(uint32_t block_width, uint32_t block_height, uint32_t seed, uint32_t x, uint32_t y, uint32_t subsets)
 	{
-		assert(seed < NUM_PARTITION_PATTERNS);
-		assert((subsets >= 2) && (subsets <= 3));
-		assert((x < block_width) && (y < block_height));
+		BASIST_ASSERT(seed < NUM_PARTITION_PATTERNS);
+		BASIST_ASSERT((subsets >= 2) && (subsets <= 3));
+		BASIST_ASSERT((x < block_width) && (y < block_height));
 														
 		const uint32_t v = g_texel_partitions[seed][y][x];
 
@@ -2105,8 +2505,10 @@ namespace astc_helpers
 		shift += ((block_width * block_height) >= 31) * 4;
 		uint32_t res = (v >> shift) & 3;
 
+#if BASISU_DEBUG_CHECKS
 		// sanity checking
-		assert(res == (uint32_t)compute_texel_partition(seed, x, y, 0, subsets, is_small_block(block_width, block_height)));
+		BASIST_ASSERT(res == (uint32_t)compute_texel_partition(seed, x, y, 0, subsets, is_small_block(block_width, block_height)));
+#endif
 
 		return res;
 	}
@@ -2159,7 +2561,7 @@ namespace astc_helpers
 
 	inline int sign_extend(int src, int num_src_bits)
 	{
-		assert((num_src_bits >= 2) && (num_src_bits <= 31));
+		BASIST_ASSERT((num_src_bits >= 2) && (num_src_bits <= 31));
 
 		const bool negative = (src & (1 << (num_src_bits - 1))) != 0;
 		if (negative)
@@ -2171,7 +2573,7 @@ namespace astc_helpers
 	// endpoints is [4][2]
 	void decode_endpoint(uint32_t cem_index, int (*pEndpoints)[2], const uint8_t *pE)
 	{
-		assert(cem_index <= CEM_HDR_RGB_HDR_ALPHA);
+		BASIST_ASSERT(cem_index <= CEM_HDR_RGB_HDR_ALPHA);
 
 		int v0 = pE[0], v1 = pE[1];
 
@@ -2615,7 +3017,7 @@ namespace astc_helpers
 		}
 		default:
 		{
-			assert(0);
+			BASIST_ASSERT(0);
 			for (uint32_t c = 0; c < 4; c++)
 			{
 				pEndpoints[c][0] = 0;
@@ -2668,21 +3070,22 @@ namespace astc_helpers
 			}
 		}
 
-		assert((0 <= m) && (m <= 1024));
+		BASIST_ASSERT((0 <= m) && (m <= 1024));
 		if (m == 1024)
 		{
 			e++;
 			m = 0;
 		}
 
-		assert((s >= 0) && (s <= 1));
-		assert((e >= 0) && (e <= 31));
-		assert((m >= 0) && (m <= 1023));
+		BASIST_ASSERT((s >= 0) && (s <= 1));
+		BASIST_ASSERT((e >= 0) && (e <= 31));
+		BASIST_ASSERT((m >= 0) && (m <= 1023));
 
 		half_float result = (half_float)((s << 15) | (e << 10) | m);
 		return result;
 	}
 
+	// Note: on 32-bit x87 builds a signaling-NaN half can come back as a quiet-NaN float (the float return goes through the x87 FPU). Fine: NaNs are avoided throughout.
 	float half_to_float(half_float hval)
 	{
 		union { float f; uint32_t u; } x = { 0 };
@@ -2731,9 +3134,9 @@ namespace astc_helpers
 		e = e + (127 - 15);
 		m = m << 13;
 
-		assert(s <= 1);
-		assert(m <= 0x7FFFFF);
-		assert(e <= 255);
+		BASIST_ASSERT(s <= 1);
+		BASIST_ASSERT(m <= 0x7FFFFF);
+		BASIST_ASSERT(e <= 255);
 
 		x.u = m | (e << 23) | (s << 31);
 		return x.f;
@@ -2754,7 +3157,7 @@ namespace astc_helpers
 		int z = (packed >> 18) & 511;
 		int w = (packed >> 27) & 31;
 
-		const float scale = powf(2.0f, static_cast<float>(w - RGB9E5_EXP_BIAS - RGB9E5_MANTISSA_BITS));
+		const float scale = ldexpf(1.0f, w - RGB9E5_EXP_BIAS - RGB9E5_MANTISSA_BITS);
 
 		r = x * scale;
 		g = y * scale;
@@ -2787,36 +3190,36 @@ namespace astc_helpers
 
 		float maxrgb = maximumf(maximumf(r, g), b);
 		int exp_shared = maximumi(-RGB9E5_EXP_BIAS - 1, floor_log2(maxrgb)) + 1 + RGB9E5_EXP_BIAS;
-		assert((exp_shared >= 0) && (exp_shared <= RGB9E5_MAX_VALID_BIASED_EXP));
+		BASIST_ASSERT((exp_shared >= 0) && (exp_shared <= RGB9E5_MAX_VALID_BIASED_EXP));
 
-		float denom = powf(2.0f, (float)(exp_shared - RGB9E5_EXP_BIAS - RGB9E5_MANTISSA_BITS));
+		float denom = ldexpf(1.0f, exp_shared - RGB9E5_EXP_BIAS - RGB9E5_MANTISSA_BITS);
 
 		int maxm = (int)floorf((maxrgb / denom) + 0.5f);
 		if (maxm == (MAX_RGB9E5_MANTISSA + 1))
 		{
 			denom *= 2;
 			exp_shared += 1;
-			assert(exp_shared <= RGB9E5_MAX_VALID_BIASED_EXP);
+			BASIST_ASSERT(exp_shared <= RGB9E5_MAX_VALID_BIASED_EXP);
 		}
 		else 
 		{
-			assert(maxm <= MAX_RGB9E5_MANTISSA);
+			BASIST_ASSERT(maxm <= MAX_RGB9E5_MANTISSA);
 		}
 
 		int rm = (int)floorf((r / denom) + 0.5f);
 		int gm = (int)floorf((g / denom) + 0.5f);
 		int bm = (int)floorf((b / denom) + 0.5f);
 
-		assert((rm >= 0) && (rm <= MAX_RGB9E5_MANTISSA));
-		assert((gm >= 0) && (gm <= MAX_RGB9E5_MANTISSA));
-		assert((bm >= 0) && (bm <= MAX_RGB9E5_MANTISSA));
+		BASIST_ASSERT((rm >= 0) && (rm <= MAX_RGB9E5_MANTISSA));
+		BASIST_ASSERT((gm >= 0) && (gm <= MAX_RGB9E5_MANTISSA));
+		BASIST_ASSERT((bm >= 0) && (bm <= MAX_RGB9E5_MANTISSA));
 		
 		return rm | (gm << 9) | (bm << 18) | (exp_shared << 27);
 	}
 
 	static inline int clz17(uint32_t x)
 	{
-		assert(x <= 0x1FFFF);
+		BASIST_ASSERT(x <= 0x1FFFF);
 		x &= 0x1FFFF;
 
 		if (!x)
@@ -2912,31 +3315,33 @@ namespace astc_helpers
 			const uint32_t purple_9e5 = pack_rgb9e5(1.0f, 0.0f, 1.0f);
 
 			for (uint32_t i = 0; i < num_blk_pixels; i++)
-				((uint32_t*)pPixels)[i] = purple_9e5;
+				memcpy((uint8_t*)pPixels + (size_t)i * sizeof(uint32_t), &purple_9e5, sizeof(uint32_t)); // memcpy avoids misaligned uint32_t* store UB under -fsanitize=alignment when pPixels is not 4-byte aligned
 		}
 		else
 		{
+			const uint32_t err_color = 0xFFFF00FF; // materialized for byte-wise memcpy store below
+
 			for (uint32_t i = 0; i < num_blk_pixels; i++)
-				((uint32_t*)pPixels)[i] = 0xFFFF00FF;
+				memcpy((uint8_t*)pPixels + (size_t)i * sizeof(uint32_t), &err_color, sizeof(uint32_t)); // memcpy avoids misaligned uint32_t* store UB under -fsanitize=alignment when pPixels is not 4-byte aligned
 		}
 	}
 		
 	// Important: pPixels is either 32-bit/texel or 64-bit/texel.
 	bool decode_block(const log_astc_block& log_blk, void* pPixels, uint32_t blk_width, uint32_t blk_height, decode_mode dec_mode)
 	{
-		assert(is_valid_block_size(blk_width, blk_height));
+		BASIST_ASSERT(is_valid_block_size(blk_width, blk_height));
 		
 		// Basic sanity checking
 		if (!log_blk.m_dual_plane)
 		{
-			assert(log_blk.m_color_component_selector == 0);
+			BASIST_ASSERT(log_blk.m_color_component_selector == 0);
 		}
 		else
 		{
-			assert(log_blk.m_color_component_selector <= 3);
+			BASIST_ASSERT(log_blk.m_color_component_selector <= 3);
 		}
 
-		assert(g_dequant_tables.m_endpoints[0].m_ISE_to_val.size());
+		BASIST_ASSERT(g_dequant_tables.m_endpoints[0].m_ISE_to_val.size());
 		if (!g_dequant_tables.m_endpoints[0].m_ISE_to_val.size())
 			return false;
 
@@ -2961,10 +3366,12 @@ namespace astc_helpers
 					h[c] = (log_blk.m_solid_color[c] == 0xFFFF) ? 0x3C00 : float_to_half((float)log_blk.m_solid_color[c] * (1.0f / 65536.0f), true);
 
 				for (uint32_t i = 0; i < num_blk_pixels; i++)
-					memcpy((uint16_t*)pPixels + i * 4, h, sizeof(half_float) * 4);
+					memcpy((uint8_t*)pPixels + (size_t)i * sizeof(half_float) * 4, h, sizeof(half_float) * 4); // uint8_t* dst avoids Clang -fsanitize=alignment flagging misaligned uint16_t* memcpy arg on odd-aligned pPixels
 			}
 			else if (dec_mode == cDecodeModeRGB9E5)
 			{
+				// TODO: Uses round-to-nearest float pack_rgb9e5() rather than Khronos ASTC decode_rgb9e5 truncation
+				// (pack_rgb9e5_ldr_astc(), as used on non-void-extent blocks), differing by up to 1 LSB on ~half of values.
 				float r = (log_blk.m_solid_color[0] == 0xFFFF) ? 1.0f : ((float)log_blk.m_solid_color[0] * (1.0f / 65536.0f));
 				float g = (log_blk.m_solid_color[1] == 0xFFFF) ? 1.0f : ((float)log_blk.m_solid_color[1] * (1.0f / 65536.0f));
 				float b = (log_blk.m_solid_color[2] == 0xFFFF) ? 1.0f : ((float)log_blk.m_solid_color[2] * (1.0f / 65536.0f));
@@ -2972,7 +3379,7 @@ namespace astc_helpers
 				const uint32_t packed = pack_rgb9e5(r, g, b);
 
 				for (uint32_t i = 0; i < num_blk_pixels; i++)
-					((uint32_t*)pPixels)[i] = packed;
+					memcpy((uint8_t*)pPixels + (size_t)i * sizeof(uint32_t), &packed, sizeof(uint32_t)); // memcpy avoids misaligned uint32_t* store UB under -fsanitize=alignment when pPixels is not 4-byte aligned
 			}
 			else
 			{
@@ -2990,10 +3397,13 @@ namespace astc_helpers
 			if (dec_mode == cDecodeModeHDR16)
 			{
 				for (uint32_t i = 0; i < num_blk_pixels; i++)
-					memcpy((uint16_t*)pPixels + i * 4, log_blk.m_solid_color, sizeof(half_float) * 4);
+					memcpy((uint8_t*)pPixels + (size_t)i * sizeof(half_float) * 4, log_blk.m_solid_color, sizeof(half_float) * 4); // uint8_t* dst avoids Clang -fsanitize=alignment flagging misaligned uint16_t* memcpy arg on odd-aligned pPixels
 			}
 			else if (dec_mode == cDecodeModeRGB9E5)
 			{
+				// TODO: Uses round-to-nearest float pack_rgb9e5() rather than pack_rgb9e5_hdr_astc() (used on
+				// non-void-extent blocks). Differs by up to 1 LSB vs. ASTC decode_rgb9e5 truncation, and will assert
+				// on FP16 NaN/Inf if the caller unpacked with reject_void_extent_nan_infs=false.
 				float r = half_to_float(log_blk.m_solid_color[0]);
 				float g = half_to_float(log_blk.m_solid_color[1]);
 				float b = half_to_float(log_blk.m_solid_color[2]);
@@ -3001,7 +3411,7 @@ namespace astc_helpers
 				const uint32_t packed = pack_rgb9e5(r, g, b);
 
 				for (uint32_t i = 0; i < num_blk_pixels; i++)
-					((uint32_t*)pPixels)[i] = packed;
+					memcpy((uint8_t*)pPixels + (size_t)i * sizeof(uint32_t), &packed, sizeof(uint32_t)); // memcpy avoids misaligned uint32_t* store UB under -fsanitize=alignment when pPixels is not 4-byte aligned
 			}
 			else
 			{
@@ -3172,7 +3582,7 @@ namespace astc_helpers
 						if (use_precomputed_texel_partitions)
 						{
 							subset = get_precomputed_texel_partition(blk_width, blk_height, log_blk.m_partition_id, x, y, log_blk.m_num_partitions);
-							//assert((int)subset == compute_texel_partition(log_blk.m_partition_id, x, y, 0, log_blk.m_num_partitions, small_block)); // extra paranoia
+							//BASIST_ASSERT((int)subset == compute_texel_partition(log_blk.m_partition_id, x, y, 0, log_blk.m_num_partitions, small_block)); // extra paranoia
 						}
 						else
 							subset = compute_texel_partition(log_blk.m_partition_id, x, y, 0, log_blk.m_num_partitions, small_block);
@@ -3186,8 +3596,8 @@ namespace astc_helpers
 
 						if (is_ldr_endpoints[subset])
 						{
-							assert((endpoints[subset][c][0] >= 0) && (endpoints[subset][c][0] <= 0xFF));
-							assert((endpoints[subset][c][1] >= 0) && (endpoints[subset][c][1] <= 0xFF));
+							BASIST_ASSERT((endpoints[subset][c][0] >= 0) && (endpoints[subset][c][0] <= 0xFF));
+							BASIST_ASSERT((endpoints[subset][c][1] >= 0) && (endpoints[subset][c][1] <= 0xFF));
 
 							int le = endpoints[subset][c][0];
 							int he = endpoints[subset][c][1];
@@ -3196,14 +3606,14 @@ namespace astc_helpers
 							he = (he << 8) | he;
 
 							int k = weight_interpolate(le, he, w);
-							assert((k >= 0) && (k <= 0xFFFF));
+							BASIST_ASSERT((k >= 0) && (k <= 0xFFFF));
 
 							comp[c] = k; // 1.0
 						}
 						else
 						{
-							assert((endpoints[subset][c][0] >= 0) && (endpoints[subset][c][0] <= 0xFFF));
-							assert((endpoints[subset][c][1] >= 0) && (endpoints[subset][c][1] <= 0xFFF));
+							BASIST_ASSERT((endpoints[subset][c][0] >= 0) && (endpoints[subset][c][0] <= 0xFFF));
+							BASIST_ASSERT((endpoints[subset][c][1] >= 0) && (endpoints[subset][c][1] <= 0xFFF));
 
 							int le = endpoints[subset][c][0] << 4;
 							int he = endpoints[subset][c][1] << 4;
@@ -3224,7 +3634,7 @@ namespace astc_helpers
 					else
 						packed = pack_rgb9e5_hdr_astc(comp[0], comp[1], comp[2]);
 
-					((uint32_t*)pPixels)[pixel_index] = packed;
+					memcpy((uint8_t*)pPixels + (size_t)pixel_index * sizeof(uint32_t), &packed, sizeof(uint32_t)); // memcpy avoids misaligned uint32_t* store UB under -fsanitize=alignment when pPixels is not 4-byte aligned
 
 				} // x
 			} // y
@@ -3246,7 +3656,7 @@ namespace astc_helpers
 						if (use_precomputed_texel_partitions)
 						{
 							subset = get_precomputed_texel_partition(blk_width, blk_height, log_blk.m_partition_id, x, y, log_blk.m_num_partitions);
-							//assert((int)subset == compute_texel_partition(log_blk.m_partition_id, x, y, 0, log_blk.m_num_partitions, small_block)); // extra paranoia
+							//BASIST_ASSERT((int)subset == compute_texel_partition(log_blk.m_partition_id, x, y, 0, log_blk.m_num_partitions, small_block)); // extra paranoia
 						}
 						else
 							subset = compute_texel_partition(log_blk.m_partition_id, x, y, 0, log_blk.m_num_partitions, small_block);
@@ -3261,8 +3671,8 @@ namespace astc_helpers
 						if ( (is_ldr_endpoints[subset]) ||
 							 ((log_blk.m_color_endpoint_modes[subset] == CEM_HDR_RGB_LDR_ALPHA) && (c == 3)) )
 						{
-							assert((endpoints[subset][c][0] >= 0) && (endpoints[subset][c][0] <= 0xFF));
-							assert((endpoints[subset][c][1] >= 0) && (endpoints[subset][c][1] <= 0xFF));
+							BASIST_ASSERT((endpoints[subset][c][0] >= 0) && (endpoints[subset][c][0] <= 0xFF));
+							BASIST_ASSERT((endpoints[subset][c][1] >= 0) && (endpoints[subset][c][1] <= 0xFF));
 
 							int le = endpoints[subset][c][0];
 							int he = endpoints[subset][c][1];
@@ -3271,7 +3681,7 @@ namespace astc_helpers
 							he = (he << 8) | he;
 
 							int k = weight_interpolate(le, he, w);
-							assert((k >= 0) && (k <= 0xFFFF));
+							BASIST_ASSERT((k >= 0) && (k <= 0xFFFF));
 
 							if (k == 0xFFFF)
 								o = 0x3C00; // 1.0
@@ -3280,8 +3690,8 @@ namespace astc_helpers
 						}
 						else
 						{
-							assert((endpoints[subset][c][0] >= 0) && (endpoints[subset][c][0] <= 0xFFF));
-							assert((endpoints[subset][c][1] >= 0) && (endpoints[subset][c][1] <= 0xFFF));
+							BASIST_ASSERT((endpoints[subset][c][0] >= 0) && (endpoints[subset][c][0] <= 0xFFF));
+							BASIST_ASSERT((endpoints[subset][c][1] >= 0) && (endpoints[subset][c][1] <= 0xFFF));
 
 							int le = endpoints[subset][c][0] << 4;
 							int he = endpoints[subset][c][1] << 4;
@@ -3294,7 +3704,7 @@ namespace astc_helpers
 								o = 0x7BFF;
 						}
 												
-						((half_float*)pPixels)[pixel_index * 4 + c] = o;
+						memcpy((uint8_t*)pPixels + ((size_t)pixel_index * 4 + c) * sizeof(half_float), &o, sizeof(half_float)); // memcpy avoids misaligned half_float* (uint16_t*) store UB under -fsanitize=alignment when pPixels is odd-aligned
 					}
 
 				} // x
@@ -3315,15 +3725,19 @@ namespace astc_helpers
 						if (use_precomputed_texel_partitions)
 						{
 							subset = get_precomputed_texel_partition(blk_width, blk_height, log_blk.m_partition_id, x, y, log_blk.m_num_partitions);
-							//assert((int)subset == compute_texel_partition(log_blk.m_partition_id, x, y, 0, log_blk.m_num_partitions, small_block)); // extra paranoia
+							//BASIST_ASSERT((int)subset == compute_texel_partition(log_blk.m_partition_id, x, y, 0, log_blk.m_num_partitions, small_block)); // extra paranoia
 						}
 						else
 							subset = compute_texel_partition(log_blk.m_partition_id, x, y, 0, log_blk.m_num_partitions, small_block);
 					}
 
+					// Note: This checks for HDR endpoints per-texel. On crafted/fuzzed multi-partition blocks where a partition
+					// seed assigns 0 texels to a subset carrying an HDR CEM, this function still returns true while other decoders
+					// that validate all subsets up front may flag the block as an error (decoded pixels are identical either way).
 					if (!is_ldr_endpoints[subset])
 					{
-						((uint32_t*)pPixels)[pixel_index] = 0xFFFF00FF;
+						const uint32_t err_color = 0xFFFF00FF; // materialized for byte-wise memcpy store below
+						memcpy((uint8_t*)pPixels + (size_t)pixel_index * sizeof(uint32_t), &err_color, sizeof(uint32_t)); // memcpy avoids misaligned uint32_t* store UB under -fsanitize=alignment when pPixels is not 4-byte aligned
 						success = false;
 					}
 					else
@@ -3344,7 +3758,7 @@ namespace astc_helpers
 
 							// 2/22/2026: See ARM errata 3922301 "ASTC decompression incorrectly rounds linear color endpoints when using unorm8 decode mode". (We currently always assume unorm8 decode mode.)
 							// Our ASTC/XUASTC encoders default to the sRGB decode profile, not linear, so at least our default behavior isn't impacted by this.
-							// https://documentation-service.arm.com/static/67ca1a5ece2747241fced502?utm_source=chatgpt.com
+							// https://documentation-service.arm.com/static/67ca1a5ece2747241fced502
 							if (dec_mode == cDecodeModeSRGB8)
 							{
 								le = (le << 8) | 0x80;
@@ -3373,6 +3787,26 @@ namespace astc_helpers
 	}
 
 	// Note: m_uses_suboptimal_cem_encoding is NOT checked here - because some blocks using suboptimal CEM's are still valid XUASTC LDR.
+	//
+	// WARNING: This is NOT a complete XUASTC LDR subset check - it is a coarse filter only.
+	// The real XUASTC LDR configuration set is s_astc_cfg_table (basisu_astc_cfgs.inl, unpacked by
+	// basist::astc_ldr_t::create_encoder_trial_modes_table()): CEM, CCS/dual plane, subset count, weight grid size,
+	// endpoint ISE range and weight ISE range. This function only checks: the error flag, solid LDR (accepted) vs.
+	// solid HDR (rejected), <= 3 partitions, no dual plane with > 1 partition, all partitions share CEM[0], and
+	// CEM[0] is one of the LDR CEMs below (the base+offset CEMs are coded as RGB/RGBA direct trial modes plus an
+	// is_base_ofs bit). It does NOT check:
+	// - CEM/dual plane/CCS combos missing from the table, e.g. CEM 0 (luminance) with dual plane, CEM 4 (lum+alpha)
+	//   dual plane with CCS != 3, or CEM 6 (RGB base+scale) / CEM 8 (RGB direct, and CEM 9 base+offset) dual plane with CCS 3.
+	// - Weight grid size / endpoint ISE range / weight ISE range combos missing from the table.
+	// - Partition pattern uniqueness, or m_uses_suboptimal_cem_encoding (see the TODOs below).
+	// decode_block_xuastc_ldr() only BASIST_ASSERTs this function, so in Release it does not reject such blocks.
+	// Blocks from a general ASTC encoder can pass this check yet not be codable by the XUASTC supercompressor, nor
+	// supported by the XUASTC encoder's refit code (e.g. astc_ldr::cem_encode_pixels() asserts !dual_plane for CEM 0).
+	// Callers needing the exact subset must also match the block's configuration against the trial-mode table.
+	// Exact check (encoder builds): astcg::find_xuastc_trial_mode_index() (encoder/basisu_astc_ldr_gencode.h) maps the block to its
+	// XUASTC trial mode (tm_index >= 0), returns -1 for an LDR solid/void extent block, and -2 if the block is not a valid XUASTC LDR
+	// config (including HDR solid blocks). Note it is stricter than the format: it also rejects blocks with m_uses_suboptimal_cem_encoding
+	// set, which are valid ASTC but never emitted by the XUASTC encoders.
 	bool is_block_xuastc_ldr(const log_astc_block& log_blk)
 	{
 		if (log_blk.m_error_flag)
@@ -3431,26 +3865,26 @@ namespace astc_helpers
 		if (!end_y)
 			end_y = blk_height;
 
-		assert(start_x < end_x);
-		assert(start_y < end_y);
-		assert(end_x <= blk_width);
-		assert(end_y <= blk_height);
+		BASIST_ASSERT(start_x < end_x);
+		BASIST_ASSERT(start_y < end_y);
+		BASIST_ASSERT(end_x <= blk_width);
+		BASIST_ASSERT(end_y <= blk_height);
 
-		assert(g_dequant_tables.m_endpoints[0].m_ISE_to_val.size());
-		assert((dec_mode == cDecodeModeSRGB8) || (dec_mode == cDecodeModeLDR8));
-		assert(is_valid_block_size(blk_width, blk_height));
-		assert(!log_blk.m_error_flag && !log_blk.m_solid_color_flag_hdr);
+		BASIST_ASSERT(g_dequant_tables.m_endpoints[0].m_ISE_to_val.size());
+		BASIST_ASSERT((dec_mode == cDecodeModeSRGB8) || (dec_mode == cDecodeModeLDR8));
+		BASIST_ASSERT(is_valid_block_size(blk_width, blk_height));
+		BASIST_ASSERT(!log_blk.m_error_flag && !log_blk.m_solid_color_flag_hdr);
 
 		if (!log_blk.m_solid_color_flag_ldr)
 		{
-			assert(((log_blk.m_num_partitions >= 1) && (log_blk.m_num_partitions <= 3)));
-			assert((log_blk.m_grid_width >= 2) & (log_blk.m_grid_height >= 2));
-			assert((log_blk.m_grid_width <= blk_width) && (log_blk.m_grid_height <= blk_height));
-			assert((log_blk.m_grid_width * log_blk.m_grid_height) <= MAX_GRID_WEIGHTS);
-			assert((log_blk.m_num_partitions > 1) || (log_blk.m_partition_id == 0));
+			BASIST_ASSERT(((log_blk.m_num_partitions >= 1) && (log_blk.m_num_partitions <= 3)));
+			BASIST_ASSERT((log_blk.m_grid_width >= 2) && (log_blk.m_grid_height >= 2));
+			BASIST_ASSERT((log_blk.m_grid_width <= blk_width) && (log_blk.m_grid_height <= blk_height));
+			BASIST_ASSERT((log_blk.m_grid_width * log_blk.m_grid_height) <= MAX_GRID_WEIGHTS);
+			BASIST_ASSERT((log_blk.m_num_partitions > 1) || (log_blk.m_partition_id == 0));
 		}
 
-		assert(is_block_xuastc_ldr(log_blk));
+		BASIST_ASSERT(is_block_xuastc_ldr(log_blk));
 
 		const uint32_t num_blk_pixels = blk_width * blk_height;
 
@@ -3465,21 +3899,24 @@ namespace astc_helpers
 			((uint8_t*)&x)[2] = (uint8_t)(log_blk.m_solid_color[2] >> 8);
 			((uint8_t*)&x)[3] = (uint8_t)(log_blk.m_solid_color[3] >> 8);
 
-			uint32_t* pDst = (uint32_t*)pPixels;
+			uint8_t* pDst = (uint8_t*)pPixels; // byte pointer for unaligned-safe memcpy pixel fills below
 
 			uint32_t i = 0;
 			while ((i + 3) < num_blk_pixels)
 			{
-				pDst[i] = x;
-				pDst[i + 1] = x;
-				pDst[i + 2] = x;
-				pDst[i + 3] = x;
+				memcpy(pDst + (size_t)i * sizeof(uint32_t), &x, sizeof(uint32_t)); // memcpy avoids misaligned uint32_t* store UB under -fsanitize=alignment
+				memcpy(pDst + (size_t)(i + 1) * sizeof(uint32_t), &x, sizeof(uint32_t)); // memcpy avoids misaligned uint32_t* store UB under -fsanitize=alignment
+				memcpy(pDst + (size_t)(i + 2) * sizeof(uint32_t), &x, sizeof(uint32_t)); // memcpy avoids misaligned uint32_t* store UB under -fsanitize=alignment
+				memcpy(pDst + (size_t)(i + 3) * sizeof(uint32_t), &x, sizeof(uint32_t)); // memcpy avoids misaligned uint32_t* store UB under -fsanitize=alignment
 
 				i += 4;
 			}
 
 			while (i < num_blk_pixels)
-				pDst[i++] = x;
+			{
+				memcpy(pDst + (size_t)i * sizeof(uint32_t), &x, sizeof(uint32_t)); // memcpy avoids misaligned uint32_t* store UB under -fsanitize=alignment (tail pixels)
+				i++;
+			}
 
 			return true;
 		}
@@ -3494,14 +3931,14 @@ namespace astc_helpers
 		const uint32_t num_cem_vals = get_num_cem_values(log_blk.m_color_endpoint_modes[0]);
 		const uint32_t total_cem_vals = num_cem_vals * log_blk.m_num_partitions;
 
-		assert(total_cem_vals <= MAX_ENDPOINT_VALS);
+		BASIST_ASSERT(total_cem_vals <= MAX_ENDPOINT_VALS);
 
 		// Dequantized endpoints to [0,255]
 		uint8_t dequantized_endpoints[MAX_ENDPOINT_VALS];
 
 		for (uint32_t i = 0; i < total_cem_vals; i++)
 		{
-			assert(log_blk.m_endpoints[i] < endpoint_dequant_tab.m_ISE_to_val.size_u32());
+			BASIST_ASSERT(log_blk.m_endpoints[i] < endpoint_dequant_tab.m_ISE_to_val.size_u32());
 			dequantized_endpoints[i] = pEndpoint_dequant[log_blk.m_endpoints[i]];
 		}
 
@@ -3515,7 +3952,7 @@ namespace astc_helpers
 
 		for (uint32_t subset = 0; subset < log_blk.m_num_partitions; subset++)
 		{
-			assert(log_blk.m_color_endpoint_modes[subset] == cem_index);
+			BASIST_ASSERT(log_blk.m_color_endpoint_modes[subset] == cem_index);
 
 			decode_endpoint(cem_index, &endpoints[subset][0], &dequantized_endpoints[endpoint_val_index]);
 
@@ -3552,7 +3989,7 @@ namespace astc_helpers
 					const uint32_t plane_index = i & 1;
 					const uint32_t grid_index = i >> 1;
 
-					assert(log_blk.m_weights[i] < weight_dequant_tab.m_ISE_to_val.size_u32());
+					BASIST_ASSERT(log_blk.m_weights[i] < weight_dequant_tab.m_ISE_to_val.size_u32());
 					dequantized_weights[plane_index][grid_index] = pWeight_dequant[log_blk.m_weights[i]];
 				}
 			}
@@ -3560,7 +3997,7 @@ namespace astc_helpers
 			{
 				for (uint32_t i = 0; i < total_weight_vals; i++)
 				{
-					assert(log_blk.m_weights[i] < weight_dequant_tab.m_ISE_to_val.size_u32());
+					BASIST_ASSERT(log_blk.m_weights[i] < weight_dequant_tab.m_ISE_to_val.size_u32());
 					dequantized_weights[0][i] = pWeight_dequant[log_blk.m_weights[i]];
 				}
 			}
@@ -3795,18 +4232,18 @@ namespace astc_helpers
 			
 	bool xuastc_ldr_block_decoder::init(const log_astc_block& log_blk, uint32_t blk_width, uint32_t blk_height, decode_mode dec_mode, const weighted_sample* pUpsample_weights)
 	{
-		assert(g_dequant_tables.m_endpoints[0].m_ISE_to_val.size());
+		BASIST_ASSERT(g_dequant_tables.m_endpoints[0].m_ISE_to_val.size());
 
-		assert(is_block_xuastc_ldr(log_blk));
-		assert(is_valid_block_size(blk_width, blk_height));
-		assert((dec_mode == cDecodeModeSRGB8) || (dec_mode == cDecodeModeLDR8));
+		BASIST_ASSERT(is_block_xuastc_ldr(log_blk));
+		BASIST_ASSERT(is_valid_block_size(blk_width, blk_height));
+		BASIST_ASSERT((dec_mode == cDecodeModeSRGB8) || (dec_mode == cDecodeModeLDR8));
 			
 		if (!log_blk.m_solid_color_flag_ldr)
 		{
-			assert((log_blk.m_grid_width >= 2) & (log_blk.m_grid_height >= 2));
-			assert((log_blk.m_grid_width <= blk_width) && (log_blk.m_grid_height <= blk_height));
-			assert((log_blk.m_grid_width * log_blk.m_grid_height) <= MAX_GRID_WEIGHTS);
-			assert((log_blk.m_num_partitions > 1) || (log_blk.m_partition_id == 0));
+			BASIST_ASSERT((log_blk.m_grid_width >= 2) && (log_blk.m_grid_height >= 2));
+			BASIST_ASSERT((log_blk.m_grid_width <= blk_width) && (log_blk.m_grid_height <= blk_height));
+			BASIST_ASSERT((log_blk.m_grid_width * log_blk.m_grid_height) <= MAX_GRID_WEIGHTS);
+			BASIST_ASSERT((log_blk.m_num_partitions > 1) || (log_blk.m_partition_id == 0));
 		}
 
 		m_pLog_blk = &log_blk;
@@ -3841,14 +4278,14 @@ namespace astc_helpers
 		const uint32_t num_cem_vals = get_num_cem_values(log_blk.m_color_endpoint_modes[0]);
 		const uint32_t total_cem_vals = num_cem_vals * log_blk.m_num_partitions;
 
-		assert(total_cem_vals <= MAX_ENDPOINT_VALS);
+		BASIST_ASSERT(total_cem_vals <= MAX_ENDPOINT_VALS);
 
 		// Dequantized endpoints to [0,255]
 		uint8_t dequantized_endpoints[MAX_ENDPOINT_VALS];
 
 		for (uint32_t i = 0; i < total_cem_vals; i++)
 		{
-			assert(log_blk.m_endpoints[i] < endpoint_dequant_tab.m_ISE_to_val.size_u32());
+			BASIST_ASSERT(log_blk.m_endpoints[i] < endpoint_dequant_tab.m_ISE_to_val.size_u32());
 			dequantized_endpoints[i] = pEndpoint_dequant[log_blk.m_endpoints[i]];
 		}
 
@@ -3856,12 +4293,12 @@ namespace astc_helpers
 		uint32_t endpoint_val_index = 0;
 		const uint32_t cem_index = log_blk.m_color_endpoint_modes[0];
 
-		assert(log_blk.m_num_partitions <= 3);
+		BASIST_ASSERT(log_blk.m_num_partitions <= 3);
 				
 		for (uint32_t subset = 0; subset < log_blk.m_num_partitions; subset++)
 		{
 			// XUASTC LDR assumes all subsets have the same CEM
-			assert(log_blk.m_color_endpoint_modes[subset] == cem_index);
+			BASIST_ASSERT(log_blk.m_color_endpoint_modes[subset] == cem_index);
 
 			// Decoded endpoints from dequantized values, then expand to 16-bits to prepare for interpolation.
 			decode_endpoint(cem_index, &m_endpoints[subset][0], &dequantized_endpoints[endpoint_val_index]);
@@ -3907,8 +4344,8 @@ namespace astc_helpers
 
 	void xuastc_ldr_block_decoder::decode_texel(uint32_t x, uint32_t y, color_rgba& dst_c) const
 	{
-		assert(m_pLog_blk && !m_pLog_blk->m_error_flag);
-		assert((x < m_blk_width) && (y < m_blk_height));
+		BASIST_ASSERT(m_pLog_blk && !m_pLog_blk->m_error_flag);
+		BASIST_ASSERT((x < m_blk_width) && (y < m_blk_height));
 
 		if (m_pLog_blk->m_solid_color_flag_ldr)
 		{
@@ -3989,15 +4426,15 @@ namespace astc_helpers
 			w1 >>= 4;
 		}
 				
-		assert((w0 >= 0) && (w0 <= 64));
-		assert((w1 >= 0) && (w1 <= 64));
+		BASIST_ASSERT((w0 >= 0) && (w0 <= 64));
+		BASIST_ASSERT((w1 >= 0) && (w1 <= 64));
 
 		uint32_t subset = 0;
 		int cw[4] = { w0, w0, w0, w0 };
 
 		if (m_pLog_blk->m_dual_plane)
 		{
-			assert(m_pLog_blk->m_num_partitions == 1);
+			BASIST_ASSERT(m_pLog_blk->m_num_partitions == 1);
 			cw[m_pLog_blk->m_color_component_selector] = w1;
 		}
 		else if (m_pLog_blk->m_num_partitions > 1)
@@ -4006,7 +4443,7 @@ namespace astc_helpers
 			subset = (v >> m_part_shift) & 3;
 		}
 
-		assert(subset <= 2);
+		BASIST_ASSERT(subset <= 2);
 
 		int le0 = m_endpoints[subset][0][0], he0 = m_endpoints[subset][0][1];
 		int le1 = m_endpoints[subset][1][0], he1 = m_endpoints[subset][1][1];
@@ -4093,7 +4530,7 @@ namespace astc_helpers
 			if (l_signed && !r_signed)
 				return true;
 
-			assert(!l_signed && r_signed);
+			BASIST_ASSERT(!l_signed && r_signed);
 			return false;
 		}
 
@@ -4106,7 +4543,7 @@ namespace astc_helpers
 			double res = 0;
 
 			if (m_hi)
-				res = (double)m_hi * pow(2.0f, 64.0f);
+				res = (double)m_hi * 18446744073709551616.0;
 
 			res += (double)m_lo;
 
@@ -4131,7 +4568,7 @@ namespace astc_helpers
 
 		inline uint128& operator<<= (int shift)
 		{
-			assert(shift >= 0);
+			BASIST_ASSERT(shift >= 0);
 			if (shift < 0)
 				return *this;
 
@@ -4149,7 +4586,7 @@ namespace astc_helpers
 
 		inline uint128& operator>>= (int shift)
 		{
-			assert(shift >= 0);
+			BASIST_ASSERT(shift >= 0);
 			if (shift < 0)
 				return *this;
 
@@ -4272,7 +4709,7 @@ namespace astc_helpers
 
 			if (!divisor)
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return ~uint128(0U);
 			}
 
@@ -4348,17 +4785,9 @@ namespace astc_helpers
 
 		uint128 get_reversed_bits() const
 		{
-			uint128 res;
-
-			const uint32_t* pSrc = (const uint32_t*)this;
-			uint32_t* pDst = (uint32_t*)&res;
-
-			pDst[0] = rev_dword(pSrc[3]);
-			pDst[1] = rev_dword(pSrc[2]);
-			pDst[2] = rev_dword(pSrc[1]);
-			pDst[3] = rev_dword(pSrc[0]);
-
-			return res;
+			// Reverse all 128 bits using the uint64_t members directly. Don't access this object through uint32_t pointers:
+			// that breaks C++ strict aliasing, and gcc -O2 (without -fno-strict-aliasing) then reads uninitialized data.
+			return uint128(rev_qword(m_hi), rev_qword(m_lo));
 		}
 
 		uint128 get_byteswapped() const
@@ -4376,8 +4805,8 @@ namespace astc_helpers
 
 		inline uint64_t get_bits64(uint32_t bit_ofs, uint32_t bit_len) const
 		{
-			assert(bit_ofs < 128);
-			assert(bit_len && (bit_len <= 64) && ((bit_ofs + bit_len) <= 128));
+			BASIST_ASSERT(bit_ofs < 128);
+			BASIST_ASSERT(bit_len && (bit_len <= 64) && ((bit_ofs + bit_len) <= 128));
 
 			uint128 res(*this);
 			res >>= bit_ofs;
@@ -4388,13 +4817,13 @@ namespace astc_helpers
 
 		inline uint32_t get_bits(uint32_t bit_ofs, uint32_t bit_len) const
 		{
-			assert(bit_len <= 32);
+			BASIST_ASSERT(bit_len <= 32);
 			return (uint32_t)get_bits64(bit_ofs, bit_len);
 		}
 
 		inline uint32_t next_bits(uint32_t& bit_ofs, uint32_t len) const
 		{
-			assert(len && (len <= 32));
+			BASIST_ASSERT(len && (len <= 32));
 			uint32_t x = get_bits(bit_ofs, len);
 			bit_ofs += len;
 			return x;
@@ -4402,12 +4831,12 @@ namespace astc_helpers
 
 		inline uint128& set_bits(uint64_t val, uint32_t bit_ofs, uint32_t num_bits)
 		{
-			assert(bit_ofs < 128);
-			assert(num_bits && (num_bits <= 64) && ((bit_ofs + num_bits) <= 128));
+			BASIST_ASSERT(bit_ofs < 128);
+			BASIST_ASSERT(num_bits && (num_bits <= 64) && ((bit_ofs + num_bits) <= 128));
 
 			uint128 bitmask(1);
 			bitmask = (bitmask << num_bits) - 1;
-			assert(uint128(val) <= bitmask);
+			BASIST_ASSERT(uint128(val) <= bitmask);
 
 			bitmask <<= bit_ofs;
 			*this &= ~bitmask;
@@ -4429,7 +4858,7 @@ namespace astc_helpers
 		const uint32_t max_s = bits.next_bits(bit_ofs, 13);
 		const uint32_t min_t = bits.next_bits(bit_ofs, 13);
 		const uint32_t max_t = bits.next_bits(bit_ofs, 13);
-		assert(bit_ofs == 64);
+		BASIST_ASSERT(bit_ofs == 64);
 		
 		const bool all_extents_all_ones = (min_s == 0x1FFF) && (max_s == 0x1FFF) && (min_t == 0x1FFF) && (max_t == 0x1FFF);
 		
@@ -4549,8 +4978,8 @@ namespace astc_helpers
 		if (r.H_size)
 			H += bits.get_bits(r.H_ofs, r.H_size);
 
-		assert((W >= MIN_GRID_DIM) && (W <= MAX_BLOCK_DIM));
-		assert((H >= MIN_GRID_DIM) && (H <= MAX_BLOCK_DIM));
+		BASIST_ASSERT((W >= MIN_GRID_DIM) && (W <= MAX_BLOCK_DIM));
+		BASIST_ASSERT((H >= MIN_GRID_DIM) && (H <= MAX_BLOCK_DIM));
 		
 		int p0 = bits.get_bits(r.p0_ofs, 1);
 		int p1 = bits.get_bits(r.p1_ofs, 1);
@@ -4564,7 +4993,7 @@ namespace astc_helpers
 		log_blk.m_grid_height = (uint8_t)H;
 		
 		log_blk.m_weight_ise_range = (uint8_t)((p - 2) + (P * BISE_10_LEVELS));
-		assert(log_blk.m_weight_ise_range <= LAST_VALID_WEIGHT_ISE_RANGE);
+		BASIST_ASSERT(log_blk.m_weight_ise_range <= LAST_VALID_WEIGHT_ISE_RANGE);
 
 		log_blk.m_dual_plane = Dp;
 
@@ -4635,7 +5064,7 @@ namespace astc_helpers
 
 	static void decode_trit_block(uint8_t* pVals, uint32_t num_vals, const uint128& bits, uint32_t& bit_ofs, uint32_t bits_per_val)
 	{
-		assert((num_vals >= 1) && (num_vals <= 5));
+		BASIST_ASSERT((num_vals >= 1) && (num_vals <= 5));
 		uint32_t m[5] = { 0 }, T = 0;
 
 		static const uint8_t s_t_bits[5] = { 2, 2, 1, 2, 1 };
@@ -4656,7 +5085,7 @@ namespace astc_helpers
 
 	static void decode_quint_block(uint8_t* pVals, uint32_t num_vals, const uint128& bits, uint32_t& bit_ofs, uint32_t bits_per_val)
 	{
-		assert((num_vals >= 1) && (num_vals <= 3));
+		BASIST_ASSERT((num_vals >= 1) && (num_vals <= 3));
 		uint32_t m[3] = { 0 }, T = 0;
 
 		static const uint8_t s_t_bits[3] = { 3, 2, 2 };
@@ -4677,7 +5106,7 @@ namespace astc_helpers
 
 	static void decode_bise(uint32_t ise_range, uint8_t* pVals, uint32_t num_vals, const uint128& bits, uint32_t bit_ofs)
 	{
-		assert(num_vals && (ise_range < TOTAL_ISE_RANGES));
+		BASIST_ASSERT(num_vals && (ise_range < TOTAL_ISE_RANGES));
 		
 		const uint32_t bits_per_val = g_ise_range_table[ise_range][0];
 
@@ -4703,7 +5132,7 @@ namespace astc_helpers
 		}
 		else
 		{
-			assert(bits_per_val);
+			BASIST_ASSERT(bits_per_val);
 
 			// Only bits
 			for (uint32_t i = 0; i < num_vals; i++)
@@ -4724,7 +5153,7 @@ namespace astc_helpers
 	// blk_width/blk_height are only used to validate the weight grid's dimensions.
 	bool unpack_block(const void* pASTC_block, log_astc_block& log_blk, uint32_t blk_width, uint32_t blk_height, bool reject_void_extent_nan_infs)
 	{
-		assert(is_valid_block_size(blk_width, blk_height));
+		BASIST_ASSERT(is_valid_block_size(blk_width, blk_height));
 				
 		const uint8_t* pS = (uint8_t*)pASTC_block;
 
@@ -4827,19 +5256,19 @@ namespace astc_helpers
 				}
 				default:
 				{
-					assert(0);
+					BASIST_ASSERT(0);
 					break;
 				}
 				}
 
-				assert(cem_bit_pos == end_of_weight_bit_ofs);
+				BASIST_ASSERT(cem_bit_pos == end_of_weight_bit_ofs);
 
 				bool cems_all_equal = true;
 
 				for (uint32_t i = 0; i < log_blk.m_num_partitions; i++)
 				{
 					log_blk.m_color_endpoint_modes[i] = (uint8_t)(first_cem_index + (c[i] * 4) + m[i]);
-					assert(log_blk.m_color_endpoint_modes[i] <= 15);
+					BASIST_ASSERT(log_blk.m_color_endpoint_modes[i] <= 15);
 
 					if (log_blk.m_color_endpoint_modes[i] != log_blk.m_color_endpoint_modes[0])
 						cems_all_equal = false;
@@ -4921,11 +5350,11 @@ namespace astc_helpers
 	uint8_t get_weight(const log_astc_block& log_block, uint32_t plane_index, uint32_t i)
 	{
 		const uint32_t num_planes = log_block.m_dual_plane ? 2 : 1;
-		assert(plane_index < num_planes);
-		assert(i < (uint32_t)(log_block.m_grid_width * log_block.m_grid_height));
+		BASIST_ASSERT(plane_index < num_planes);
+		BASIST_ASSERT(i < (uint32_t)(log_block.m_grid_width * log_block.m_grid_height));
 
 		const uint32_t idx = i * num_planes + plane_index;
-		assert(idx < MAX_GRID_WEIGHTS);
+		BASIST_ASSERT(idx < MAX_GRID_WEIGHTS);
 				
 		return log_block.m_weights[idx];
 	}
@@ -4933,11 +5362,11 @@ namespace astc_helpers
 	uint8_t &get_weight(log_astc_block& log_block, uint32_t plane_index, uint32_t i)
 	{
 		const uint32_t num_planes = log_block.m_dual_plane ? 2 : 1;
-		assert(plane_index < num_planes);
-		assert(i < (uint32_t)(log_block.m_grid_width * log_block.m_grid_height));
+		BASIST_ASSERT(plane_index < num_planes);
+		BASIST_ASSERT(i < (uint32_t)(log_block.m_grid_width * log_block.m_grid_height));
 
 		const uint32_t idx = i * num_planes + plane_index;
-		assert(idx < MAX_GRID_WEIGHTS);
+		BASIST_ASSERT(idx < MAX_GRID_WEIGHTS);
 
 		return log_block.m_weights[idx];
 	}
@@ -4945,7 +5374,7 @@ namespace astc_helpers
 	void extract_weights(const log_astc_block& log_block, uint8_t* pWeights, uint32_t plane_index)
 	{
 		const uint32_t num_planes = log_block.m_dual_plane ? 2 : 1;
-		assert(plane_index < num_planes);
+		BASIST_ASSERT(plane_index < num_planes);
 
 		const uint32_t num_weights = log_block.m_grid_width * log_block.m_grid_height;
 		for (uint32_t i = 0; i < num_weights; i++)
@@ -4955,7 +5384,7 @@ namespace astc_helpers
 	void set_weights(log_astc_block& log_block, const uint8_t* pWeights, uint32_t plane_index)
 	{
 		const uint32_t num_planes = log_block.m_dual_plane ? 2 : 1;
-		assert(plane_index < num_planes);
+		BASIST_ASSERT(plane_index < num_planes);
 
 		const uint32_t num_weights = log_block.m_grid_width * log_block.m_grid_height;
 		for (uint32_t i = 0; i < num_weights; i++)
@@ -4964,14 +5393,14 @@ namespace astc_helpers
 
 	uint32_t get_total_weights(const log_astc_block& log_block)
 	{
-		assert(!log_block.m_solid_color_flag_ldr && !log_block.m_solid_color_flag_hdr);
+		BASIST_ASSERT(!log_block.m_solid_color_flag_ldr && !log_block.m_solid_color_flag_hdr);
 
 		return (log_block.m_dual_plane ? 2 : 1) * (log_block.m_grid_width * log_block.m_grid_height);
 	}
 
 	uint32_t get_total_endpoint_vals(const log_astc_block& log_block)
 	{
-		assert(!log_block.m_solid_color_flag_ldr && !log_block.m_solid_color_flag_hdr);
+		BASIST_ASSERT(!log_block.m_solid_color_flag_ldr && !log_block.m_solid_color_flag_hdr);
 
 		uint32_t total_vals = 0;
 		for (uint32_t i = 0; i < log_block.m_num_partitions; i++)
@@ -4983,28 +5412,28 @@ namespace astc_helpers
 	// Returns a pointer to the beginning of a partition's/subset's endpoint values.
 	uint8_t *get_endpoints(log_astc_block& log_block, uint32_t partition_index)
 	{
-		assert(partition_index < log_block.m_num_partitions);
+		BASIST_ASSERT(partition_index < log_block.m_num_partitions);
 		
 		uint32_t ofs = 0;
 
 		for (uint32_t i = 0; i != partition_index; ++i)
 			ofs += get_num_cem_values(log_block.m_color_endpoint_modes[i]);
 
-		assert(ofs < MAX_ENDPOINT_VALS);
+		BASIST_ASSERT(ofs < MAX_ENDPOINT_VALS);
 		
 		return log_block.m_endpoints + ofs;
 	}
 
 	const uint8_t* get_endpoints(const log_astc_block& log_block, uint32_t partition_index)
 	{
-		assert(partition_index < log_block.m_num_partitions);
+		BASIST_ASSERT(partition_index < log_block.m_num_partitions);
 
 		uint32_t ofs = 0;
 
 		for (uint32_t i = 0; i != partition_index; ++i)
 			ofs += get_num_cem_values(log_block.m_color_endpoint_modes[i]);
 
-		assert(ofs < MAX_ENDPOINT_VALS);
+		BASIST_ASSERT(ofs < MAX_ENDPOINT_VALS);
 
 		return log_block.m_endpoints + ofs;
 	}
@@ -5031,9 +5460,9 @@ namespace astc_helpers
 			"CEM_HDR_RGB_HDR_ALPHA (15)"
 		};
 
-		assert(cem_index < std::size(s_cem_names));
+		BASIST_ASSERT(cem_index < std::size(s_cem_names));
 		const char *p = s_cem_names[cem_index];
-		assert(p);
+		BASIST_ASSERT(p);
 		return p;
 	}
 
@@ -5075,8 +5504,8 @@ namespace astc_helpers
 	//  b=to, shifted right by 1 and 1 bit added to MSB, so [0,255]
 	void bit_transfer_signed_dec(int& a, int& b)
 	{
-		assert((a >= 0) && (a <= 255));
-		assert((b >= 0) && (b <= 255));
+		BASIST_ASSERT((a >= 0) && (a <= 255));
+		BASIST_ASSERT((b >= 0) && (b <= 255));
 
 		b >>= 1;
 		b |= (a & 0x80);
@@ -5096,8 +5525,8 @@ namespace astc_helpers
 	//  b=[0,255]
 	void bit_transfer_signed_enc(int& a, int& b)
 	{
-		assert((a >= -32) && (a <= 31));
-		assert((b >= 0) && (b <= 255));
+		BASIST_ASSERT((a >= -32) && (a <= 31));
+		BASIST_ASSERT((b >= 0) && (b <= 255));
 
 		// extract MSB of b
 		bool bit_to_transfer = (b & 0x80) != 0;
@@ -5112,7 +5541,7 @@ namespace astc_helpers
 	// RGB or RGBA direct
 	bool cem8_or_12_used_blue_contraction(uint32_t cem_index, const uint8_t* pEndpoint_vals, uint32_t endpoint_ise_index)
 	{
-		assert((cem_index == CEM_LDR_RGB_DIRECT) || (cem_index == CEM_LDR_RGBA_DIRECT));
+		BASIST_ASSERT((cem_index == CEM_LDR_RGB_DIRECT) || (cem_index == CEM_LDR_RGBA_DIRECT));
 		(void)(cem_index);
 
 		const auto& endpoint_dequant_tab = g_dequant_tables.get_endpoint_tab(endpoint_ise_index).m_ISE_to_val;
@@ -5130,7 +5559,7 @@ namespace astc_helpers
 	// RGB or RGBA base plus offset
 	bool cem9_or_13_used_blue_contraction(uint32_t cem_index, const uint8_t* pEndpoint_vals, uint32_t endpoint_ise_index)
 	{
-		assert((cem_index == CEM_LDR_RGB_BASE_PLUS_OFFSET) || (cem_index == CEM_LDR_RGBA_BASE_PLUS_OFFSET));
+		BASIST_ASSERT((cem_index == CEM_LDR_RGB_BASE_PLUS_OFFSET) || (cem_index == CEM_LDR_RGBA_BASE_PLUS_OFFSET));
 		(void)(cem_index);
 
 		const auto& endpoint_dequant_tab = g_dequant_tables.get_endpoint_tab(endpoint_ise_index).m_ISE_to_val;
@@ -5150,7 +5579,7 @@ namespace astc_helpers
 
 	bool used_blue_contraction(uint32_t cem_index, const uint8_t* pEndpoint_vals, uint32_t endpoint_ise_index)
 	{
-		assert(is_cem_ldr(cem_index));
+		BASIST_ASSERT(is_cem_ldr(cem_index));
 
 		bool used_blue_contraction_flag = false;
 
@@ -5164,7 +5593,7 @@ namespace astc_helpers
 
 	uint32_t get_base_cem_without_alpha(uint32_t cem)
 	{
-		assert(is_cem_ldr(cem));
+		BASIST_ASSERT(is_cem_ldr(cem));
 
 		switch (cem)
 		{
@@ -5197,7 +5626,7 @@ namespace astc_helpers
 	
 	void get_astc_block_size_by_index(uint32_t index, uint32_t& width, uint32_t& height)
 	{
-		assert(index < NUM_ASTC_BLOCK_SIZES);
+		BASIST_ASSERT(index < NUM_ASTC_BLOCK_SIZES);
 
 		width = g_astc_block_sizes[index][0];
 		height = g_astc_block_sizes[index][1];
@@ -5212,10 +5641,71 @@ namespace astc_helpers
 		return -1;
 	}
 
+	// ---- Low-level regression tests (driven by the basisu_test tool)
+
+	uint32_t test_pack_astc_block_xuastc_ldr(const log_astc_block& cfg_log_block, uint32_t num_iters, test_rand_func pRand_func, void* pRand_data)
+	{
+		BASIST_ASSERT(pRand_func);
+
+		uint32_t total_failures = 0;
+
+		for (uint32_t iter = 0; iter < num_iters; iter++)
+		{
+			log_astc_block log_block(cfg_log_block);
+
+			// Iteration 0 uses all minimum values, iteration 1 all maximum values, then random values.
+			if (log_block.m_solid_color_flag_ldr)
+			{
+				for (uint32_t c = 0; c < 4; c++)
+					log_block.m_solid_color[c] = (uint16_t)((iter == 0) ? 0 : ((iter == 1) ? 0xFFFF : pRand_func(pRand_data)));
+			}
+			else
+			{
+				if (log_block.m_num_partitions > 1)
+					log_block.m_partition_id = (uint16_t)((iter == 0) ? 0 : ((iter == 1) ? (NUM_PARTITION_PATTERNS - 1) : (pRand_func(pRand_data) & (NUM_PARTITION_PATTERNS - 1))));
+
+				const uint32_t total_endpoint_vals = log_block.m_num_partitions * get_num_cem_values(log_block.m_color_endpoint_modes[0]);
+				const uint32_t total_weights = (log_block.m_dual_plane ? 2 : 1) * log_block.m_grid_width * log_block.m_grid_height;
+				if ((total_endpoint_vals > MAX_ENDPOINT_VALS) || (total_weights > MAX_GRID_WEIGHTS))
+				{
+					total_failures++;
+					continue;
+				}
+
+				const uint32_t num_endpoint_levels = get_ise_levels(log_block.m_endpoint_ise_range);
+				const uint32_t num_weight_levels = get_ise_levels(log_block.m_weight_ise_range);
+
+				for (uint32_t i = 0; i < total_endpoint_vals; i++)
+					log_block.m_endpoints[i] = (uint8_t)((iter == 0) ? 0 : ((iter == 1) ? (num_endpoint_levels - 1) : (pRand_func(pRand_data) % num_endpoint_levels)));
+
+				for (uint32_t i = 0; i < total_weights; i++)
+					log_block.m_weights[i] = (uint8_t)((iter == 0) ? 0 : ((iter == 1) ? (num_weight_levels - 1) : (pRand_func(pRand_data) % num_weight_levels)));
+			}
+
+			astc_block ref_phys_block, phys_block;
+			memset(&ref_phys_block, 0xCD, sizeof(ref_phys_block));
+			memset(&phys_block, 0x5A, sizeof(phys_block));
+
+			// The configuration must be valid (the reference packer accepts it), and both packers must output identical bytes.
+			const bool ref_status = pack_astc_block(ref_phys_block, log_block);
+			if (!ref_status)
+			{
+				total_failures++;
+				continue;
+			}
+
+			const bool status = pack_astc_block_xuastc_ldr(phys_block, log_block);
+			if ((!status) || (memcmp(&ref_phys_block, &phys_block, sizeof(phys_block)) != 0))
+				total_failures++;
+		}
+
+		return total_failures;
+	}
+
 } // namespace astc_helpers
 
 // If the Android ASTC decompressor is disabled (in encoder/3rdparty/android_astc_decomp.cpp), emulate its functionality using our internal decoder.
-#if BASISU_DISABLE_ANDROID_ASTC_DECOMP
+#if defined(BASISU_DISABLE_ANDROID_ASTC_DECOMP) && BASISU_DISABLE_ANDROID_ASTC_DECOMP
 namespace basisu_astc 
 {
 	namespace astc 	
@@ -5246,6 +5736,9 @@ namespace basisu_astc
 
 		bool decompress_ldr(uint8_t* pDst, const uint8_t* data, bool isSRGB, int blockWidth, int blockHeight, bool rejectVoidExtentNaNInf)
 		{
+			// TODO: rejectVoidExtentNaNInf is currently ignored here and in decompress_hdr() below;
+			// unpack_block() always uses its default reject_void_extent_nan_infs=true (per spec, while some
+			// other decoders accept FP16 NaN/Inf in HDR void-extent blocks).
 			(void)rejectVoidExtentNaNInf;
 
 			astc_helpers::log_astc_block log_blk;

@@ -1,9 +1,35 @@
 // File: basisu_xbc7_encode.cpp
+// Copyright (C) 2019-2026 Binomial LLC. All Rights Reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 #include "basisu_xbc7_encode.h"
 #include "../transcoder/basisu_transcoder.h"
-#include "../zstd/zstd.h"
+#if BASISD_SUPPORT_KTX2_ZSTD
+	#if defined(BASISU_ZSTD_HEADER)
+		#include BASISU_ZSTD_HEADER
+	#elif BASISD_USE_EXTERNAL_ZSTD
+		#include <zstd.h>
+	#else
+		#include "../zstd/zstd.h"
+	#endif
+	#if !defined(ZSTD_VERSION_NUMBER) || (ZSTD_VERSION_NUMBER < 10400)
+		#error "Basis Universal requires Zstd 1.4.0 or later (ZSTD_VERSION_NUMBER >= 10400)"
+	#endif
+#endif
 #include "../transcoder/basisu_xbc7_decoder.h"
 #include "basisu_bc7e_scalar.h"
+#include "basisu_metrics_fast.h"
 
 using basist::fixed16_16;
 
@@ -445,7 +471,54 @@ struct xbc7_dct_stats
 
 		const float total_comp_weights = (float)(comp_weights[0] + comp_weights[1] + comp_weights[2] + comp_weights[3]);
 		const float wmse = (float)wsse / (total_comp_weights * 16.0f);
-		return (wmse > 1e-5f) ? (20.0f * log10f(255.0f / sqrtf(wmse))) : 10000.0f;
+		return (wmse > 1e-5f) ? (20.0f * basisu::det_log10f(255.0f / sqrtf(wmse))) : 10000.0f;
+	}
+
+	// Exact opaque alpha (bc7f::cPackBC7FlagExactOpaqueAlpha in pack_options::m_bc7_pack_flags): every block whose 16 source alphas
+	// are all 255 must decode alpha 255 exactly in the final stream. The base pack (bc7f with the flag, or bc7e_scalar with
+	// m_opaque_settings.m_exact_opaque_alpha) gives such blocks alpha endpoints that all decode 255 (modes 0-3 carry no alpha; mode 6's
+	// p-bits are forced to 1; modes 4/5 keep both of A's endpoints at their maximum), so every later pass that only changes weights
+	// (m_optimize_weights_after_bc7f, the weight DCT/DPCM coding, AC truncation) keeps it. The passes that replace endpoints or whole blocks (repeat and endpoint RDO,
+	// the alt pack) reject candidates that fail xbc7_block_alpha_always_255() on opaque source blocks. Only consulted with the flag set,
+	// so the default output is unchanged.
+	static inline bool xbc7_exact_opaque_alpha(const pack_options& opts)
+	{
+		return (opts.m_bc7_pack_flags & basist::bc7f::cPackBC7FlagExactOpaqueAlpha) != 0;
+	}
+
+	static inline bool xbc7_block_is_opaque(const color_rgba* pPixels)
+	{
+		for (uint32_t i = 0; i < 16; i++)
+			if (pPixels[i].a != 255)
+				return false;
+		return true;
+	}
+
+	// True if every texel of blk decodes alpha 255 for ANY weights: decodes with all weights at their minimum, then at their maximum
+	// (each texel then shows its subset's alpha endpoint 0, then 1, in every subset). BC7 interpolation between two 255 endpoints is
+	// 255, so weight-only changes can't break such a block.
+	static bool xbc7_block_alpha_always_255(const basist::bc7u::log_bc7_block& blk)
+	{
+		if ((blk.m_mode >= 0) && (blk.m_mode <= 3))
+			return true; // modes 0-3: no alpha, always decodes 255
+
+		basist::bc7u::log_bc7_block temp_blk(blk);
+		for (uint32_t pass = 0; pass < 2; pass++)
+		{
+			// both weight planes (an unused plane 1 is ignored by the decoder; a fixed bound also keeps gcc's -Warray-bounds quiet)
+			for (uint32_t p = 0; p < 2; p++)
+				memset(temp_blk.m_weights[p], pass ? (int)((1u << temp_blk.m_weight_bits[p]) - 1u) : 0, 16);
+
+			basist::color_rgba dec[16];
+			if (!basist::bc7u::unpack_bc7(temp_blk, dec))
+				return false;
+
+			for (uint32_t i = 0; i < 16; i++)
+				if (dec[i].a != 255)
+					return false;
+		}
+
+		return true;
 	}
 
 	// Standalone: recompute the optimal per-texel weights of a BC7 logical block
@@ -604,7 +677,7 @@ struct xbc7_dct_stats
 	// XBC7_MIN_STRIPE_BLOCK_ROWS rows.
 
 	// (XBC7_MAX_ENCODER_STRIPES is shared with the decoder -- defined in
-	// basisu_xbc7_decode.h.)
+	// basisu_xbc7_decoder.h.)
 
 	// images shorter than this many TEXEL rows always encode as one stripe
 	const uint32_t XBC7_MIN_IMAGE_TEXEL_ROWS_TO_STRIPE = 128;
@@ -1160,7 +1233,7 @@ struct xbc7_dct_stats
 				uint32_t idx[cTotalCandidates * 4];
 				for (uint32_t i = 0; i < cTotalCandidates * 4; i++)
 					idx[i] = i;
-				std::sort(idx, idx + cTotalCandidates * 4,
+				basisu::sort(idx, idx + cTotalCandidates * 4,
 					[&](uint32_t a, uint32_t b) { return m_pred_hist[a] > m_pred_hist[b]; });
 
 				for (uint32_t r = 0; r < 12; r++)
@@ -1231,7 +1304,7 @@ struct xbc7_dct_stats
 					uint32_t idx[cTotalCandidates * 4];
 					for (uint32_t i = 0; i < cTotalCandidates * 4; i++)
 						idx[i] = i;
-					std::sort(idx, idx + cTotalCandidates * 4,
+					basisu::sort(idx, idx + cTotalCandidates * 4,
 						[&](uint32_t a, uint32_t b) { return m_wt_dpcm_pred_hist[a] > m_wt_dpcm_pred_hist[b]; });
 
 					std::string tops("top dpcm predictors:");
@@ -1656,6 +1729,7 @@ struct xbc7_dct_stats
 		const uint32_t* comp_weights = opts.m_weights;
 		const float min_block_psnr = opts.m_rdo_min_block_psnr;
 		const bool has_alpha = orig_img.has_alpha();
+		const bool exact_opaque = xbc7_exact_opaque_alpha(opts);
 
 		uint32_t changed_repeat = 0, changed_solid = 0;
 
@@ -1685,6 +1759,9 @@ struct xbc7_dct_stats
 					}
 					const float orig_psnr = xbc7_block_wsse_psnr(src_pixels, dec, comp_weights);
 
+					// exact opaque alpha: an opaque source block may only reuse a neighbor whose alpha is always 255
+					const bool keep_opaque = exact_opaque && xbc7_block_is_opaque(src_pixels);
+
 					// ---- Repeat: copy a causal neighbor wholesale (cheapest command) ----
 					if (opts.m_repeat_rdo_enabled)
 					{
@@ -1697,6 +1774,8 @@ struct xbc7_dct_stats
 						for (uint32_t i = 0; i < 2; i++)
 						{
 							if (!preds[i])
+								continue;
+							if (keep_opaque && !xbc7_block_alpha_always_255(*preds[i]))
 								continue;
 							if (!basist::bc7u::unpack_bc7(*preds[i], (basist::color_rgba*)dec))
 							{
@@ -1728,6 +1807,7 @@ struct xbc7_dct_stats
 							for (uint32_t c = 0; c < 4; c++)
 								sum[c] += src_pixels[i][c];
 
+						// (exact opaque alpha: an opaque block's mean alpha is 255, and create_solid_blk()'s mode 5 stores 8-bit alpha exactly)
 						color_rgba mean((sum[0] + 8) >> 4, (sum[1] + 8) >> 4, (sum[2] + 8) >> 4, (sum[3] + 8) >> 4);
 						if (!has_alpha)
 							mean.a = 255;
@@ -1787,10 +1867,11 @@ struct xbc7_dct_stats
 		const uint32_t* comp_weights = opts.m_weights;
 		const float max_psnr_drop = opts.m_endpoint_rdo_max_psnr_drop;
 		const float min_block_psnr = opts.m_rdo_min_block_psnr;
+		const bool exact_opaque = xbc7_exact_opaque_alpha(opts);
 
 		uint32_t changed_blocks = 0; // blocks whose endpoints+weights were rewritten
 
-#if defined(DEBUG) || defined(_DEBUG)
+#if BASISU_DEBUG_CHECKS
 		// sanity: re-optimizing a candidate's weights can never RAISE its WSSE
 		// (the original weights are in the swept set); count any case where it does
 		uint64_t dbg_weight_opt_cands = 0, dbg_weight_opt_worse = 0;
@@ -1829,6 +1910,10 @@ struct xbc7_dct_stats
 					}
 					const float orig_psnr = xbc7_block_wsse_psnr(src_pixels, orig_pixels, comp_weights);
 
+					// exact opaque alpha: the predicted endpoints/p-bits (e.g. a mode 6 p-bit of 0 from a mode 1 neighbor) can
+					// make an opaque source block decode alpha < 255, so such candidates are rejected
+					const bool keep_opaque = exact_opaque && xbc7_block_is_opaque(src_pixels);
+
 					// causal neighbor predictors valid within this stripe, in order:
 					// left, upper, left-diag, right-diag (upper rows must stay in-stripe)
 					const basist::bc7u::log_bc7_block* preds[4] = { nullptr, nullptr, nullptr, nullptr };
@@ -1857,7 +1942,7 @@ struct xbc7_dct_stats
 							basist::bc7u::endpoint_dpcm(true, *preds[i], 0, cand, s, residuals, num_residuals, pbits, num_pbits);
 						}
 
-#if defined(DEBUG) || defined(_DEBUG)
+#if BASISU_DEBUG_CHECKS
 						// WSSE with the now-stale weights, before re-optimization
 						uint64_t dbg_wsse_before = 0;
 						{
@@ -1879,6 +1964,9 @@ struct xbc7_dct_stats
 							return false; // already asserted inside
 						cand = cand_opt;
 
+						if (keep_opaque && !xbc7_block_alpha_always_255(cand))
+							continue;
+
 						color_rgba cand_pixels[16];
 						if (!basist::bc7u::unpack_bc7(cand, (basist::color_rgba*)cand_pixels))
 						{
@@ -1886,7 +1974,7 @@ struct xbc7_dct_stats
 							return false;
 						}
 
-#if defined(DEBUG) || defined(_DEBUG)
+#if BASISU_DEBUG_CHECKS
 						{
 							uint64_t dbg_wsse_after = 0;
 							for (uint32_t k = 0; k < 16; k++)
@@ -1926,7 +2014,7 @@ struct xbc7_dct_stats
 			fmt_debug_printf("endpoint RDO: {} blocks changed ({.2}%)\n", changed_blocks, total_blocks ? (changed_blocks * 100.0f / (float)total_blocks) : 0.0f);
 		}
 
-#if defined(DEBUG) || defined(_DEBUG)
+#if BASISU_DEBUG_CHECKS
 		fmt_debug_printf("endpoint RDO weight re-opt: {} candidates, {} got WORSE (expected 0)\n", dbg_weight_opt_cands, dbg_weight_opt_worse);
 		// assert(!dbg_weight_opt_worse); // intentionally NOT asserted -- probably too strong; observe via the stat above instead
 #endif
@@ -2441,7 +2529,7 @@ struct xbc7_dct_stats
 								temp_log_blk, s,
 								residuals, num_residuals, residual_pbits, num_residual_pbits);
 
-#if defined(DEBUG) || defined(_DEBUG)
+#if BASISU_DEBUG_CHECKS
 							for (uint32_t e = 0; e < 2; e++)
 							{
 								for (uint32_t c = 0; c < 4; c++)
@@ -2868,6 +2956,10 @@ struct xbc7_dct_stats
 			fmt_debug_printf("  bc7_pack_flags: 0x{X}\n", opts.m_bc7_pack_flags);
 			fmt_debug_printf("  bc7_alt_pack_enabled: {}, bc7_pack_flags_alt: 0x{X}, bc7_alt_max_psnr_drop: {.3}\n",
 				opts.m_bc7_alt_pack_enabled, opts.m_bc7_pack_flags_alt, opts.m_bc7_alt_max_psnr_drop);
+			fmt_debug_printf("  exact_opaque_alpha: {} (bc7f cPackBC7FlagExactOpaqueAlpha in bc7_pack_flags: {}, in bc7_pack_flags_alt: {}; bc7e_scalar m_opaque_settings.m_exact_opaque_alpha: {})\n",
+				xbc7_exact_opaque_alpha(opts) ? "on" : "off",
+				(opts.m_bc7_pack_flags & basist::bc7f::cPackBC7FlagExactOpaqueAlpha) != 0, (opts.m_bc7_pack_flags_alt & basist::bc7f::cPackBC7FlagExactOpaqueAlpha) != 0,
+				(opts.m_bc7_encoder == bc7_encoder_type::cBC7E_Scalar) ? (xbc7_exact_opaque_alpha(opts) ? "1" : "0") : "n/a (bc7f)");
 			fmt_debug_printf("  repeat_rdo_enabled: {}, repeat_rdo_max_psnr_drop: {.3}\n", opts.m_repeat_rdo_enabled, opts.m_repeat_rdo_max_psnr_drop);
 			fmt_debug_printf("  solid_rdo_enabled: {}, solid_rdo_max_psnr_drop: {.3}\n", opts.m_solid_rdo_enabled, opts.m_solid_rdo_max_psnr_drop);
 			fmt_debug_printf("  endpoint_rdo_enabled: {}, endpoint_rdo_max_psnr_drop: {.3}\n", opts.m_endpoint_rdo_enabled, opts.m_endpoint_rdo_max_psnr_drop);
@@ -2938,6 +3030,13 @@ struct xbc7_dct_stats
 				// lossy weight DCT can't reproduce them and the block decodes to a
 				// "trap" artifact, so disable the LUTs there.
 				bc7e_params.m_use_luts = (opts.m_dct_q >= 100);
+
+				// Exact opaque alpha: every opaque source block (all 16 alphas 255) gets alpha endpoints that
+				// all decode 255, so the weight-only passes keep it (see xbc7_exact_opaque_alpha()).
+				bc7e_params.m_opaque_settings.m_exact_opaque_alpha = xbc7_exact_opaque_alpha(opts);
+
+				if (opts.m_debug_output)
+					fmt_debug_printf("bc7e_scalar level {}: m_opaque_settings.m_exact_opaque_alpha={}, m_use_luts={}\n", lvl, bc7e_params.m_opaque_settings.m_exact_opaque_alpha, bc7e_params.m_use_luts);
 			}
 
 			image raw_bc7_debug_image;
@@ -3032,7 +3131,16 @@ struct xbc7_dct_stats
 								const float psnr_primary = xbc7_block_wsse_psnr(orig_block, (const color_rgba*)dec_primary, opts.m_weights);
 								const float psnr_alt = xbc7_block_wsse_psnr(orig_block, (const color_rgba*)dec_alt, opts.m_weights);
 
-								if ((psnr_alt >= opts.m_rdo_min_block_psnr) && ((psnr_primary - psnr_alt) < opts.m_bc7_alt_max_psnr_drop))
+								// exact opaque alpha: m_bc7_pack_flags_alt should carry the flag too, but in case it doesn't, never let
+								// the alternate replace an opaque source block unless its alpha is always 255
+								bool alt_alpha_ok = true;
+								if (xbc7_exact_opaque_alpha(opts) && xbc7_block_is_opaque(orig_block))
+								{
+									basist::bc7u::log_bc7_block alt_log_blk;
+									alt_alpha_ok = basist::bc7u::unpack_bc7(&phys_alt, alt_log_blk) && xbc7_block_alpha_always_255(alt_log_blk);
+								}
+
+								if (alt_alpha_ok && (psnr_alt >= opts.m_rdo_min_block_psnr) && ((psnr_primary - psnr_alt) < opts.m_bc7_alt_max_psnr_drop))
 								{
 									phys_blk = phys_alt; // above the quality floor and drop within tolerance -- keep the cheaper block
 									alt_changed_blocks.fetch_add(1, std::memory_order_relaxed);
@@ -3049,7 +3157,7 @@ struct xbc7_dct_stats
 								return;
 							}
 
-#if defined(DEBUG) || defined(_DEBUG)
+#if BASISU_DEBUG_CHECKS
 							{
 								// sanity check canonicalization code
 								basist::bc7u::log_bc7_block temp_log_blk(log_blk);
@@ -3089,6 +3197,14 @@ struct xbc7_dct_stats
 								log_blk = opt_blk;
 							}
 
+#if BASISU_DEBUG_CHECKS
+							// exact opaque alpha: the base pack (bc7f or bc7e_scalar) must give every opaque source block alpha
+							// endpoints that all decode 255
+							if (xbc7_exact_opaque_alpha(opts) && xbc7_block_is_opaque(orig_block))
+							{
+								BASISU_ASSERT(xbc7_block_alpha_always_255(log_blk));
+							}
+#endif
 						} // bx
 					}
 				};
@@ -3134,7 +3250,9 @@ struct xbc7_dct_stats
 				if ((opts.m_debug_output) && (opts.m_print_stats))
 				{
 					fmt_debug_printf("\nRaw packed BC7 image stats:\n");
-					print_image_metrics(orig_img, raw_bc7_debug_image);
+					if (!print_ldr_image_metrics_maybe_fast(orig_img, raw_bc7_debug_image, opts.m_use_fast_metrics, opts.m_verify_fast_metrics) &&
+						(opts.m_verify_fast_metrics || basisu_get_verify_fast_metrics()))
+						return false;
 				}
 			}
 		}
@@ -3499,6 +3617,32 @@ struct xbc7_dct_stats
 			}
 		}
 
+#if BASISU_DEBUG_CHECKS
+		// exact opaque alpha: every opaque source block must decode alpha 255 in the final coded blocks
+		if (xbc7_exact_opaque_alpha(opts))
+		{
+			for (uint32_t by = 0; by < num_blocks_y; by++)
+			{
+				for (uint32_t bx = 0; bx < num_blocks_x; bx++)
+				{
+					color_rgba src_pixels[16];
+					orig_img.extract_block_clamped(src_pixels, bx * 4, by * 4, 4, 4);
+					if (!xbc7_block_is_opaque(src_pixels))
+						continue;
+
+					color_rgba dec[16];
+					const bool dec_status = basist::bc7u::unpack_bc7(log_blks(bx, by), (basist::color_rgba*)dec);
+					BASISU_ASSERT(dec_status);
+					BASISU_NOTE_UNUSED(dec_status);
+					for (uint32_t i = 0; i < 16; i++)
+					{
+						BASISU_ASSERT(dec[i].a == 255);
+					}
+				}
+			}
+		}
+#endif
+
 		if (opts.m_debug_output)
 			fmt_debug_printf("XBC7 progress: tiny-mip size check...\n");
 
@@ -3604,7 +3748,7 @@ struct xbc7_dct_stats
 				return true;
 			};
 
-			auto verify_block_cb = [](uint32_t bx, uint32_t by, const basist::bc7u::log_bc7_block& decoded_blk, void* pData) -> bool
+			auto verify_block_cb = [](uint32_t bx, uint32_t by, const basist::bc7u::log_bc7_block& decoded_blk, uint32_t, void* pData) -> bool
 			{
 				verify_ctx& c = *(verify_ctx*)pData;
 				if (!basist::bc7u::compare_block_full((*c.m_pRef)(bx, by), decoded_blk))

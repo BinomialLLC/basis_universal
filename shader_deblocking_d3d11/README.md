@@ -5,6 +5,8 @@ same assets, same behavior, same controls, same shader logic — only the graphi
 The primary deliverable is [bin/deblock.hlsl](bin/deblock.hlsl), which contains the deblocking
 operator as a reusable `DeblockSample()` function that engine integrators can lift verbatim.
 
+> **Anisotropic filtering:** For a complete demonstration of GPU shader deblocking combined with **anisotropic filtering** (exact 2×2 Jacobian singular-value LOD + `textureGrad()` / HLSL `SampleGrad()`), see the WebGL2 Texture Viewer sample in [`webgl/texture_test/`](../webgl/texture_test/README.md) ([`renderer.js`](../webgl/texture_test/renderer.js) · [live demo](https://binomial.biz/texture_test/)).
+
 Two facts to understand before using the shader:
 
 1. **This is an in-loop filter.** The Basis Universal encoder factors this exact deblocking
@@ -28,15 +30,15 @@ cmake --build build --config Release
 ```
 
 No dependencies beyond the C runtime, Win32, D3D11, and D3DCompiler. The Basis Universal
-transcoder is compiled in directly. The executable is written to `bin/`, next to `deblock.hlsl`
-and the test `.ktx2` files, and loads the shader from the working directory at runtime (edit
-`deblock.hlsl` and press `R` to reload).
+transcoder is compiled in directly. The executable is written to `bin/` (a Debug build is named
+`deblock_d3d11D.exe`), next to `deblock.hlsl` and the test `.ktx2` files, and loads the shader from the
+working directory at runtime (edit `deblock.hlsl` and press `R` to reload).
 
 ## Running
 
 ```
 cd bin
-deblock_d3d11 kodim26_12x12.ktx2            (12x12 XUASTC; deblock auto-enables)
+deblock_d3d11 frymire_12x12.ktx2            (12x12 XUASTC; deblock auto-enables)
 deblock_d3d11 t8x8.ktx2                     (8x8 test texture)
 deblock_d3d11 <file.ktx2> [--bc7|--rgba32] [--nomips]
 ```

@@ -1,0 +1,29 @@
+name: Single-File Transcoder Sync
+on:
+  pull_request:
+    paths:
+      - 'transcoder/**'
+      - 'contrib/single_file_transcoder/**'
+  push:
+    paths:
+      - 'transcoder/**'
+      - 'contrib/single_file_transcoder/**'
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.actor }}-${{ github.head_ref || github.run_number }}-${{ github.ref }}-sft-sync
+  cancel-in-progress: true
+
+jobs:
+  single-file-transcoder-sync:
+    name: Verify amalgamated single-file transcoder is in sync
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify amalgamated single-file transcoder is in sync
+        run: |
+          cd contrib/single_file_transcoder
+          python3 combine.py -r ../../transcoder -k ../../zstd/zstd.h -o /tmp/basisu_transcoder_check.cpp basisu_transcoder-in.cpp
+          diff -u basisu_transcoder.cpp /tmp/basisu_transcoder_check.cpp

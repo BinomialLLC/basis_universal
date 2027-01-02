@@ -1,695 +1,535 @@
-<!--
-    Simple .basis file transcode tester.
-    Supports numerous texture formats: ETC1, PVRTC1, BC1-BC7, BC6H, ASTC LDR/HDR, and various uncompressed fallbacks.
-    Important note: This sample doesn't support all ASTC/XUASTC LDR block sizes yet, just 4x4. See the "ktx2_encode_test" or "video_test" samples, which do.
--->
-
-<!doctype html>
-<html>
+<!DOCTYPE html>
+<html lang="en">
 <head>
-   <script src="renderer.js"></script>
-   <script src="../transcoder/build/basis_transcoder.js"></script>
-   <script type="text/javascript">
-      function log(s) {
-         var div = document.createElement('div');
-         div.innerHTML = s;
-         document.getElementById('logger').appendChild(div);
-      }
-
-      function logTime(desc, t) {
-         log(t + 'ms ' + desc);
-      }
-
-      function isDef(v) {
-         return typeof v != 'undefined';
-      }
-
-      function elem(id) {
-         return document.getElementById(id);
-      }
-
-      function loadArrayBuffer(uri, callback) {
-         log('Loading ' + uri + '...');
-         var xhr = new XMLHttpRequest();
-         xhr.responseType = "arraybuffer";
-         xhr.open('GET', uri, true);
-         xhr.onreadystatechange = function (e) {
-            if (xhr.readyState == 4 && xhr.status == 200) {
-               callback(xhr.response);
-            }
-         }
-         xhr.send(null);
-      }
-
-      // ASTC format, from:
-      // https://www.khronos.org/registry/webgl/extensions/WEBGL_compressed_texture_astc/
-      COMPRESSED_RGBA_ASTC_4x4_KHR = 0x93B0;
-
-      // DXT formats, from:
-      // http://www.khronos.org/registry/webgl/extensions/WEBGL_compressed_texture_s3tc/
-      COMPRESSED_RGB_S3TC_DXT1_EXT = 0x83F0;
-      COMPRESSED_RGBA_S3TC_DXT1_EXT = 0x83F1;
-      COMPRESSED_RGBA_S3TC_DXT3_EXT = 0x83F2;
-      COMPRESSED_RGBA_S3TC_DXT5_EXT = 0x83F3;
-
-      // BC6H/BC7 formats, from:
-      // https://www.khronos.org/registry/webgl/extensions/EXT_texture_compression_bptc/
-      COMPRESSED_RGBA_BPTC_UNORM = 0x8E8C;
-      COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT_EXT = 0x8E8F;
-
-      // ETC format, from:
-      // https://www.khronos.org/registry/webgl/extensions/WEBGL_compressed_texture_etc1/
-      COMPRESSED_RGB_ETC1_WEBGL = 0x8D64;
-
-      // PVRTC format, from:
-      // https://www.khronos.org/registry/webgl/extensions/WEBGL_compressed_texture_pvrtc/
-      COMPRESSED_RGB_PVRTC_4BPPV1_IMG = 0x8C00;
-      COMPRESSED_RGBA_PVRTC_4BPPV1_IMG = 0x8C02;
-
-      // Half float RGBA, from:
-      // https://registry.khronos.org/webgl/extensions/OES_texture_half_float/
-      HALF_FLOAT_OES = 0x8D61;
-
-      // Same as the Module.transcoder_texture_format enum
-      BASIS_FORMAT = {
-         cTFETC1: 0,
-         cTFETC2: 1,
-         cTFBC1: 2,
-         cTFBC3: 3,
-         cTFBC4: 4,
-         cTFBC5: 5,
-         cTFBC7: 6,
-         cTFPVRTC1_4_RGB: 8,
-         cTFPVRTC1_4_RGBA: 9,
-         cTFASTC_4x4: 10,
-         cTFATC_RGB: 11,
-         cTFATC_RGBA_INTERPOLATED_ALPHA: 12,
-         cTFRGBA32: 13,
-         cTFRGB565: 14,
-         cTFBGR565: 15,
-         cTFRGBA4444: 16,
-         cTFFXT1_RGB: 17,
-         cTFPVRTC2_4_RGB: 18,
-         cTFPVRTC2_4_RGBA: 19,
-         cTFETC2_EAC_R11: 20,
-         cTFETC2_EAC_RG11: 21,
-         cTFBC6H: 22,
-         cTFASTC_HDR_4x4_RGBA: 23,
-         cTFRGB_HALF: 24,
-         cTFRGBA_HALF: 25,
-         cTFRGB_9E5: 26,
-         cTFASTC_HDR_6x6_RGBA: 27
-      };
-
-      BASIS_FORMAT_NAMES = {};
-      for (var name in BASIS_FORMAT) {
-         BASIS_FORMAT_NAMES[BASIS_FORMAT[name]] = name;
-      }
-
-      DXT_FORMAT_MAP = {};
-      DXT_FORMAT_MAP[BASIS_FORMAT.cTFBC1] = COMPRESSED_RGB_S3TC_DXT1_EXT;
-      DXT_FORMAT_MAP[BASIS_FORMAT.cTFBC3] = COMPRESSED_RGBA_S3TC_DXT5_EXT;
-      DXT_FORMAT_MAP[BASIS_FORMAT.cTFBC7] = COMPRESSED_RGBA_BPTC_UNORM;
-
-      var astcSupported = false;
-      var etcSupported = false;
-      var dxtSupported = false;
-      var bc7Supported = false;
-      var bc6hSupported = false;
-      var astcHDRSupported = false;
-      var rgbaHalfSupported = false;
-      var halfFloatWebGLFormat = 0;
-      var pvrtcSupported = false;
-
-      var drawMode = 0;
-      var drawScale = 1.0;
-      var linearToSRGBFlag = false;
-
-      var tex, width, height, images, levels, has_alpha, is_hdr, basisTexFormat;
-      var alignedWidth, alignedHeight, format, displayWidth, displayHeight;
-
-      function redraw() {
-         if (!width)
-            return;
-
-         renderer.drawTexture(tex, displayWidth, displayHeight, drawMode, drawScale, linearToSRGBFlag);
-      }
-
-      function dumpBasisFileDesc(basisFile) {
-         var basisFileDesc = basisFile.getFileDesc();
-
-         log('------');
-         log('getFileDesc():');
-         log('version: ' + basisFileDesc.version);
-         log('us per frame: ' + basisFileDesc.usPerFrame);
-         log('total images: ' + basisFileDesc.totalImages);
-         log('userdata0: ' + basisFileDesc.userdata0 + ' userdata1: ' + basisFileDesc.userdata1);
-         log('texFormat: ' + basisFileDesc.texFormat);
-         log('yFlipped: ' + basisFileDesc.yFlipped + ' hasAlphaSlices: ' + basisFileDesc.hasAlphaSlices);
-
-         if (basisFileDesc.texFormat == Module.basis_tex_format.cETC1S.value) {
-            log('numEndpoints: ' + basisFileDesc.numEndpoints);
-            log('endpointPaletteOfs: ' + basisFileDesc.endpointPaletteOfs);
-            log('endpointPaletteLen: ' + basisFileDesc.endpointPaletteLen);
-            log('numSelectors: ' + basisFileDesc.numSelectors);
-            log('selectorPaletteOfs: ' + basisFileDesc.selectorPaletteOfs);
-            log('selectorPaletteLen: ' + basisFileDesc.selectorPaletteLen);
-            log('tablesOfs: ' + basisFileDesc.tablesOfs);
-            log('tablesLen: ' + basisFileDesc.tablesLen);
-         }
-         log('------');
-         log('getImageDesc() for all images:');
-         var image_index;
-         for (image_index = 0; image_index < basisFileDesc.totalImages; image_index++) {
-            log('image: ' + image_index);
-
-            var basisImageDesc = basisFile.getImageDesc(image_index);
-
-            log('origWidth: ' + basisImageDesc.origWidth + ' origWidth: ' + basisImageDesc.origHeight);
-            log('numBlocksX: ' + basisImageDesc.numBlocksX + ' origWidth: ' + basisImageDesc.numBlocksY);
-            log('numLevels: ' + basisImageDesc.numLevels);
-            log('alphaFlag: ' + basisImageDesc.alphaFlag + ' iframeFlag: ' + basisImageDesc.iframeFlag);
-
-            log('getImageLevelDesc() for all mipmap levels:');
-            var level_index;
-            for (level_index = 0; level_index < basisImageDesc.numLevels; level_index++) {
-               var basisImageLevelDesc = basisFile.getImageLevelDesc(image_index, level_index);
-
-               log('level: ' + level_index +
-                  ' rgb_file_offset: ' + basisImageLevelDesc.rgbFileOfs + ' rgb_file_len: ' + basisImageLevelDesc.rgbFileLen);
-
-               if (basisFileDesc.hasAlphaSlices)
-                  log('alpha_file_offset: ' + basisImageLevelDesc.alphaFileOfs + ' alpha_file_len: ' + basisImageLevelDesc.alphaFileLen);
-            }
-         }
-
-         log('------');
-      }
-
-      function dataLoaded(data) {
-         log('Done loading .basis file, decoded header:');
-
-         const { BasisFile, initializeBasis } = Module;
-
-         drawMode = 0;
-         drawScale = 1.0;
-         linearToSRGBFlag = false;
-         elem('scale-slider').value = 1.0;
-         elem('scale-value').textContent = 1;
-
-         initializeBasis();
-
-         const startTime = performance.now();
-
-         const basisFile = new BasisFile(new Uint8Array(data));
-
-         width = basisFile.getImageWidth(0, 0);
-         height = basisFile.getImageHeight(0, 0);
-         images = basisFile.getNumImages();
-         levels = basisFile.getNumLevels(0);
-         has_alpha = basisFile.getHasAlpha();
-         is_hdr = basisFile.isHDR();
-         basisTexFormat = basisFile.getBasisTexFormat();
-
-         var srcBlockWidth = basisFile.getBlockWidth();
-         var srcBlockHeight = basisFile.getBlockHeight();
-
-         var dstBlockWidth = 4;
-         var dstBlockHeight = 4;
-
-         log('isHDR: ' + is_hdr);
-
-         dumpBasisFileDesc(basisFile);
-
-         if (!width || !height || !images || !levels) {
-            console.warn('Invalid .basis file');
-            basisFile.close();
-            basisFile.delete();
-            return;
-         }
-
-         // Note: If the file is UASTC LDR, the preferred formats are ASTC/BC7. For UASTC HDR, ASTC/BC6H.
-         // If the file is ETC1S and doesn't have alpha, the preferred formats are ETC1 and BC1. For alpha, the preferred formats are ETC2, BC3 or BC7.
-
-         var formatString = 'UNKNOWN';
-         if (is_hdr) {
-            if (astcHDRSupported)
-            {
-               if (basisTexFormat == Module.basis_tex_format.cUASTC_HDR_4x4.value)
-               {
-                  formatString = 'UASTC HDR 4x4';
-                  format = BASIS_FORMAT.cTFASTC_HDR_4x4_RGBA;
-               }
-               else
-               {
-                  formatString = 'ASTC HDR 6x6';
-                  format = BASIS_FORMAT.cTFASTC_HDR_6x6_RGBA;
-
-                  dstBlockWidth = 6;
-                  dstBlockHeight = 6;
-               }
-            }
-            else if (bc6hSupported) {
-               formatString = 'BC6H';
-               format = BASIS_FORMAT.cTFBC6H;
-            }
-            else if (rgbaHalfSupported) {
-               formatString = 'RGBA_HALF';
-               format = BASIS_FORMAT.cTFRGBA_HALF;
-            }
-            else {
-               formatString = '32-bit RGBA';
-               format = BASIS_FORMAT.cTFRGBA_HALF;
-
-               log('Decoding .basis data to 32-bit RGBA');
-            }
-         }
-         else if (astcSupported) {
-            formatString = 'ASTC';
-            format = BASIS_FORMAT.cTFASTC_4x4;
-         }
-         else if (bc7Supported) {
-            formatString = 'BC7';
-            format = BASIS_FORMAT.cTFBC7;
-         }
-         else if (dxtSupported) {
-            if (has_alpha) {
-               formatString = 'BC3';
-               format = BASIS_FORMAT.cTFBC3;
-            }
-            else {
-               formatString = 'BC1';
-               format = BASIS_FORMAT.cTFBC1;
-            }
-         }
-         else if (pvrtcSupported) {
-            if (has_alpha) {
-               formatString = 'PVRTC1_RGBA';
-               format = BASIS_FORMAT.cTFPVRTC1_4_RGBA;
-            }
-            else {
-               formatString = 'PVRTC1_RGB';
-               format = BASIS_FORMAT.cTFPVRTC1_4_RGB;
-            }
-
-            if (
-               ((width & (width - 1)) != 0) || ((height & (height - 1)) != 0)
-            ) {
-               log('ERROR: PVRTC1 requires square power of 2 textures');
-            }
-            if (width != height) {
-               log('ERROR: PVRTC1 requires square power of 2 textures');
-            }
-         }
-         else if (etcSupported) {
-            formatString = 'ETC1';
-            format = BASIS_FORMAT.cTFETC1;
-         }
-         else {
-            formatString = 'RGB565';
-            format = BASIS_FORMAT.cTFRGB565;
-            log('Decoding .basis data to 565');
-         }
-
-         elem('format').innerText = formatString;
-
-         log('format: ' + format);
-
-         if (!basisFile.startTranscoding()) {
-            log('startTranscoding failed');
-            console.warn('startTranscoding failed');
-            basisFile.close();
-            basisFile.delete();
-            return;
-         }
-
-         const isUncompressedFormat = Module.formatIsUncompressed(format);
-
-         const bytesPerBlockOrPixel = Module.getBytesPerBlockOrPixel(format);
-         log('isUncompressedFormat: ' + isUncompressedFormat + ' bytesPerBlockOrPixel: ' + bytesPerBlockOrPixel);
-
-         const dstSize = basisFile.getImageTranscodedSizeInBytes(0, 0, format);
-         const dst = new Uint8Array(dstSize);
-
-         //  log('getImageTranscodedSizeInBytes() returned ' + dstSize);
-
-         // Use the low or high level transcoding API's. The high level API's require .basis files, while the low-level API's just work off blobs of memory and parameters.
-         if (elem('ContainerIndependentTranscoding').checked) {
-            // Always transcode the first image and the first mipmap level
-            const image_index = 0;
-            const level_index = 0;
-
-            // Get the .basis file description
-            var basisFileDesc = basisFile.getFileDesc();
-
-            // Get the description of the file's first image (there could be multiple images, for texture arrays or videos)
-            var basisImageDesc = basisFile.getImageDesc(image_index);
-
-            // Get the description of this image's mipmap level
-            var basisImageLevelDesc = basisFile.getImageLevelDesc(image_index, level_index);
-
-            var status = false;
-
-            // If we're transcoding to ETC1S, use the LowLevelETC1SImageTranscoder class. Otherwise use the transcodeUASTCImage() function.
-            if (basisFileDesc.texFormat == Module.basis_tex_format.cETC1S.value) {
-               // Create an instance of the LowLevelETC1SImageTranscoder class.
-               const etc1s_transcoder = new Module.LowLevelETC1SImageTranscoder();
-
-               // Create Uint8Array's pointing into the various bits of the .basis file holding the compressed data for the codebooks and the Huffman tables.
-               var selectorPalette = new Uint8Array(data, basisFileDesc.selectorPaletteOfs, basisFileDesc.selectorPaletteLen);
-               var endpointPalette = new Uint8Array(data, basisFileDesc.endpointPaletteOfs, basisFileDesc.endpointPaletteLen);
-               var tables = new Uint8Array(data, basisFileDesc.tablesOfs, basisFileDesc.tablesLen);
-
-               // Create a Uint8Array pointing to the image's compressed data.
-               // If it's an opaque .basis file, there will only be RGB data. For transparant .basis files, each RGB slice will be immediately followed by an alpha slice.
-               // Compressed ETC1S alpha data is guaranteed to immediately follow the RGB data (it's always at odd slices in the .basis file).
-               var compData = new Uint8Array(data, basisImageLevelDesc.rgbFileOfs, basisImageLevelDesc.rgbFileLen + basisImageLevelDesc.alphaFileLen);
-
-               // Decompress the palettes. This only has to be done once for each .basis file.
-               var status = etc1s_transcoder.decodePalettes(basisFileDesc.numEndpoints, endpointPalette, basisFileDesc.numSelectors, selectorPalette);
-               if (status) {
-                  // Decompress the Huffman tables. This only has to be done once for each .basis file.
-                  status = etc1s_transcoder.decodeTables(tables);
-                  if (status) {
-                     // Now transcode the image using the container independent transcode API. This API does not interpret any .basis file structures - only the compressed ETC1S data.
-                     status = etc1s_transcoder.transcodeImage(
-                        format,
-                        dst, dstSize / bytesPerBlockOrPixel,
-                        compData,
-                        basisImageDesc.numBlocksX, basisImageDesc.numBlocksY, basisImageDesc.origWidth, basisImageDesc.origHeight, level_index,
-                        0, basisImageLevelDesc.rgbFileLen, basisFileDesc.hasAlphaSlices ? basisImageLevelDesc.rgbFileLen : 0, basisImageLevelDesc.alphaFileLen,
-                        0,
-                        basisFileDesc.hasAlphaSlices,
-                        basisFileDesc.isVideo,
-                        0,
-                        0);
-
-                     if (!status)
-                        log('transcodeImage() failed');
-                  }
-                  else {
-                     log('decodeTables() failed');
-                  }
-               }
-               else {
-                  log('decodePalettes() failed');
-               }
-
-               etc1s_transcoder.delete();
-
-               if (!status) {
-                  log('etc1s_transcoder failed');
-                  console.warn('etc1s_transcoder failed');
-                  basisFile.close();
-                  basisFile.delete();
-                  return;
-               }
-               else {
-                  log('Successfully called etc1s_transcoder.transcodeImage()');
-               }
-            }
-            else {
-               // Create a Uint8Array pointing to the image's compressed data.
-               var compData = new Uint8Array(data, basisImageLevelDesc.rgbFileOfs, basisImageLevelDesc.rgbFileLen);
-
-               // Transcode the UASTC texture data to the desired output format.
-               status = Module.transcodeUASTCImage(
-                  basisTexFormat,
-                  format,
-                  dst, dstSize / bytesPerBlockOrPixel,
-                  compData,
-                  basisImageDesc.numBlocksX, basisImageDesc.numBlocksY, basisImageDesc.origWidth, basisImageDesc.origHeight, level_index,
-                  0, basisImageLevelDesc.rgbFileLen,
-                  0,
-                  basisFileDesc.hasAlphaSlices,
-                  basisFileDesc.isVideo,
-                  0,
-                  0,
-                  -1, -1);
-
-               if (!status) {
-                  log('transcodeUASTCImage() failed');
-                  console.warn('transcodeUASTCImage() failed');
-                  basisFile.close();
-                  basisFile.delete();
-                  return;
-               }
-               else {
-                  log('Successfully called transcodeUASTCImage()');
-               }
-            }
-         }
-         else {
-            // Use the high-level transcode API, which requires a .basis file.
-            if (!basisFile.transcodeImage(dst, 0, 0, format, 0, 0)) {
-               log('basisFile.transcodeImage failed');
-               console.warn('transcodeImage failed');
-               basisFile.close();
-               basisFile.delete();
-
-               return;
-            }
-         }
-
-         const elapsed = performance.now() - startTime;
-
-         basisFile.close();
-         basisFile.delete();
-
-         log('width: ' + width);
-         log('height: ' + height);
-         log('images: ' + images);
-         log('first image mipmap levels: ' + levels);
-         log('has_alpha: ' + has_alpha);
-         logTime('transcoding time', elapsed.toFixed(2));
-
-         alignedWidth = Math.floor((width + dstBlockWidth - 1) / dstBlockWidth) * dstBlockWidth;
-         alignedHeight = Math.floor((height + dstBlockHeight - 1) / dstBlockHeight) * dstBlockHeight;
-
-         displayWidth = alignedWidth;
-         displayHeight = alignedHeight;
-
-         var canvas = elem('canvas');
-         canvas.width = alignedWidth;
-         canvas.height = alignedHeight;
-
-         // Create the WebGL texture object.
-         if ((format === BASIS_FORMAT.cTFASTC_4x4) || (format === BASIS_FORMAT.cTFASTC_HDR_4x4_RGBA)) {
-            tex = renderer.createCompressedTexture(dst, alignedWidth, alignedHeight, COMPRESSED_RGBA_ASTC_4x4_KHR);
-         }
-         else if (format === BASIS_FORMAT.cTFASTC_HDR_6x6_RGBA) {
-            tex = renderer.createCompressedTexture(dst, alignedWidth, alignedHeight, COMPRESSED_RGBA_ASTC_6x6_KHR);
-         }
-         else if ((format === BASIS_FORMAT.cTFBC3) || (format === BASIS_FORMAT.cTFBC1) || (format == BASIS_FORMAT.cTFBC7)) {
-            tex = renderer.createCompressedTexture(dst, alignedWidth, alignedHeight, DXT_FORMAT_MAP[format]);
-         }
-         else if (format === BASIS_FORMAT.cTFETC1) {
-            tex = renderer.createCompressedTexture(dst, alignedWidth, alignedHeight, COMPRESSED_RGB_ETC1_WEBGL);
-         }
-         else if (format === BASIS_FORMAT.cTFPVRTC1_4_RGB) {
-            tex = renderer.createCompressedTexture(dst, alignedWidth, alignedHeight, COMPRESSED_RGB_PVRTC_4BPPV1_IMG);
-         }
-         else if (format === BASIS_FORMAT.cTFPVRTC1_4_RGBA) {
-            tex = renderer.createCompressedTexture(dst, alignedWidth, alignedHeight, COMPRESSED_RGBA_PVRTC_4BPPV1_IMG);
-         }
-         else if (format === BASIS_FORMAT.cTFBC6H) {
-            tex = renderer.createCompressedTexture(dst, alignedWidth, alignedHeight, COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT_EXT);
-         }
-         else if (format == BASIS_FORMAT.cTFRGBA_HALF) {
-            canvas.width = width;
-            canvas.height = height;
-            displayWidth = width;
-            displayHeight = height;
-
-            if (rgbaHalfSupported) {
-               var numHalfs = dstSize / 2;
-
-               // Create uint16 data from the uint8 data.
-               var dstHalfs = new Uint16Array(numHalfs);
-
-               // Convert the array of bytes to an array of uint16's.
-               for (var i = 0; i < numHalfs; i++)
-                  dstHalfs[i] = dst[2 * i + 0] | (dst[2 * i + 1] << 8);
-
-               tex = renderer.createHalfRGBATexture(dstHalfs, width, height, halfFloatWebGLFormat);
-            }
-            else {
-               // No HDR texture formats are supported (TODO: 9e5?) Fall back to plain 32bpp RGBA, just to do *something*. (Could also convert to RGBM.)
-               const dstRGBA = new Uint8Array(width * height * 4);
-
-               // Convert the array of half floats to uint8_t's, clamping as needed.
-               var srcOfs = 0, dstOfs = 0;
-               for (var y = 0; y < height; y++) {
-                  for (var x = 0; x < width; x++) {
-                     for (var c = 0; c < 4; c++) {
-                        var h = dst[srcOfs] | (dst[srcOfs + 1] << 8);
-                        var f = Module.convertHalfToFloat(h);
-
-                        dstRGBA[dstOfs] = Math.min(255, Math.max(0, Math.round(f * 255.0)));
-
-                        srcOfs += 2;
-                        dstOfs++;
-                     }
-                  }
-               }
-
-               tex = renderer.createRgbaTexture(dstRGBA, width, height);
-            }
-         }
-         else {
-            canvas.width = width;
-            canvas.height = height;
-            displayWidth = width;
-            displayHeight = height;
-
-            // Create 565 texture.
-            var dstTex = new Uint16Array(width * height);
-
-            // Convert the array of bytes to an array of uint16's.
-            var pix = 0;
-            for (var y = 0; y < height; y++)
-               for (var x = 0; x < width; x++, pix++)
-                  dstTex[pix] = dst[2 * pix + 0] | (dst[2 * pix + 1] << 8);
-
-            tex = renderer.createRgb565Texture(dstTex, width, height);
-         }
-
-         // Now draw a quad with the texture.
-         redraw();
-      }
-
-      function runLoadFile() {
-         elem('logger').innerHTML = '';
-         loadArrayBuffer(elem('file').value, dataLoaded);
-      }
-
-      function alphaBlend() { drawMode = 0; redraw(); }
-      function viewRGB() { drawMode = 1; redraw(); }
-      function viewAlpha() { drawMode = 2; redraw(); }
-      function linearToSRGB() { linearToSRGBFlag = !linearToSRGBFlag; redraw(); }
-
-      function updateScale(value) {
-         document.getElementById('scale-value').textContent = value;
-         drawScale = value;
-         redraw();
-      }
-
-      function checkForGPUFormatSupport(gl) {
-         astcSupported = !!gl.getExtension('WEBGL_compressed_texture_astc');
-         etcSupported = !!gl.getExtension('WEBGL_compressed_texture_etc1');
-         dxtSupported = !!gl.getExtension('WEBGL_compressed_texture_s3tc');
-         pvrtcSupported = !!(gl.getExtension('WEBGL_compressed_texture_pvrtc')) || !!(gl.getExtension('WEBKIT_WEBGL_compressed_texture_pvrtc'));
-         bc7Supported = !!gl.getExtension('EXT_texture_compression_bptc');
-
-         // Check for BC6H support
-         {
-            var ext = gl.getExtension('EXT_texture_compression_bptc');
-            if (ext) {
-               bc6hSupported = !!ext.COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT_EXT;
-            }
-         }
-
-         // Check for ASTC HDR support
-         {
-            var ext = gl.getExtension('WEBGL_compressed_texture_astc');
-
-            if (ext) {
-               var supportedProfiles = ext.getSupportedProfiles();
-
-               var hdrProfiles = supportedProfiles.filter(profile => profile.includes('hdr'));
-
-               if (hdrProfiles.length > 0) {
-                  astcHDRSupported = true;
-               }
-            }
-         }
-
-         // Check for half-float texture support.
-         {
-            var ext = gl.getExtension('OES_texture_half_float');
-            if (ext) {
-               rgbaHalfSupported = true;
-               halfFloatWebGLFormat = ext.HALF_FLOAT_OES;
-            }
-         }
-
-         // HACK HACK - for testing uncompressed
-         //astcSupported = false;
-         //etcSupported = false;
-         //dxtSupported = false;
-         //bc7Supported = false;
-         //pvrtcSupported = false;
-         //bc6hSupported = false;
-         //astcHDRSupported = false;
-         //rgbaHalfSupported = false;
-
-         console.log('astcSupported: ' + astcSupported);
-         console.log('etcSupported: ' + etcSupported);
-         console.log('dxtSupported: ' + dxtSupported);
-         console.log('bc7Supported: ' + bc7Supported);
-         console.log('pvrtcSupported: ' + pvrtcSupported);
-         console.log('bc6hSupported: ' + bc6hSupported);
-         console.log('astcHDRSupported: ' + astcHDRSupported);
-         console.log('rgbaHalfSupported: ' + rgbaHalfSupported);
-      }
-
-   </script>
+   <meta charset="utf-8">
+   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+   <title>Basis Universal — .KTX2 / .basis / .DDS Texture Viewer</title>
+   <link rel="icon" href="../favicon.ico">
+   <link rel="stylesheet" href="style.css">
+   <script src="../ktx2_studio/wasm-feature-detect.js"></script>
 </head>
 <body>
-   <br>
-   <div style="font-size: 24pt; font-weight: bold">
-      .basis->GPU Compressed Texture Transcoder Test
+<header class="topbar">
+   <div class="title">
+      <div class="title-row">
+         <h1>Basis Universal — Texture Viewer</h1>
+         <button type="button" id="btn-help" class="sm">Help / About</button>
+         <button type="button" id="btn-licenses" class="sm" aria-haspopup="dialog" aria-controls="licenses-dialog">Licenses</button>
+         <a class="back-link" href="../">&larr; WebGL Demos</a>
+      </div>
+      <div id="build-info" class="build-info">basis_universal transcoder (loading&hellip;)</div>
    </div>
-
-   <br>This demo uses the Basis Universal C++ transcoder (compiled to WebAssembly using Emscripten) to transcode a .basis file to <b id='format'>FORMAT</b>
-   <br>Thanks to Evan Parker for providing <a href="https://github.com/toji/webgl-texture-utils">webgl-texture-utils</a> and this test bed. <a href="../index.html">Go back.</a>
-   <br>
-   <br>
-   .basis file:
-   <input id="file" type="text" size=30 value="assets/desk.basis"></input>
-   <input type="button" value="Run!" onclick="runLoadFile()"></input>
-   <br>
-   <br>
-   <input type="button" value="Alpha blend" onclick="alphaBlend()"></input>
-   <input type="button" value="View RGB" onclick="viewRGB()"></input>
-   <input type="button" value="View Alpha" onclick="viewAlpha()"></input>
-   <input type="button" value="LinearToSRGB" onclick="linearToSRGB()"></input>
-
-   <br>
-
-   <label for="scale-slider">Scale:</label>
-   <input type="range" id="scale-slider" min="0" max="16" step=".05" value="1" style="width: 300px;" oninput="updateScale(this.value)">
-   <span id="scale-value">1</span>
-
-   <br>
-   <br>
-   Use Container Independent Transcoding API's:
-   <input type="checkbox" id="ContainerIndependentTranscoding">
-
-   <div style="position:absolute; left: 525px; top:130px; font-size: 20pt; font-weight: bold; color: red">
-      <canvas id='canvas'></canvas>
+   <div class="badges">
+      <span id="badge-module" class="badge">Loading WASM&hellip;</span>
+      <span id="badge-features" class="badge"></span>
+      <span id="badge-threads" class="badge"></span>
+      <span id="badge-gpu" class="badge" title="WebGL2 compressed texture capabilities detected on this device"></span>
    </div>
+</header>
 
-   <br><br>
-   <div id='logger'></div>
+<div id="banner" class="banner" hidden></div>
+
+<div id="drop-overlay" class="drop-overlay" hidden>
+   <div class="drop-box">
+      Drop .KTX2, .basis, or .DDS file to transcode
+      <span>Format is auto-detected from file magic bytes (transcoder-only WASM)</span>
+   </div>
+</div>
+
+<dialog id="help-dialog">
+   <h2>About Basis Universal — Texture Viewer</h2>
+   <p>
+      This reference app demonstrates how to transcode <b>.KTX2</b>, <b>.basis</b>, and <b>.DDS</b>
+      textures directly to GPU-native compressed formats in JavaScript using <b>only the Basis Universal
+      WASM transcoder</b> (<code>../transcoder/build/basis_transcoder*.js</code> — zero encoder footprint).
+      Container format is automatically classified from the initial file magic bytes and opened via the
+      built-in <code>Module.KTX2File</code>, <code>Module.BasisFile</code>, or <code>Module.DDSFile</code>
+      transcoder wrappers.
+   </p>
+   <h3>2D Texture vs. 3D Preview Modes</h3>
+   <ul>
+      <li><b>2D Texture (KTX2 Studio style):</b> Displays a single selected mip level, cubemap face, and array layer/image as a non-mipmapped, block-padded GL texture with UV bounds clamping and KTX2 Studio's 2D block-edge deblocking shader. Safe at every mip level and resolution on all GPUs.</li>
+      <li><b>3D Preview (Shader Deblocking style):</b> Displays a 3D <b>Cube</b>, <b>Sphere</b>, <b>Torus</b>, <b>Teapot</b>, <b>Floor (Mip Sweep)</b>, or <b>Quad</b> with a real mipmapped <code>TEXTURE_2D</code> or <code>TEXTURE_CUBE_MAP</code> (the array slider chooses which slice is bound) and the mipmap-aware <code>dFdx/dFdy</code> deblocking shader. If mip 0 is not divisible by 4 for a BC/ETC format that requires it, mipmaps are automatically disabled with a warning while keeping the selected GPU format.</li>
+   </ul>
+   <h3>Controls &amp; Shortcuts</h3>
+   <ul>
+      <li><b>2D Mode:</b> Drag to pan, mouse wheel or pinch to zoom, <code>F</code> Fit, <code>1</code> 1:1, <code>2</code> cycle deblock view, <code>Space</code> Reset view, <code>[</code>/<code>]</code> Mip level, <code>,</code>/<code>.</code> Layer/Image, <code>R/G/B/A/C</code> Channel view.</li>
+      <li><b>3D Mode:</b> Left-drag / 1-finger drag to rotate, Right-drag / Shift+drag / 2-finger drag to pan, wheel / pinch to zoom; keyboard <code>W/S</code> zoom, <code>A/D</code> yaw, <code>Q/E</code> pitch, Arrows pan, <code>Shift</code> fine speed, <code>C</code> cycle mesh, <code>P/B</code> filter, <code>T</code> toggle Trilinear/Aniso 8&times;, <code>,</code>/<code>.</code> Layer/Image, <code>1</code> deblock, <code>2</code> cycle deblock view (Normal/Split/Delta/Edges), <code>Space</code> reset camera.</li>
+   </ul>
+   <h3>Deblocking</h3>
+   <p>
+      Deblocking controls are always available. In <b>Auto</b> mode, GPU shader deblocking activates only when an
+      <b>ASTC LDR</b> or <b>XUASTC LDR</b> file carries deblocking metadata (<code>DeblockFilterID &gt; 0</code>) or
+      on Synthetic 32bpp test textures; files without a deblocking key stay off in Auto. You can force GPU shader
+      deblocking on any <code>.ktx2</code>, <code>.basis</code>, or <code>.dds</code> texture (inferring the block size
+      from the source codec or active GPU target) while explicitly passing <code>cDecodeFlagsNoDeblockFiltering</code>
+      so CPU and GPU deblocking never double-apply. CPU deblocking can also be forced for transcoded ASTC/XUASTC LDR targets.
+   </p>
+   <div id="help-url-options"></div>
+   <p>
+      <b>Additional URL parameters:</b>
+      <code>?file=&lt;path&gt;</code> (or <code>?sample=&lt;path&gt;</code>) to load a specific asset or <code>synthetic:mip_checker:512x512:12x12</code>,
+      <code>?mode=3d</code> to start in 3D Preview mode,
+      <code>?target=&lt;id&gt;</code> (e.g. <code>bc7</code>, <code>astc4x4</code>, <code>rgba32</code>),
+      <code>?deblock=off|auto|gpu|gpu_large|gpu_all|cpu|cpu_large|cpu_all</code>.
+   </p>
+   <div style="text-align: right; margin-top: 14px;">
+      <button type="button" id="btn-help-close">Close</button>
+   </div>
+</dialog>
+
+<dialog id="licenses-dialog" class="licenses-dialog" aria-labelledby="licenses-dialog-title" aria-describedby="licenses-dialog-desc">
+   <div class="dialog-header">
+      <h2 id="licenses-dialog-title">Texture Asset Licenses &amp; Attributions</h2>
+      <button type="button" id="btn-licenses-close-x" class="dialog-close-x" aria-label="Close licenses dialog">&times;</button>
+   </div>
+   <div id="licenses-dialog-body" class="dialog-body">
+      <section class="license-section" aria-labelledby="lic-sec-software">
+         <h3 id="lic-sec-software">Software vs. Test Texture Assets</h3>
+         <div id="licenses-dialog-desc" class="license-callout">
+            <p><b>Basis Universal software:</b> The Basis Universal codec, transcoder, and this WebGL viewer are licensed under the <a href="https://www.apache.org/licenses/LICENSE-2.0" target="_blank" rel="noopener noreferrer">Apache License 2.0</a>.</p>
+            <p><b>Test texture assets:</b> The built-in texture samples in <code>webgl/texture_test/assets/</code> and shared WebGL asset directories are <b>not required</b> to build or use Basis Universal and are distributed independently under their own respective licenses or terms listed below.</p>
+         </div>
+      </section>
+
+      <section class="license-section" aria-labelledby="lic-sec-pd">
+         <h3 id="lic-sec-pd">Public Domain U.S. Government Assets</h3>
+         <div class="license-list">
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title">Crater Lake in Summer 1 &mdash; <code>assets/lake.basis</code> (512&times;512 XUASTC LDR 5&times;4)</span>
+                  <span class="license-tag pd">Public Domain (PD-USGov-NPS)</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Creator / credit</dt><dd>U.S. National Park Service (NPS) &mdash; <em>Crater Lake in Summer 1, Crater Lake National Park</em></dd>
+                  <dt>Source</dt><dd><a href="https://commons.wikimedia.org/wiki/File:Crater_Lake_in_Summer_1,_Crater_Lake_National_Park.jpg" target="_blank" rel="noopener noreferrer">Wikimedia Commons</a></dd>
+                  <dt>License</dt><dd>Public Domain (<code>PD-USGov-NPS</code>; U.S. federal government work)</dd>
+               </dl>
+            </article>
+
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title">Mars Explorers Wanted (P01) &mdash; <code>../ktx2_studio/assets/poster_hdr.ktx2</code> (1000&times;1482 UASTC HDR 4&times;4)</span>
+                  <span class="license-tag pd">Public Domain (PD-USGov-NASA)</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Creator / credit</dt><dd>NASA / Kennedy Space Center (KSC) &mdash; <em>Mars Explorers Wanted</em> (Recruitment Poster P01)</dd>
+                  <dt>Source</dt><dd><a href="https://commons.wikimedia.org/wiki/File:P01-Explorers-Wanted-NASA-Recruitment-Poster.jpg" target="_blank" rel="noopener noreferrer">Wikimedia Commons</a></dd>
+                  <dt>License</dt><dd>Public Domain (<code>PD-USGov-NASA</code>; U.S. federal government work)</dd>
+               </dl>
+            </article>
+         </div>
+      </section>
+
+      <section class="license-section" aria-labelledby="lic-sec-kodak">
+         <h3 id="lic-sec-kodak">Kodak Photo CD Photo Sampler &amp; Frymire</h3>
+         <div class="license-list">
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title">Kodak Photo CD Photo Sampler (Unmodified &amp; Cropped)</span>
+                  <span class="license-tag warn">Kodak Photo CD Sampler</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Files</dt><dd><code>kodim01_mipmapped.basis</code>, <code>kodim03.basis</code>, <code>kodim03_uastc.basis</code>, <code>kodim18_uastc.basis</code>, <code>kodim18_bc7_mipmapped.dds</code>, <code>kodim20.basis</code>, <code>kodim20_1024x1024.basis</code>, <code>../shader_deblocking/assets/kodim23.ktx2</code>, <code>kodim23_250x186_xuastc_10x8.ktx2</code></dd>
+                  <dt>Kodak Terms</dt><dd>Eastman Kodak Company &mdash; <a href="https://www.math.purdue.edu/~lucier/PHOTO_CD/RIGHTS/RIGHTS.USE" target="_blank" rel="noopener noreferrer">Kodak Photo CD Sampler <code>RIGHTS.USE</code></a> (permits authorized holders electronic imaging use with photographer credits on unmodified/cropped reproductions).</dd>
+                  <dt>Photographers</dt><dd><strong>Don Cochran</strong> (<code>kodim01</code>, <code>kodim03</code>); <strong>Alan Fink</strong> (<code>kodim18</code>, <code>kodim20</code>); <strong>Steve Kelly</strong> (<code>kodim23</code>).</dd>
+               </dl>
+            </article>
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title">Modified Kodak Composites &amp; Frymire Benchmark</span>
+                  <span class="license-tag warn">Academic Benchmark</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Kodak Composites</dt><dd><code>kodim23_hdr.basis</code>, <code>alpha3.basis</code>, <code>cubemap_etc1s_mipmapped.ktx2</code> &mdash; substantially modified / composited derivatives of Kodak Photo CD Photo Sampler images (per <a href="https://www.math.purdue.edu/~lucier/PHOTO_CD/RIGHTS/RIGHTS.USE" target="_blank" rel="noopener noreferrer">Kodak <code>RIGHTS.USE</code></a>, no photographer picture credits are used on substantially altered composites).</dd>
+                  <dt>Frymire</dt><dd><code>frymire_uastc_1024.basis</code> &mdash; derived from <em>&ldquo;Rex&rdquo;</em> (1992 CorelDRAW vector illustration) by William Frymire, via the <a href="https://links.uwaterloo.ca/oldwebsite/colorset.base.html" target="_blank" rel="noopener noreferrer">University of Waterloo BragZone ColorSet</a>. Not copyrighted or owned by Binomial LLC; retained for benchmark continuity.</dd>
+               </dl>
+            </article>
+         </div>
+      </section>
+
+      <section class="license-section" aria-labelledby="lic-sec-hdr">
+         <h3 id="lic-sec-hdr">OpenEXR &amp; Classic HDR Benchmark Assets</h3>
+         <div class="license-list">
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title">Desk HDR Test Textures (OpenEXR / ILM)</span>
+                  <span class="license-tag">BSD-3-Clause</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Files</dt><dd><code>desk.basis</code>, <code>desk_6x6.basis</code>, <code>desk_6x6i.basis</code>, <code>desk_bc6h_hdr_mipmapped.dds</code>, <code>../ktx2_studio/assets/desk.ktx2</code></dd>
+                  <dt>Attribution</dt><dd>Derived from <code>ScanLines/Desk.exr</code> in <a href="https://github.com/AcademySoftwareFoundation/openexr-images" target="_blank" rel="noopener noreferrer">openexr-images</a>. Copyright &copy; 2002 Industrial Light &amp; Magic, a division of Lucas Digital Ltd. LLC. Licensed under the BSD-3-Clause License (see <code>../../LICENSES/BSD-3-Clause.txt</code> and <code>../image_license.txt</code>).</dd>
+               </dl>
+            </article>
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title">Yucca HDR Test Texture (Nokia Research)</span>
+                  <span class="license-tag warn">Research Use</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Files</dt><dd><code>../ktx2_studio/assets/yucca.ktx2</code></dd>
+                  <dt>Authors</dt><dd>Kimmo Roimela, Tomi Aarnio, Joonas It&auml;ranta &mdash; Nokia Research Center (<a href="https://doi.org/10.1145/1141911.1141945" target="_blank" rel="noopener noreferrer">SIGGRAPH 2006</a>)</dd>
+                  <dt>Source &amp; Terms</dt><dd><a href="https://web.archive.org/web/20080418123552/http://research.nokia.com/research/projects/hdr/index.html" target="_blank" rel="noopener noreferrer">Nokia HDR Texture Compression project</a> (&ldquo;Our original HDR images are free to download and use for research purposes.&rdquo;; see <code>../image_license.txt</code>).</dd>
+               </dl>
+            </article>
+         </div>
+      </section>
+
+      <section class="license-section" aria-labelledby="lic-sec-synth">
+         <h3 id="lic-sec-synth">Synthetic 32bpp RGBA8 Diagnostic Patterns</h3>
+         <div class="license-list">
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title">Runtime-Generated Deblocking Test Patterns (<code>synthetic:*</code>)</span>
+                  <span class="license-tag">Apache-2.0</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Patterns</dt><dd>Mip-Colored Block Checkerboard, Red/Blue Block Checkerboard, Solid Color Per Mip, and Quantized Smooth Ramp (generated procedurally in JavaScript at runtime)</dd>
+                  <dt>Creator / credit</dt><dd>Binomial LLC</dd>
+                  <dt>License</dt><dd><a href="https://www.apache.org/licenses/LICENSE-2.0" target="_blank" rel="noopener noreferrer">Apache License 2.0</a></dd>
+               </dl>
+            </article>
+         </div>
+      </section>
+   </div>
+   <div class="dialog-footer">
+      <button type="button" id="btn-licenses-close">Close</button>
+   </div>
+</dialog>
+
+<main class="layout">
+   <aside class="sidebar" id="sidebar">
+      <button class="sheet-toggle" id="sheet-toggle" type="button" aria-expanded="false">Options &amp; Inspector</button>
+      <div class="sidebar-body">
+
+         <section class="card">
+            <details class="card-details" id="det-source" open>
+               <summary>Texture Source (.KTX2 / .basis / .DDS)</summary>
+               <div class="row">
+                  <button type="button" id="btn-open" class="primary">Open file&hellip;</button>
+                  <!-- Omit accept attribute so iOS/iPadOS Files app does not grey out .ktx2/.basis/.dds files; magic bytes classify format. -->
+                  <input type="file" id="file-input" hidden>
+                  <span class="hint" style="margin: 0;">or drag &amp; drop anywhere</span>
+               </div>
+               <label>Sample texture
+                  <select id="sel-sample" autocomplete="off"></select>
+               </label>
+               <label>Load from URL
+                  <div class="row-grow" style="margin-top: 3px;">
+                     <input type="text" id="inp-url" placeholder="assets/kodim01_mipmapped.basis" autocomplete="off">
+                     <button type="button" id="btn-load-url">Load</button>
+                  </div>
+               </label>
+               <div class="hint loaded-uri">
+                  Loaded: <span id="loaded-uri">(none)</span>
+                  <button type="button" id="btn-copy-uri" disabled title="Copy URL to clipboard">Copy</button>
+               </div>
+               <details id="det-synth" style="margin-top: 6px;">
+                  <summary>Synthetic 32bpp deblock test&hellip;</summary>
+                  <label>Pattern
+                     <select id="sel-synth-pattern" autocomplete="off">
+                        <option value="mip_checker" selected>Mip-Colored Block Checkerboard</option>
+                        <option value="rb_checker">Red/Blue Block Checkerboard (all mips)</option>
+                        <option value="mip_solid">Solid Color Per Mip (Red / Blue / Green / Yellow)</option>
+                        <option value="quant_ramp">Quantized Smooth Ramp</option>
+                     </select>
+                  </label>
+                  <div class="row" style="margin-top: 6px;">
+                     <label style="flex: 1; margin: 0;">Size
+                        <select id="sel-synth-size" autocomplete="off">
+                           <option value="512x512" selected>512&times;512 (PoT)</option>
+                           <option value="500x370">500&times;370 (NPOT)</option>
+                           <option value="256x256">256&times;256 (PoT)</option>
+                        </select>
+                     </label>
+                     <label style="flex: 1; margin: 0;">Block
+                        <select id="sel-synth-block" autocomplete="off">
+                           <option value="12x12" selected>12&times;12</option>
+                           <option value="10x8">10&times;8</option>
+                           <option value="8x8">8&times;8</option>
+                           <option value="6x6">6&times;6</option>
+                           <option value="4x4">4&times;4</option>
+                        </select>
+                     </label>
+                  </div>
+                  <div class="row" style="margin-top: 8px;">
+                     <button type="button" id="btn-gen-synth" class="primary" style="flex: 1;">Generate RGBA8 Mip Chain</button>
+                  </div>
+               </details>
+            </details>
+         </section>
+
+         <section class="card">
+            <details class="card-details" id="det-target-deblock" open>
+               <summary>Transcode Target &amp; Deblocking</summary>
+               <label>GPU texture target
+                  <select id="sel-target" autocomplete="off"></select>
+               </label>
+               <div id="target-note" class="status-pill muted"></div>
+               <label class="check" id="lbl-deblock-enable" style="margin-top: 8px;" title="Quickly toggle deblocking on or off (hotkey 1 in 3D mode). Auto activates only when the file carries DeblockFilterID > 0; Force GPU works on any texture using its inferred block size.">
+                  <input type="checkbox" id="chk-deblock" checked autocomplete="off"><span>Enable deblocking</span>
+               </label>
+               <label id="lbl-deblock-mode">Deblocking mode
+                  <select id="sel-deblock" autocomplete="off">
+                     <option value="auto" selected>Auto (GPU if file requests)</option>
+                     <option value="gpu_large">Force GPU (&ge;10&times;8 blocks)</option>
+                     <option value="gpu_all">Force GPU (all blocks)</option>
+                     <option value="cpu_large">Force CPU (&ge;10&times;8 blocks)</option>
+                     <option value="cpu_all">Force CPU (all blocks)</option>
+                  </select>
+               </label>
+               <label id="lbl-deblock-vis">Deblock view
+                  <select id="sel-deblock-vis" autocomplete="off" title="Diagnostic visualization for GPU shader deblocking (hotkey 2 in 2D &amp; 3D modes)">
+                     <option value="0" selected>Normal (Deblocked)</option>
+                     <option value="3">Split compare (Off | On)</option>
+                     <option value="2">Deblock delta |On &minus; Off| &times;8</option>
+                     <option value="1">Edge weight mask</option>
+                  </select>
+               </label>
+               <label id="lbl-split-pos" hidden>Split divider <span id="split-value" style="font-size: 11px; color: var(--muted);">50%</span>
+                  <input type="range" id="rng-split" min="5" max="95" step="1" value="50" autocomplete="off" style="width: 100%; margin-top: 3px;">
+               </label>
+               <label class="check" id="lbl-aniso-lod" title="Checked (Accurate): uses 2×2 Jacobian singular values + exact GL mip dims + textureGrad() to match hardware anisotropic mip selection at grazing/diagonal angles (Trilinear + Aniso 8×). Unchecked (Fast): uses the fast isotropic dFdx/dFdy LOD formula and texture() taps from the shader_deblocking sample.">
+                  <input type="checkbox" id="chk-aniso-lod" checked autocomplete="off"><span>Accurate 3D deblock LOD (aniso)</span>
+               </label>
+               <div id="deblock-status" class="status-pill muted"></div>
+            </details>
+         </section>
+
+         <section class="card">
+            <details class="card-details" id="det-inspector" open>
+               <summary>Texture Inspector</summary>
+               <dl class="kv" id="tex-inspector"></dl>
+               <details id="det-metadata">
+                  <summary>Detailed header &amp; level dump</summary>
+                  <pre id="metadata-dump">(load a texture)</pre>
+               </details>
+            </details>
+         </section>
+
+         <section class="card">
+            <details class="card-details" id="det-transcoder-opts" open>
+               <summary>Transcoder &amp; Decode Options</summary>
+               <label class="check" id="lbl-threads">
+                  <input type="checkbox" id="chk-threads" checked autocomplete="off"><span>Use threads (job pool)</span>
+               </label>
+               <label id="lbl-thread-count">Workers
+                  <div class="row-grow" style="margin-top: 3px;">
+                     <input type="range" id="rng-threads" min="1" max="1" value="1" autocomplete="off">
+                     <span id="threads-value" style="font-size: 12px; white-space: nowrap;">1 worker</span>
+                  </div>
+               </label>
+               <p class="hint" id="threads-hint"></p>
+
+               <details id="det-decode-flags">
+                  <summary>Decode flags &amp; benchmark</summary>
+                  <label class="check" title="cDecodeFlagsHighQuality — higher quality transcoding (e.g. BC1/ETC2/PVRTC)">
+                     <input type="checkbox" id="chk-hq" autocomplete="off"><span>High quality transcoding</span>
+                  </label>
+                  <label class="check" title="cDecodeFlagsETC1SHighQualityChromaFiltering — opt-in ETC1S chroma filtering for smoother gradients">
+                     <input type="checkbox" id="chk-etc1s-hq" checked autocomplete="off"><span>ETC1S HQ chroma filtering</span>
+                  </label>
+                  <label class="check" title="cDecodeFlagXUASTCLDRDisableFastBC7Transcoding — disable fast XUASTC LDR -> BC7 path">
+                     <input type="checkbox" id="chk-no-fast-xuastc" autocomplete="off"><span>Disable fast XUASTC&rarr;BC7</span>
+                  </label>
+                  <label class="check" title="cDecodeFlagsBC7ExactOpaqueAlpha — guarantee exact 255 alpha in opaque BC7 blocks">
+                     <input type="checkbox" id="chk-bc7-exact" autocomplete="off"><span>BC7 exact opaque alpha</span>
+                  </label>
+                  <label class="check" title="cDecodeFlagsTranscodeAlphaDataToOpaqueFormats — transcode alpha plane into opaque RGB targets (BC1/ETC1)">
+                     <input type="checkbox" id="chk-alpha2opaque" autocomplete="off"><span>Alpha to opaque formats</span>
+                  </label>
+                  <div class="hint" style="margin-top: 8px; font-weight: 600;">Channel overrides (BC4/R11 &amp; BC5/RG11)</div>
+                  <div class="row" style="margin-top: 4px; gap: 6px;">
+                     <label style="margin: 0; display: flex; align-items: center; gap: 4px;" title="channel0 passed to transcodeImageWithFlags() [-1..3]: source channel for R (BC4 / EAC R11 / BC5 / EAC RG11)">
+                        R
+                        <select id="sel-ch0" autocomplete="off">
+                           <option value="-1" selected>Auto (-1)</option>
+                           <option value="0">R (0)</option>
+                           <option value="1">G (1)</option>
+                           <option value="2">B (2)</option>
+                           <option value="3">A (3)</option>
+                        </select>
+                     </label>
+                     <label style="margin: 0; display: flex; align-items: center; gap: 4px;" title="channel1 passed to transcodeImageWithFlags() [-1..3]: source channel for G (BC5 / EAC RG11)">
+                        G
+                        <select id="sel-ch1" autocomplete="off">
+                           <option value="-1" selected>Auto (-1)</option>
+                           <option value="0">R (0)</option>
+                           <option value="1">G (1)</option>
+                           <option value="2">B (2)</option>
+                           <option value="3">A (3)</option>
+                        </select>
+                     </label>
+                     <button type="button" id="btn-ch-reset" class="sm" title="Reset channel overrides to Auto (-1, -1)">Reset</button>
+                  </div>
+                  <div class="row" style="margin-top: 8px;">
+                     <button type="button" id="btn-retranscode" class="sm">Re-transcode</button>
+                     <button type="button" id="btn-bench" class="sm">Time 5&times;</button>
+                  </div>
+                  <div id="bench-result" class="status-pill muted"></div>
+               </details>
+
+               <details id="det-webgl-info">
+                  <summary>WebGL2 &amp; GPU extensions</summary>
+                  <pre id="webgl-info-text">(initializing&hellip;)</pre>
+               </details>
+            </details>
+         </section>
+
+      </div>
+   </aside>
+
+   <section class="viewer-wrap">
+      <div class="toolbar">
+         <div class="seg" role="group" aria-label="View mode">
+            <button type="button" id="btn-mode-2d" class="active">2D Texture</button>
+            <button type="button" id="btn-mode-3d">3D Preview</button>
+         </div>
+
+         <!-- 2D-only zoom controls -->
+         <div class="toolbar-group" id="ctl-2d-zoom">
+            <button type="button" id="btn-fit" class="sm" title="Fit entire texture in viewport (F)">Fit</button>
+            <button type="button" id="btn-1to1" class="sm" title="Native 1:1 pixels (1)">1:1</button>
+            <label>Zoom
+               <input type="range" id="rng-zoom" min="0" max="11" value="3" step="1" style="width: 78px;" autocomplete="off">
+               <span id="zoom-value">1x</span>
+            </label>
+         </div>
+
+         <!-- 3D-only mesh & spin controls -->
+         <div class="toolbar-group" id="ctl-3d-mesh" hidden>
+            <label>Mesh
+               <select id="sel-mesh" autocomplete="off">
+                  <option value="cube" selected>Cube</option>
+                  <option value="sphere">Sphere</option>
+                  <option value="torus">Torus</option>
+                  <option value="teapot">Teapot</option>
+                  <option value="floor">Floor (Mip Sweep)</option>
+                  <option value="quad">Quad</option>
+               </select>
+            </label>
+            <label class="check" title="Slowly rotate the 3D object">
+               <input type="checkbox" id="chk-spin" autocomplete="off"><span>Auto-spin</span>
+            </label>
+            <label class="check" id="lbl-force-mip0" title="Clamp WebGL TEXTURE_MAX_LOD to 0 and shader uMaxLod to 0 (disables mipmapping during 3D sampling without re-uploading)">
+               <input type="checkbox" id="chk-force-mip0" autocomplete="off"><span>Force mip 0</span>
+            </label>
+         </div>
+
+         <label id="lbl-filter">Filter
+            <select id="sel-filter" autocomplete="off">
+               <option value="point">Point</option>
+               <option value="bilinear" selected>Bilinear</option>
+               <option value="trilinear">Trilinear</option>
+               <option value="aniso">Trilinear + Aniso 8&times;</option>
+            </select>
+         </label>
+
+         <label>Channels
+            <select id="sel-channel" autocomplete="off">
+               <option value="0" selected>RGBA</option>
+               <option value="1">RGB</option>
+               <option value="2">R</option>
+               <option value="3">G</option>
+               <option value="4">B</option>
+               <option value="5">A</option>
+               <option value="6">Normal (XY&rarr;XYZ)</option>
+            </select>
+         </label>
+
+         <span class="toolbar-group" id="bg-controls">
+            <label title="Background shown behind transparent pixels in RGBA mode">BG
+               <select id="sel-bg" autocomplete="off">
+                  <option value="checker" selected>Checkerboard</option>
+                  <option value="color">Solid color</option>
+               </select>
+            </label>
+            <input type="color" id="inp-bg-color" value="#ff00ff" title="Background color" aria-label="Background color" autocomplete="off" hidden>
+         </span>
+
+         <label class="check" title="Apply linear-to-sRGB transfer in the fragment shader (auto-enabled for HDR textures, off by default for UNORM LDR textures; toggleable in both LDR and HDR modes)">
+            <input type="checkbox" id="chk-lin2srgb" autocomplete="off"><span>Linear&rarr;sRGB</span>
+         </label>
+
+         <!-- HDR-only exposure & tone mapping (matching basisu_image) -->
+         <label id="exposure-ctl" hidden>Exposure
+            <input type="range" id="rng-exposure" min="-16" max="10" value="0" step="0.5" style="width: 112px;" autocomplete="off">
+            <span id="exposure-value">1x (0 EV)</span>
+         </label>
+         <label id="tonemap-ctl" hidden>Tone
+            <select id="sel-tonemap" autocomplete="off">
+               <option value="0" selected>Clamp</option>
+               <option value="1">ACES</option>
+               <option value="2">Reinhard</option>
+            </select>
+         </label>
+
+         <button type="button" id="btn-reset-view" class="sm" title="Reset view / camera (Space)">Reset</button>
+         <button type="button" id="btn-toggle-log" class="sm" title="Toggle collapsible log pane">Log</button>
+      </div>
+
+      <!-- Subresource Navigation Bar (Mip / Cubemap Face / Array Layer) -->
+      <div class="subresource-bar" id="subresource-bar" hidden>
+         <label id="ctl-mip" hidden>Mip
+            <select id="sel-mip"></select>
+         </label>
+         <span id="ctl-mip-3d-badge" class="sub-badge" hidden></span>
+
+         <div class="row" id="ctl-face" hidden style="gap: 6px;">
+            <span style="color: var(--muted);">Face</span>
+            <div class="face-btns" id="face-btns">
+               <button type="button" data-face="0">+X</button>
+               <button type="button" data-face="1">-X</button>
+               <button type="button" data-face="2">+Y</button>
+               <button type="button" data-face="3">-Y</button>
+               <button type="button" data-face="4">+Z</button>
+               <button type="button" data-face="5">-Z</button>
+            </div>
+         </div>
+         <span id="ctl-face-3d-badge" class="sub-badge" hidden>Cubemap (6 faces)</span>
+
+         <label id="ctl-layer" hidden>
+            <span id="lbl-layer-name">Layer</span>
+            <button type="button" id="btn-layer-prev" class="sm" title="Previous layer / image (,)">&minus;</button>
+            <input type="range" id="rng-layer" min="0" max="0" value="0" style="width: min(220px, 45vw);">
+            <input type="number" id="inp-layer-num" min="0" max="0" value="0">
+            <button type="button" id="btn-layer-next" class="sm" title="Next layer / image (.)">+</button>
+            <span id="layer-total" style="color: var(--muted); font-size: 12px;">/ 1</span>
+         </label>
+      </div>
+
+      <div class="viewer" id="viewer">
+         <div class="overlay-anchor"><div class="overlay" id="overlay" hidden></div></div>
+         <div class="stage-inner" id="stage-inner">
+            <div class="canvas-wrap" id="canvas-wrap">
+               <canvas id="canvas" width="1" height="1"></canvas>
+               <div class="split-line" id="split-line" hidden></div>
+            </div>
+         </div>
+         <div class="stage-hud" id="stage-hud" hidden></div>
+      </div>
+
+      <div class="warn-line" id="warn-line" role="status"></div>
+      <div class="error-line" id="error-line" role="alert"></div>
+      <div class="results" id="results"></div>
+
+      <div class="log-resizer" id="log-resizer" hidden title="Drag to resize log pane"></div>
+      <div class="log-wrap" id="log-wrap" hidden>
+         <div class="log-header">
+            <span><strong>Transcoder &amp; WebGL2 Log</strong> <span id="log-count">(0)</span></span>
+            <div class="row" style="gap: 6px;">
+               <button type="button" id="btn-log-copy" class="sm">Copy</button>
+               <button type="button" id="btn-log-clear" class="sm">Clear</button>
+               <button type="button" id="btn-log-hide" class="sm">Hide</button>
+            </div>
+         </div>
+         <div class="log" id="log-panel"></div>
+      </div>
+   </section>
+</main>
+
+<script src="../url_options_help.js"></script>
+<script src="renderer.js"></script>
+<script src="app.js"></script>
 </body>
-<script>
-   BASIS({
-      onRuntimeInitialized: () => {
-         var gl = elem('canvas').getContext('webgl');
-
-         checkForGPUFormatSupport(gl);
-
-         window.renderer = new Renderer(gl);
-
-         elem('file').addEventListener('keydown', function (e) {
-            if (e.keyCode == 13) {
-               runLoadFile();
-            }
-         }, false);
-
-         runLoadFile();
-      }
-   }).then(module => window.Module = module);
-</script>
 </html>

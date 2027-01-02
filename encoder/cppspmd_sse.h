@@ -18,8 +18,15 @@
 // The techniques used in this code were originally demonstrated for AVX2 by Nicolas Guillemot, Jefferson Amstutz in their "CppSPMD" project.
 // This is new code for use in Basis Universal, although it uses the same general SPMD techniques in SSE 2/4.
 
+// x87 note: on 32-bit x86 builds using x87 FP math (e.g. gcc/clang -m32 without -mfpmath=sse; float returns use x87 st(0) on
+// i386 regardless), any value that passes through a scalar float (float locals/returns, _mm_load_ss, _mm_set_ss, _mm_cvtss_f32,
+// _mm_extract_ps) is exact for every float EXCEPT signaling NaNs, which get quieted. That is harmless for real float data (we
+// avoid NaNs), but such helpers must never be used to carry integer bit patterns (indices, pixels, masks) that could look like an
+// sNaN - use the integer (__m128i / vint) helpers for those.
+
 #include <stdlib.h>
 #include <stdint.h>
+#include <string.h>
 #include <assert.h>
 #include <math.h>
 #include <utility>
@@ -72,8 +79,19 @@
 	#endif
 #endif
 
+#ifndef BASISU_DEBUG_CHECKS
+	#if ((defined(_DEBUG) && ((0 - _DEBUG - 1) != -1)) || (defined(DEBUG) && ((0 - DEBUG - 1) != -1))) && !defined(NDEBUG)
+		#define BASISU_DEBUG_CHECKS 1
+	#else
+		#define BASISU_DEBUG_CHECKS 0
+	#endif
+#endif
+#if BASISU_DEBUG_CHECKS && defined(NDEBUG)
+	#error "BASISU_DEBUG_CHECKS=1 requires NDEBUG to be undefined (assert checks inside BASISU_DEBUG_CHECKS blocks would be compiled out)."
+#endif
+
 #ifndef CPPSPMD_FORCE_INLINE
-#ifdef _DEBUG
+#if BASISU_DEBUG_CHECKS
 #define CPPSPMD_FORCE_INLINE inline
 #else
 	#ifdef _MSC_VER
@@ -190,12 +208,16 @@ CPPSPMD_FORCE_INLINE int extract_z(const __m128i& vec) { return _mm_cvtsi128_si3
 CPPSPMD_FORCE_INLINE int extract_w(const __m128i& vec) { return _mm_cvtsi128_si32(_mm_shuffle_epi32(vec, 0xFF)); }
 
 // Returns float bits as int, to emulate _mm_extract_ps()
-CPPSPMD_FORCE_INLINE int extract_ps_x(const __m128& vec) { float f = _mm_cvtss_f32(vec); return *(const int*)&f;  }
-CPPSPMD_FORCE_INLINE int extract_ps_y(const __m128& vec) { float f = _mm_cvtss_f32(_mm_shuffle_ps(vec, vec, 0x55)); return *(const int*)&f; }
-CPPSPMD_FORCE_INLINE int extract_ps_z(const __m128& vec) { float f = _mm_cvtss_f32(_mm_shuffle_ps(vec, vec, 0xAA)); return *(const int*)&f; }
-CPPSPMD_FORCE_INLINE int extract_ps_w(const __m128& vec) { float f = _mm_cvtss_f32(_mm_shuffle_ps(vec, vec, 0xFF)); return *(const int*)&f; }
+// Warning: these pass the value through a float local. In x87 builds (e.g. -m32 without SSE math, esp. at -O0) that
+// float can go through the x87 FPU, which quiets signaling NaNs (sets the quiet bit), so the returned bits may differ
+// from the lane's bits for sNaN patterns. Only use these for real float data, never to move integer bit patterns.
+CPPSPMD_FORCE_INLINE int extract_ps_x(const __m128& vec) { float f = _mm_cvtss_f32(vec); int i; memcpy(&i, &f, sizeof(i)); return i; }
+CPPSPMD_FORCE_INLINE int extract_ps_y(const __m128& vec) { float f = _mm_cvtss_f32(_mm_shuffle_ps(vec, vec, 0x55)); int i; memcpy(&i, &f, sizeof(i)); return i; }
+CPPSPMD_FORCE_INLINE int extract_ps_z(const __m128& vec) { float f = _mm_cvtss_f32(_mm_shuffle_ps(vec, vec, 0xAA)); int i; memcpy(&i, &f, sizeof(i)); return i; }
+CPPSPMD_FORCE_INLINE int extract_ps_w(const __m128& vec) { float f = _mm_cvtss_f32(_mm_shuffle_ps(vec, vec, 0xFF)); int i; memcpy(&i, &f, sizeof(i)); return i; }
 
 // Returns floats
+// x87 note: float-typed helper; carries real float data only (see the note at the top of this file).
 CPPSPMD_FORCE_INLINE float extractf_ps_x(const __m128& vec) { return _mm_cvtss_f32(vec); }
 CPPSPMD_FORCE_INLINE float extractf_ps_y(const __m128& vec) { return _mm_cvtss_f32(_mm_shuffle_ps(vec, vec, 0x55)); }
 CPPSPMD_FORCE_INLINE float extractf_ps_z(const __m128& vec) { return _mm_cvtss_f32(_mm_shuffle_ps(vec, vec, 0xAA)); }
@@ -207,16 +229,20 @@ CPPSPMD_FORCE_INLINE int extract_z(const __m128i& vec) { return _mm_extract_epi3
 CPPSPMD_FORCE_INLINE int extract_w(const __m128i& vec) { return _mm_extract_epi32(vec, 3); }
 
 // Returns float bits as int
+// Warning: float-oriented extract, for float sources only. gcc implements _mm_extract_ps through a float temporary, so in x87 builds
+// (e.g. -m32 without SSE math, esp. at -O0) signaling NaNs can be quieted and the returned bits may differ from the lane's bits.
+// Never use these to move integer bit patterns (use extract_x/y/z/w on __m128i instead).
 CPPSPMD_FORCE_INLINE int extract_ps_x(const __m128& vec) { return _mm_extract_ps(vec, 0); }
 CPPSPMD_FORCE_INLINE int extract_ps_y(const __m128& vec) { return _mm_extract_ps(vec, 1); }
 CPPSPMD_FORCE_INLINE int extract_ps_z(const __m128& vec) { return _mm_extract_ps(vec, 2); }
 CPPSPMD_FORCE_INLINE int extract_ps_w(const __m128& vec) { return _mm_extract_ps(vec, 3); }
 
 // Returns floats
-CPPSPMD_FORCE_INLINE float extractf_ps_x(const __m128& vec) { int v = extract_ps_x(vec); return *(const float*)&v; }
-CPPSPMD_FORCE_INLINE float extractf_ps_y(const __m128& vec) { int v = extract_ps_y(vec); return *(const float*)&v; }
-CPPSPMD_FORCE_INLINE float extractf_ps_z(const __m128& vec) { int v = extract_ps_z(vec); return *(const float*)&v; }
-CPPSPMD_FORCE_INLINE float extractf_ps_w(const __m128& vec) { int v = extract_ps_w(vec); return *(const float*)&v; }
+// x87 note: float-typed helper; carries real float data only (see the note at the top of this file).
+CPPSPMD_FORCE_INLINE float extractf_ps_x(const __m128& vec) { int v = extract_ps_x(vec); float f; memcpy(&f, &v, sizeof(f)); return f; }
+CPPSPMD_FORCE_INLINE float extractf_ps_y(const __m128& vec) { int v = extract_ps_y(vec); float f; memcpy(&f, &v, sizeof(f)); return f; }
+CPPSPMD_FORCE_INLINE float extractf_ps_z(const __m128& vec) { int v = extract_ps_z(vec); float f; memcpy(&f, &v, sizeof(f)); return f; }
+CPPSPMD_FORCE_INLINE float extractf_ps_w(const __m128& vec) { int v = extract_ps_w(vec); float f; memcpy(&f, &v, sizeof(f)); return f; }
 #endif
 
 #if CPPSPMD_SSE2
@@ -359,7 +385,8 @@ inline __m128i load_rgba32(const void* p)
 #else
 inline __m128i load_rgba32(const void* p)
 {
-	return _mm_cvtepu8_epi32(_mm_castps_si128(_mm_load_ss((const float*)p)));
+	// Integer load: going through _mm_load_ss((const float*)p) let x87 builds (e.g. -m32 -O0) quiet signaling-NaN bit patterns, changing pixels.
+	return _mm_cvtepu8_epi32(_mm_cvtsi32_si128(*(const int*)p));
 }
 #endif
 
@@ -426,7 +453,7 @@ struct spmd_kernel
 	exec_mask m_exec;
 	exec_mask m_kernel_exec;
 	exec_mask m_continue_mask;
-#ifdef _DEBUG
+#if BASISU_DEBUG_CHECKS
 	bool m_in_loop;
 #endif
 
@@ -590,12 +617,14 @@ struct spmd_kernel
 	CPPSPMD_FORCE_INLINE const float_vref& store_all(const float_vref& dst, const vfloat& src);
 	CPPSPMD_FORCE_INLINE const float_vref& store_all(const float_vref&& dst, const vfloat& src);
 
+	// x87 note: float-typed helper; carries real float data only (see the note at the top of this file).
 	CPPSPMD_FORCE_INLINE vfloat load(const float_vref& src)
 	{
 		CPPSPMD_ALIGN(16) int vindex[4];
 		_mm_store_si128((__m128i *)vindex, src.m_vindex);
 
-		CPPSPMD_ALIGN(16) float loaded[4];
+		// Zero-init: inactive lanes aren't written below, and the vector load would read them uninitialized (even though masked off).
+		CPPSPMD_ALIGN(16) float loaded[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 
 		int mask = _mm_movemask_ps(_mm_castsi128_ps(m_exec.m_mask));
 		for (int i = 0; i < 4; i++)
@@ -947,7 +976,8 @@ struct spmd_kernel
 
 	CPPSPMD_FORCE_INLINE vint load(const int_vref& src)
 	{
-		CPPSPMD_ALIGN(16) int values[4];
+		// Zero-init: inactive lanes aren't written below, and the vector load would read them uninitialized (even though masked off).
+		CPPSPMD_ALIGN(16) int values[4] = { 0, 0, 0, 0 };
 
 		CPPSPMD_ALIGN(16) int indices[4];
 		_mm_store_si128((__m128i *)indices, src.m_vindex);
@@ -977,7 +1007,8 @@ struct spmd_kernel
 
 	CPPSPMD_FORCE_INLINE vint load(const cint_vref& src)
 	{
-		CPPSPMD_ALIGN(16) int values[4];
+		// Zero-init: inactive lanes aren't written below, and the vector load would read them uninitialized (even though masked off).
+		CPPSPMD_ALIGN(16) int values[4] = { 0, 0, 0, 0 };
 
 		CPPSPMD_ALIGN(16) int indices[4];
 		_mm_store_si128((__m128i *)indices, src.m_vindex);
@@ -1079,16 +1110,17 @@ struct spmd_kernel
 		if (mask & 8) vals[3] = pSrc[stride * 3];
 		return vint{ _mm_load_si128((__m128i*)vals) };
 #else
-		const float* pSrcF = (const float*)pSrc;
-		__m128 v = _mm_setzero_ps();
-		if (mask & 1) v = _mm_load_ss(pSrcF);
-		if (mask & 2) v = _mm_insert_ps(v, _mm_load_ss(pSrcF + stride), 0x10);
-		if (mask & 4) v = _mm_insert_ps(v, _mm_load_ss(pSrcF + 2 * stride), 0x20);
-		if (mask & 8) v = _mm_insert_ps(v, _mm_load_ss(pSrcF + 3 * stride), 0x30);
-		return vint{ _mm_castps_si128(v) };
+		// Integer loads/inserts: going through _mm_load_ss((const float*)...) let x87 builds (e.g. -m32 -O0) quiet signaling-NaN bit patterns, changing the ints.
+		__m128i v = _mm_setzero_si128();
+		if (mask & 1) v = _mm_cvtsi32_si128(pSrc[0]);
+		if (mask & 2) v = _mm_insert_epi32(v, pSrc[stride], 1);
+		if (mask & 4) v = _mm_insert_epi32(v, pSrc[2 * stride], 2);
+		if (mask & 8) v = _mm_insert_epi32(v, pSrc[3 * stride], 3);
+		return vint{ v };
 #endif
 	}
 
+	// x87 note: float-typed helper; carries real float data only (see the note at the top of this file).
 	CPPSPMD_FORCE_INLINE vfloat load_strided(const float *pSrc, uint32_t stride)
 	{
 		int mask = _mm_movemask_ps(_mm_castsi128_ps(m_exec.m_mask));
@@ -1120,15 +1152,16 @@ struct spmd_kernel
 		vals[3] = pSrc[stride * 3];
 		return vint{ _mm_load_si128((__m128i*)vals) };
 #else
-		const float* pSrcF = (const float*)pSrc;
-		__m128 v = _mm_load_ss(pSrcF);
-		v = _mm_insert_ps(v, _mm_load_ss(pSrcF + stride), 0x10);
-		v = _mm_insert_ps(v, _mm_load_ss(pSrcF + 2 * stride), 0x20);
-		v = _mm_insert_ps(v, _mm_load_ss(pSrcF + 3 * stride), 0x30);
-		return vint{ _mm_castps_si128(v) };
+		// Integer loads/inserts: going through _mm_load_ss((const float*)...) let x87 builds (e.g. -m32 -O0) quiet signaling-NaN bit patterns, changing the ints.
+		__m128i v = _mm_cvtsi32_si128(pSrc[0]);
+		v = _mm_insert_epi32(v, pSrc[stride], 1);
+		v = _mm_insert_epi32(v, pSrc[2 * stride], 2);
+		v = _mm_insert_epi32(v, pSrc[3 * stride], 3);
+		return vint{ v };
 #endif
 	}
 
+	// x87 note: float-typed helper; carries real float data only (see the note at the top of this file).
 	CPPSPMD_FORCE_INLINE vfloat load_all_strided(const float *pSrc, uint32_t stride)
 	{
 #if CPPSPMD_SSE2
@@ -1299,7 +1332,7 @@ struct spmd_kernel
 	template<typename ForeachBody>
 	CPPSPMD_FORCE_INLINE void spmd_foreach(int begin, int end, const ForeachBody& foreachBody);
 
-#ifdef _DEBUG
+#if BASISU_DEBUG_CHECKS
 	CPPSPMD_FORCE_INLINE void check_masks();
 #else
 	CPPSPMD_FORCE_INLINE void check_masks() { }
@@ -1321,6 +1354,7 @@ struct spmd_kernel
 	CPPSPMD_FORCE_INLINE void swap(vfloat &a, vfloat &b) { vfloat temp = a; store(a, b); store(b, temp); }
 	CPPSPMD_FORCE_INLINE void swap(vbool &a, vbool &b) { vbool temp = a; store(a, b); store(b, temp); }
 
+	// x87 note: float-typed helper; carries real float data only (see the note at the top of this file).
 	CPPSPMD_FORCE_INLINE float reduce_add(vfloat v)
 	{
 		__m128 k3210 = _mm_castsi128_ps(blendv_mask_epi32(_mm_setzero_si128(), _mm_castps_si128(v.m_value), m_exec.m_mask));
@@ -1523,7 +1557,10 @@ CPPSPMD_FORCE_INLINE vfloat round_truncate(const vfloat &a) { return vfloat{ _mm
 
 CPPSPMD_FORCE_INLINE vfloat frac(const vfloat& a) { return a - floor(a); }
 CPPSPMD_FORCE_INLINE vfloat fmod(vfloat a, vfloat b) { vfloat c = frac(abs(a / b)) * abs(b); return spmd_ternaryf(a < 0, -c, c); }
-CPPSPMD_FORCE_INLINE vfloat sign(const vfloat& a) { return spmd_ternaryf(a < 0.0f, 1.0f, 1.0f); }
+// Fixed 2026-11-29 (gcc -fanalyzer review): this returned 1.0f for both cases, so sign() was always +1 and recip_est1_pn() (its only user,
+// currently uncalled) gave positive reciprocals for negative inputs. Now -1 for a < 0, else +1 (so sign(0) and sign(-0.0f) are +1,
+// unlike the scalar basisu::sign(), which returns 0 for 0).
+CPPSPMD_FORCE_INLINE vfloat sign(const vfloat& a) { return spmd_ternaryf(a < 0.0f, -1.0f, 1.0f); }
 
 CPPSPMD_FORCE_INLINE vint max(const vint& a, const vint& b) { return vint{ max_epi32(a.m_value, b.m_value) }; }
 CPPSPMD_FORCE_INLINE vint min(const vint& a, const vint& b) {	return vint{ min_epi32(a.m_value, b.m_value) }; }
@@ -1899,6 +1936,7 @@ CPPSPMD_FORCE_INLINE vbool operator>(const lint& a, const lint& b) { return vboo
 CPPSPMD_FORCE_INLINE vbool operator<=(const lint& a, const lint& b) { return !vbool{ _mm_cmpgt_epi32(a.m_value, b.m_value) }; }
 CPPSPMD_FORCE_INLINE vbool operator>=(const lint& a, const lint& b) { return !vbool{ _mm_cmpgt_epi32(b.m_value, a.m_value) }; }
 
+// x87 note: float-typed helper; carries real float data only (see the note at the top of this file).
 CPPSPMD_FORCE_INLINE float extract(const vfloat& v, int instance) { assert(instance < 4); CPPSPMD_ALIGN(16) float values[4]; _mm_store_ps(values, v.m_value); return values[instance]; }
 CPPSPMD_FORCE_INLINE int extract(const vint& v, int instance) { assert(instance < 4); CPPSPMD_ALIGN(16) int values[4]; _mm_store_si128((__m128i*)values, v.m_value); return values[instance]; }
 CPPSPMD_FORCE_INLINE int extract(const lint& v, int instance) { assert(instance < 4); CPPSPMD_ALIGN(16) int values[4]; _mm_store_si128((__m128i*)values, v.m_value); return values[instance]; }
@@ -1914,13 +1952,15 @@ CPPSPMD_FORCE_INLINE bool extract(const vbool& v, int instance) { assert(instanc
 #define VBOOL_EXTRACT(v, instance) ( ((instance) == 0) ? extract_x((v).m_value) : (((instance) == 1) ? extract_y((v).m_value) : (((instance) == 2) ? extract_z((v).m_value) : extract_w((v).m_value))) )
 #define VFLOAT_EXTRACT(v, instance) ( ((instance) == 0) ? extractf_ps_x((v).m_value) : (((instance) == 1) ? extractf_ps_y((v).m_value) : (((instance) == 2) ? extractf_ps_z((v).m_value) : extractf_ps_w((v).m_value))) )
 #else
-CPPSPMD_FORCE_INLINE float cast_int_bits_as_float(int v) { return *(const float*)&v; }
+// x87 note: float-typed helper; carries real float data only (see the note at the top of this file).
+CPPSPMD_FORCE_INLINE float cast_int_bits_as_float(int v) { float f; memcpy(&f, &v, sizeof(f)); return f; }
 
 #define VINT_EXTRACT(v, instance) _mm_extract_epi32((v).m_value, instance)
 #define VBOOL_EXTRACT(v, instance) _mm_extract_epi32((v).m_value, instance)
 #define VFLOAT_EXTRACT(v, instance) cast_int_bits_as_float(_mm_extract_ps((v).m_value, instance))
 #endif
 
+// x87 note: float-typed helper; carries real float data only (see the note at the top of this file).
 CPPSPMD_FORCE_INLINE vfloat &insert(vfloat& v, int instance, float f)
 {
 	assert(instance < 4);
@@ -2033,11 +2073,12 @@ CPPSPMD_FORCE_INLINE void spmd_kernel::init(const spmd_kernel::exec_mask& kernel
 	m_kernel_exec = kernel_exec;
 	m_continue_mask = exec_mask::all_off();
 
-#ifdef _DEBUG
+#if BASISU_DEBUG_CHECKS
 	m_in_loop = false;
 #endif
 }
 
+// x87 note: float-typed helper; carries real float data only (see the note at the top of this file).
 CPPSPMD_FORCE_INLINE const float_vref& spmd_kernel::store(const float_vref& dst, const vfloat& src)
 {
 	CPPSPMD_ALIGN(16) int vindex[4];

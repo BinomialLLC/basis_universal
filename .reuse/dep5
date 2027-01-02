@@ -1,24 +1,39 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: basis_universal
 Source: https://github.com/BinomialLLC/basis_universal
+Comment: Source-code and compiled-runtime license texts live in LICENSES/.
+ License texts that apply only to optional sample images, textures, or videos
+ (none of which are required to build or use Basis Universal) live in
+ LICENSES/images/.
 
-# We have asked Binomial about REUSE compliance for their repo, see https://github.com/BinomialLLC/basis_universal/issues/165
 Files: *
 Copyright: 2019-2026 Binomial LLC
-           2016 The Android Open Source Project
+License: Apache-2.0
+
+Files: encoder/fpng2.h
+       encoder/fpng2.cpp
+Copyright: 2021-2026 Richard Geldreich, Jr.
+License: Apache-2.0
+Comment: Upstream dual-licensed Apache-2.0 OR Unlicense; distributed here under
+ Apache-2.0.
+
+Files: encoder/3rdparty/android_astc_decomp.cpp
+Copyright: 2016 The Android Open Source Project
 License: Apache-2.0
 
 Files: OpenCL/*
-Copyright: 2008-2020 The Khronos Group Inc.
+Copyright: 2008-2021 The Khronos Group Inc.
 License: Apache-2.0
 
 Files: zstd/*
-Copyright: 2016-present Facebook, Inc.
+Copyright: Meta Platforms, Inc. and affiliates.
 License: BSD-3-Clause
 
 Files: encoder/3rdparty/tinyexr.h
-Copyright: 2014 - 2021, Syoyo Fujita and many contributors.
-           2002 Industrial Light & Magic, a division of Lucas
+       encoder/3rdparty/exr_reader.hh
+       encoder/3rdparty/streamreader.hh
+Copyright: 2014-2025 Syoyo Fujita and many contributors.
+           2002 Industrial Light & Magic, a division of Lucas Digital Ltd. LLC
 License: BSD-3-Clause
 
 Files: encoder/3rdparty/qoi.h
@@ -29,6 +44,328 @@ Files: encoder/3rdparty/tinydds.h
 Copyright: 2019 DeanoC
 License: MIT
 
-Files: encoder/3rdparty/wuffs-v0.4.c
+Files: 3rdparty/wuffs/wuffs-v0.4.c
 Copyright: 2017-2026 The Wuffs Authors
 License: Apache-2.0
+Comment: Upstream dual-licensed Apache-2.0 OR MIT; distributed here under
+ Apache-2.0 with modification notices per section 4(b).
+
+Files: shader_deblocking_glfw/third_party/glad/include/KHR/khrplatform.h
+Copyright: 2008-2018 The Khronos Group Inc.
+License: MIT
+
+Files: shader_deblocking_glfw/third_party/glad/include/glad/glad.h
+       shader_deblocking_glfw/third_party/glad/src/glad.c
+Copyright: David Herberth (glad)
+           The Khronos Group Inc.
+License: MIT
+
+Files: python/basisu_py/wasm/*_st.wasm
+Copyright: 2019-2026 Binomial LLC
+           2009-2025 LLVM Project Contributors
+           WebAssembly/wasi-libc contributors
+           2005-2020 Rich Felker, et al.
+           2015-2017 Nuxi (https://nuxi.nl/) and contributors.
+           1989, 1993 The Regents of the University of California.
+           Meta Platforms, Inc. and affiliates.
+           2017-2026 The Wuffs Authors
+License: Apache-2.0 AND (Apache-2.0 WITH LLVM-exception) AND BSD-2-Clause AND BSD-3-Clause AND MIT
+Comment: Prebuilt WASI SDK 29.0 reactor binaries statically linking Basis
+ Universal, Zstd, Wuffs, LLVM libc++/libc++abi/compiler-rt (legacy pre-2019
+ dual-licensed NCSA/MIT code elected under MIT), and wasi-libc (musl,
+ cloudlibc, musl-fts, dlmalloc). Full runtime license texts are in
+ python/LICENSES_THIRD_PARTY/ (see python/LICENSES_THIRD_PARTY/README.md).
+
+Files: webgl/gltf/assets/boombox_v3.glb
+       webgl/gltf/assets/boombox_jpeg.glb
+       webgl/gltf/assets/avocado_v3.glb
+       webgl/gltf/assets/avocado_jpeg.glb
+       webgl/gltf/assets/lantern_v3.glb
+       webgl/gltf/assets/lantern_jpeg.glb
+       webgl/gltf/assets/barramundifish_v3.glb
+       webgl/gltf/assets/barramundifish_jpeg.glb
+       webgl/gltf/assets/waterbottle_v3.glb
+       webgl/gltf/assets/waterbottle_jpeg.glb
+Copyright: 2017 Microsoft (via Khronos glTF-Sample-Assets)
+License: CC0-1.0
+
+Files: webgl/gltf/assets/corset_v3.glb
+       webgl/gltf/assets/corset_jpeg.glb
+Copyright: 2017 UX3D (via Khronos glTF-Sample-Assets)
+           2017 Microsoft (via Khronos glTF-Sample-Assets)
+License: CC0-1.0
+
+Files: webgl/gltf/assets/toycar_v3.glb
+       webgl/gltf/assets/toycar_jpeg.glb
+Copyright: 2020 Guido Odendahl (via Khronos glTF-Sample-Assets)
+           2020 Eric Chadwick (via Khronos glTF-Sample-Assets)
+License: CC0-1.0
+
+Files: webgl/gltf/assets/scifihelmet_v3.glb
+       webgl/gltf/assets/scifihelmet_jpeg.glb
+Copyright: 2017 Michael Pavlovic (via Khronos glTF-Sample-Assets)
+           2017 Norbert Nopper (via Khronos glTF-Sample-Assets)
+License: CC0-1.0
+
+Files: webgl/gltf/assets/flighthelmet_v3.glb
+       webgl/gltf/assets/flighthelmet_jpeg.glb
+Copyright: 2018 Gary Hsu (via Khronos glTF-Sample-Assets)
+License: CC0-1.0
+
+Files: webgl/gltf/assets/studio_small_09_hdr.ktx2
+Copyright: Sergej Majboroda (via Poly Haven)
+License: CC0-1.0
+
+Files: webgl/gltf/assets/royal_esplanade_hdr_6x6i.ktx2
+Copyright: Greg Zaal (via Poly Haven)
+License: CC0-1.0
+
+Files: webgl/gltf/preview.png
+Copyright: 2020 Guido Odendahl and Eric Chadwick (depicted ToyCar model, via Khronos glTF-Sample-Assets)
+           Greg Zaal (depicted Royal Esplanade HDRI, via Poly Haven)
+License: CC0-1.0
+
+Files: webgl/ktx2_studio/wasm-feature-detect.js
+Copyright: GoogleChromeLabs
+License: Apache-2.0
+
+Files: webgl/video_test/assets/three_wattled_bellbird_xuastc_12x12.ktx2
+Copyright: Babbage (Wikimedia Commons)
+License: CC-BY-4.0
+
+Files: webgl/ktx2_studio/assets/CandleGlass.exr
+       webgl/ktx2_studio/assets/MtTamWest.exr
+       webgl/ktx2_studio/assets/Tree.exr
+       webgl/ktx2_studio/assets/desk.exr
+       webgl/ktx2_studio/assets/desk.ktx2
+       webgl/texture_test/assets/desk.basis
+       webgl/texture_test/assets/desk_6x6.basis
+       webgl/texture_test/assets/desk_6x6i.basis
+       webgl/texture_test/assets/desk_bc6h_hdr_mipmapped.dds
+       test_files/GammaChart2.exr
+       test_files/Desk.exr
+Copyright: 2002, 2009 Industrial Light & Magic, a division of Lucas Digital Ltd. LLC (via openexr-images)
+License: BSD-3-Clause
+
+Files: webgl/ktx2_studio/assets/lake.png
+       webgl/texture_test/assets/lake.basis
+       webgl/basisu_image/assets/lake.bmp
+       webgl/basisu_image/assets/lake.gif
+       webgl/basisu_image/assets/lake.jpg
+       webgl/basisu_image/assets/lake.jxl
+       webgl/basisu_image/assets/lake.qoi
+       webgl/basisu_image/assets/lake.tga
+       webgl/basisu_image/assets/lake.webp
+       webgl/basisu_image/assets/lake_rgb.jpg
+       test_files/lake.png
+       test_files/lake_xuastc_arith.ktx2
+       test_files/lake_xuastc_zstd.ktx2
+Copyright: U.S. National Park Service (Crater Lake in Summer 1, PD-USGov-NPS)
+License: CC0-1.0
+
+Files: webgl/ktx2_studio/assets/nasa_alpha.png
+Copyright: NASA (JWST spacecraft model 2, PD-USGov-NASA)
+License: CC0-1.0
+
+Files: webgl/ktx2_studio/assets/mars.png
+       webgl/basisu_image/assets/mars.bmp
+       webgl/basisu_image/assets/mars.gif
+       webgl/basisu_image/assets/mars.jpg
+       webgl/basisu_image/assets/mars.jxl
+       webgl/basisu_image/assets/mars.qoi
+       webgl/basisu_image/assets/mars.tga
+       webgl/basisu_image/assets/mars.webp
+       webgl/basisu_image/assets/mars_rgb.jpg
+       webgl/shader_deblocking/assets/mars.ktx2
+       webgl/shader_deblocking/assets/mars2.ktx2
+       webgl/shader_deblocking/assets/mars3.ktx2
+Copyright: NASA Jet Propulsion Laboratory (JPL Visions of the Future: Mars, PD-USGov-NASA)
+License: CC0-1.0
+
+Files: webgl/ktx2_studio/assets/poster.png
+       webgl/ktx2_studio/assets/poster_256_512.png
+       webgl/ktx2_studio/assets/poster_hdr.ktx2
+       webgl/basisu_image/assets/poster.bmp
+       webgl/basisu_image/assets/poster.gif
+       webgl/basisu_image/assets/poster.jpg
+       webgl/basisu_image/assets/poster.jxl
+       webgl/basisu_image/assets/poster.qoi
+       webgl/basisu_image/assets/poster.tga
+       webgl/basisu_image/assets/poster.webp
+       webgl/basisu_image/assets/poster_rgb.jpg
+       test_files/poster.png
+       test_files/poster_200.png
+       test_files/image_input/jli_poster_2048x2048.jpg
+       shader_deblocking_d3d11/bin/t*.ktx2
+       shader_deblocking_glfw/bin/t*.ktx2
+Copyright: NASA / Kennedy Space Center (Mars Explorers Wanted P01, PD-USGov-NASA)
+License: CC0-1.0
+
+Files: webgl/basisu_image/assets/ultra_hdr/lamps.jpg
+       webgl/basisu_image/assets/ultra_hdr/desert_wanda.jpg
+       webgl/basisu_image/assets/ultra_hdr/train_station_night.jpg
+Copyright: 2023 The Android Open Source Project
+License: Apache-2.0
+
+Files: webgl/basisu_image/assets/ultra_hdr/Ultra_HDR_Samples_Originals_05.jpg
+Copyright: Mishaal Rahman
+License: CC-BY-4.0
+
+Files: webgl/basisu_image/assets/ultra_hdr/apple_gainmap_new.jpg
+Copyright: The libultrahdr authors
+License: CC-BY-4.0
+
+Files: webgl/basisu_image/assets/ultra_hdr/*.hdr.jpg
+Copyright: Poly Haven (the scenes: CC0-1.0)
+           2010-2026 three.js authors (the conversion: MIT)
+License: CC0-1.0 AND MIT
+
+Files: python/shader_deblocking/screenshots/1_off.png
+       python/shader_deblocking/screenshots/1_on.png
+       python/shader_deblocking/screenshots/2_off.png
+       python/shader_deblocking/screenshots/2_on.png
+       python/shader_deblocking/screenshots/3_off.png
+       python/shader_deblocking/screenshots/3_on.png
+       python/shader_deblocking/screenshots/edge_vis.png
+       python/shader_deblocking/screenshots/edge_vis2.png
+Copyright: Lynn Greyling (PublicDomainPictures.net, Large Yellow Sunflower image 756601)
+License: CC0-1.0
+
+Files: contrib/single_file_transcoder/combine.py
+       contrib/single_file_transcoder/examples/README.md
+       contrib/single_file_transcoder/examples/emscripten.cpp
+       contrib/single_file_transcoder/examples/simple.cpp
+       contrib/single_file_transcoder/examples/shell.html
+       contrib/single_file_transcoder/examples/testcard.png
+       contrib/single_file_transcoder/examples/testcard-rgba.png
+       contrib/single_file_transcoder/examples/testcard.basis.inc
+       contrib/single_file_transcoder/examples/testcard-rgba.basis.inc
+Copyright: 2019 Carl Woffenden (cwoffenden)
+License: CC0-1.0
+
+Files: test_files/bicycle_alpha.qoi
+       test_files/image_input/bicycle_alpha_ref.png
+       test_files/image_input/jli_bicycle_328x340.jpg
+       rust/xuastc-dec/tests/data/l_*.ktx2
+       rust/xuastc-dec/tests/data/s_*.ktx2
+       rust/xuastc-dec/tests/data/c_*.ktx2
+Copyright: ArtsyBee (Pixabay #1181493, published 2016-02-07, pre-Jan 9, 2019 Pixabay CC0)
+License: CC0-1.0
+
+Files: test_files/kodim*.png
+       test_files/kodim01.dds
+       test_files/kodim01.ktx2
+       test_files/kodim18.qoi
+       test_files/kodim23.ktx2
+       test_files/uastc_kodim23_256.ktx2
+       test_files/image_input/k23_*
+       test_files/image_input/jli_k23_*
+       webgl/ktx2_studio/assets/kodim*.png
+       webgl/ktx2_studio/assets/kodim23.ktx2
+       webgl/basisu_image/assets/kodim*
+       webgl/shader_deblocking/assets/kodim*.ktx2
+       webgl/texture_test/assets/kodim01_mipmapped.basis
+       webgl/texture_test/assets/kodim03.basis
+       webgl/texture_test/assets/kodim03_uastc.basis
+       webgl/texture_test/assets/kodim18_bc7_mipmapped.dds
+       webgl/texture_test/assets/kodim18_uastc.basis
+       webgl/texture_test/assets/kodim20.basis
+       webgl/texture_test/assets/kodim20_1024x1024.basis
+       webgl/texture_test/assets/kodim23_250x186_xuastc_10x8.ktx2
+       python/shader_deblocking/kodim14_12x12.ktx2
+       shader_deblocking_d3d11/bin/kodim14_12x12.ktx2
+       shader_deblocking_glfw/bin/kodim14_12x12.ktx2
+Copyright: Eastman Kodak Company (Photo CD Photo Sampler; see image_license.txt and LICENSES/images/LicenseRef-Kodak-PhotoCD-Sampler.txt for per-image photographer credits)
+License: LicenseRef-Kodak-PhotoCD-Sampler
+Comment: Unmodified, cropped, resized, and format-converted reproductions from
+ Eastman Kodak Company's Photo CD Photo Sampler (kodim01-kodim24). Full
+ RIGHTS.USE terms and photographer credits are listed in
+ LICENSES/images/LicenseRef-Kodak-PhotoCD-Sampler.txt, test_files/image_license.txt,
+ and webgl/image_license.txt.
+
+Files: test_files/image_input/k23_*_rgba*
+       test_files/image_input/k23_*_alpha*
+       test_files/image_input/k23_*_la.*
+       test_files/image_input/k23_*_la_*
+       test_files/image_input/k23_*_trns*
+       test_files/image_input/k23_*_premul*
+       test_files/image_input/k23_*_anim*
+       test_files/image_input/k23_*_sub.gif
+       test_files/image_input/jli_k23_*_xyb.jpg
+       test_files/image_input/k23_*_pq_hdr.jxl
+       test_files/image_input/k23_*_hlg_hdr.jxl
+       test_files/image_input/k23_*_float_hdr.jxl
+       test_files/image_input/k23_*_lin16_hdr.jxl
+       test_files/image_input/k23_*_iccfloat.jxl
+       test_files/image_input/k23_61x37_iccint.jxl
+       test_files/image_input/k23_61x37_o*.jxl
+       test_files/image_input/k23_61x37_x.bmp
+       test_files/image_input/k23_1x1_ll.jxl
+       test_files/image_input/k23_*_ec8.jxl
+       test_files/image_input/k23_*_ec9.jxl
+       webgl/ktx2_studio/assets/kodim18_hdr.exr
+       webgl/basisu_image/assets/rgba_kodim05_kodim20_766x510.*
+       webgl/texture_test/assets/kodim23_hdr.basis
+       webgl/texture_test/assets/alpha3.basis
+       webgl/texture_test/assets/cubemap_etc1s_mipmapped.ktx2
+Copyright: Eastman Kodak Company (substantially altered Photo CD Photo Sampler derivatives; no photographer credits per RIGHTS.USE)
+License: LicenseRef-Kodak-PhotoCD-Sampler
+Comment: Per Eastman Kodak Company's Photo CD Photo Sampler RIGHTS.USE terms,
+ no photographer picture credits may be used on substantially altered or
+ composited derivatives.
+
+Files: webgl/ktx2_studio/assets/testpat_kodim18.png
+       webgl/basisu_image/assets/testpat_kodim18.*
+Copyright: Eastman Kodak Company (central kodim18 inset derivative; no photographer credit per RIGHTS.USE)
+License: LicenseRef-Kodak-PhotoCD-Sampler
+
+Files: webgl/basisu_image/assets/rgba_lake_kodim18_512.*
+Copyright: U.S. National Park Service (Crater Lake in Summer 1 RGB, PD-USGov-NPS)
+           Eastman Kodak Company (kodim18 luminance alpha derivative; no photographer credit per RIGHTS.USE)
+License: CC0-1.0 AND LicenseRef-Kodak-PhotoCD-Sampler
+
+Files: webgl/ktx2_studio/preview.png
+       webgl/texture_test/preview.png
+Copyright: Eastman Kodak Company (depicted Photo CD Photo Sampler images #18 and #20; Photographer: Alan Fink)
+License: LicenseRef-Kodak-PhotoCD-Sampler
+
+Files: test_files/backyard.exr
+       test_files/yucca.exr
+       webgl/ktx2_studio/assets/backyard.exr
+       webgl/ktx2_studio/assets/yucca.exr
+       webgl/ktx2_studio/assets/yucca.ktx2
+Copyright: 2006 Kimmo Roimela, Tomi Aarnio, Joonas Itäranta (Nokia Research Center)
+License: LicenseRef-Nokia-Research-HDR
+
+Files: test_files/tough.png
+       webgl/ktx2_studio/assets/frymire.png
+       webgl/basisu_image/assets/frymire.*
+       webgl/shader_deblocking/assets/frymire.ktx2
+       webgl/shader_deblocking/assets/frymire2.ktx2
+       webgl/texture_test/assets/frymire_uastc_1024.basis
+       python/shader_deblocking/frymire_12x12.ktx2
+       python/shader_deblocking/frymire_xubc7.ktx2
+       shader_deblocking_d3d11/bin/frymire_12x12.ktx2
+       shader_deblocking_d3d11/bin/frymire_xubc7.ktx2
+       shader_deblocking_glfw/bin/frymire_12x12.ktx2
+       shader_deblocking_glfw/bin/frymire_xubc7.ktx2
+Copyright: 1992 William Frymire
+License: LicenseRef-Frymire-Rex
+
+Files: test_files/memorial.exr
+       webgl/ktx2_studio/assets/memorial.exr
+Copyright: Paul Debevec
+License: LicenseRef-Debevec-Memorial-HDR
+
+Files: test_files/atrium.exr
+       webgl/ktx2_studio/assets/atrium.exr
+Copyright: Frédéric Drago (University of Aizu, Japan; via Max Planck Institute for Informatics HDR Image Gallery)
+License: LicenseRef-MPI-INF-Atrium-HDR
+
+Files: webgl/ktx2_studio/assets/sponza.exr
+Copyright: Frank Meinl / Crytek (based on original architectural model by Marko Dabrović, 2002)
+License: LicenseRef-Crytek-Sponza-HDR
+
+Files: test_files/wikipedia.png
+Copyright: Wikipedia contributors (text); Wikimedia Foundation (trademark/logo); respective Wikimedia Commons authors (embedded media)
+License: LicenseRef-Wikipedia-MainPage-Screenshot

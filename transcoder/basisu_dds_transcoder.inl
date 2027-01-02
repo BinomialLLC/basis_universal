@@ -9,7 +9,8 @@
 //     encoder/basisu_gpu_texture.cpp (NOT the NV/AMD-specific variants, which stay encoder-only).
 //     color_rgba here resolves to basist::color_rgba.
 //  2. The DDS reader/transcoder (basist::dds_transcoder), further below.
-// Both let the transcoder decode these formats with zero dependency on the encoder library.
+// Both let the transcoder decode these formats with zero dependency on the encoder library. (BC6H sources are
+// decoded by bcu::unpack_bc6h(), in basisu_bc6h_decoder.inl.)
 
 namespace basist
 {
@@ -99,7 +100,7 @@ namespace bcu
 
 		inline uint32_t get_selector(uint32_t x, uint32_t y, uint64_t selector_bits) const
 		{
-			assert((x < 4U) && (y < 4U));
+			BASIST_ASSERT((x < 4U) && (y < 4U));
 			return (selector_bits >> (((y * 4) + x) * cBC4SelectorBits)) & (cMaxSelectorValues - 1);
 		}
 
@@ -264,6 +265,9 @@ namespace basist
 			DXGI_B8G8R8X8_UNORM = 88,
 			DXGI_B8G8R8A8_UNORM_SRGB = 91,
 			DXGI_B8G8R8X8_UNORM_SRGB = 93,
+			DXGI_BC6H_TYPELESS = 94,
+			DXGI_BC6H_UF16 = 95,
+			DXGI_BC6H_SF16 = 96,
 			DXGI_BC7_UNORM = 98,
 			DXGI_BC7_UNORM_SRGB = 99,
 			DXGI_B4G4R4A4_UNORM = 115
@@ -351,6 +355,7 @@ namespace basist
 			case sk::cBC4: return dds_format::cBC4;
 			case sk::cBC5: return dds_format::cBC5;
 			case sk::cBC7: return dds_format::cBC7;
+			case sk::cBC6H: return dds_format::cBC6H;
 			case sk::cUncompressed: break;
 			default: return dds_format::cInvalid;
 			}
@@ -377,9 +382,14 @@ namespace basist
 		// How a target format is produced from decoded source texels.
 		enum class repack_mode
 		{
-			cBlock4x4,	// per-4x4 block via transcode_4x4_block (BC1/3/4/5/7, ETC1/ETC2/EAC, 32/16bpp uncompressed)
+			cBlock4x4,	// per-4x4 block via transcode_4x4_block (BC1/3/4/5/7, ETC1/ETC2 RGB/ETC2 RGBA/EAC, 32/16bpp uncompressed)
 			cASTC4x4,	// per-4x4 block via bc7f::fast_pack_astc (ASTC LDR 4x4)
-			cPVRTC1		// whole-image via encode_pvrtc1 (PVRTC1 4bpp, power-of-2 only)
+			cPVRTC1,	// whole-image via encode_pvrtc1 (PVRTC1 4bpp, power-of-2 only)
+			// HDR targets (BC6H source only, see transcode_bc6h_image_level). A BC6H target is always a passthrough.
+			cBC6H,			// BC6H (passthrough only)
+			cASTC_HDR4x4,	// per-4x4 block: unpack_bc6h -> astc_hdr_4x4_rt::encode_block (ASTC HDR 4x4)
+			cRGBHalf,		// per-4x4 block: unpack_bc6h -> half texels (uncompressed RGB_HALF, or RGBA_HALF with A = 1.0)
+			cRGB9E5			// per-4x4 block: unpack_bc6h -> half texels -> astc_helpers::pack_rgb9e5() (uncompressed RGB_9E5)
 		};
 
 		// Target description for a transcode destination format.
@@ -388,17 +398,19 @@ namespace basist
 			block_format m_bf;
 			uint32_t m_out_bytes;	// bytes per output block (compressed/astc/pvrtc) or per pixel (uncompressed)
 			bool m_uncompressed;
+			bool m_hdr;				// HDR target: only valid for an HDR (BC6H) source; LDR targets only for LDR sources
 			repack_mode m_mode;
 			int m_def_channel0, m_def_channel1;
 		};
 
 		bool get_target_info(transcoder_texture_format fmt, target_info& ti)
 		{
-			ti.m_bf = block_format::cBC1; ti.m_out_bytes = 16; ti.m_uncompressed = false; ti.m_mode = repack_mode::cBlock4x4; ti.m_def_channel0 = -1; ti.m_def_channel1 = -1;
+			ti.m_bf = block_format::cBC1; ti.m_out_bytes = 16; ti.m_uncompressed = false; ti.m_hdr = false; ti.m_mode = repack_mode::cBlock4x4; ti.m_def_channel0 = -1; ti.m_def_channel1 = -1;
 			switch (fmt)
 			{
 			case transcoder_texture_format::cTFETC1_RGB:		ti.m_bf = block_format::cETC1; ti.m_out_bytes = 8; break;
 			case transcoder_texture_format::cTFETC2_RGBA:		ti.m_bf = block_format::cETC2_RGBA; ti.m_out_bytes = 16; break;
+			case transcoder_texture_format::cTFETC2_RGB:		ti.m_bf = block_format::cETC2_RGB; ti.m_out_bytes = 8; break;
 			case transcoder_texture_format::cTFETC2_EAC_R11:	ti.m_bf = block_format::cETC2_EAC_R11; ti.m_out_bytes = 8; ti.m_def_channel0 = 0; break;
 			case transcoder_texture_format::cTFETC2_EAC_RG11:	ti.m_bf = block_format::cETC2_EAC_RG11; ti.m_out_bytes = 16; ti.m_def_channel0 = 0; ti.m_def_channel1 = 1; break;
 			case transcoder_texture_format::cTFBC1_RGB:			ti.m_bf = block_format::cBC1; ti.m_out_bytes = 8; break;
@@ -411,7 +423,15 @@ namespace basist
 			case transcoder_texture_format::cTFPVRTC1_4_RGBA:	ti.m_bf = block_format::cPVRTC1_4_RGBA; ti.m_out_bytes = 8; ti.m_mode = repack_mode::cPVRTC1; break;
 			case transcoder_texture_format::cTFRGBA32:			ti.m_bf = block_format::cRGBA32; ti.m_out_bytes = 4; ti.m_uncompressed = true; break;
 			case transcoder_texture_format::cTFRGB565:			ti.m_bf = block_format::cRGB565; ti.m_out_bytes = 2; ti.m_uncompressed = true; break;
+			// RGB565 with R and B swapped (B at bit 11, R at bit 0): transcode_4x4_block() packs it, as for every other LDR source.
+			case transcoder_texture_format::cTFBGR565:			ti.m_bf = block_format::cBGR565; ti.m_out_bytes = 2; ti.m_uncompressed = true; break;
 			case transcoder_texture_format::cTFRGBA4444:		ti.m_bf = block_format::cRGBA4444; ti.m_out_bytes = 2; ti.m_uncompressed = true; break;
+			// HDR
+			case transcoder_texture_format::cTFBC6H:			ti.m_bf = block_format::cBC6H; ti.m_out_bytes = 16; ti.m_hdr = true; ti.m_mode = repack_mode::cBC6H; break;
+			case transcoder_texture_format::cTFASTC_HDR_4x4_RGBA: ti.m_bf = block_format::cASTC_HDR_4x4; ti.m_out_bytes = 16; ti.m_hdr = true; ti.m_mode = repack_mode::cASTC_HDR4x4; break;
+			case transcoder_texture_format::cTFRGB_HALF:		ti.m_bf = block_format::cRGB_HALF; ti.m_out_bytes = 3 * sizeof(half_float); ti.m_uncompressed = true; ti.m_hdr = true; ti.m_mode = repack_mode::cRGBHalf; break;
+			case transcoder_texture_format::cTFRGBA_HALF:		ti.m_bf = block_format::cRGBA_HALF; ti.m_out_bytes = 4 * sizeof(half_float); ti.m_uncompressed = true; ti.m_hdr = true; ti.m_mode = repack_mode::cRGBHalf; break;
+			case transcoder_texture_format::cTFRGB_9E5:			ti.m_bf = block_format::cRGB_9E5; ti.m_out_bytes = sizeof(uint32_t); ti.m_uncompressed = true; ti.m_hdr = true; ti.m_mode = repack_mode::cRGB9E5; break;
 			default:
 				return false;
 			}
@@ -517,8 +537,8 @@ namespace basist
 		// --- sRGB flag policy (m_is_srgb), best-effort: DDS only signals sRGB on DX10/DXGI (the _UNORM vs
 		// _UNORM_SRGB variants); DX9 carries no signal. ---
 		//   * is_srgb = false (known linear): DX10 formats stored as the _UNORM variant (we honor the explicit
-		//     signal, set below via "is_srgb = (dxgi_format == ..._SRGB)"), and BC4/BC5 (single/two-channel data
-		//     -- no sRGB concept, forced linear in their cases below).
+		//     signal, set below via "is_srgb = (dxgi_format == ..._SRGB)"), BC4/BC5 (single/two-channel data
+		//     -- no sRGB concept, forced linear in their cases below), and BC6H (HDR, always linear).
 		//   * is_srgb = true (the default here): everything else -- all DX9 sources, and DX10 16-bit color with no
 		//     _SRGB variant. sRGB is the safer guess for the common albedo case.
 		// So the same BC format can report different is_srgb() per container (DX10 BC1_UNORM=false vs DX9 DXT1=true)
@@ -647,6 +667,10 @@ namespace basist
 			case DXGI_BC7_UNORM_SRGB:
 				kind = source_kind::cBC7; contained = transcoder_texture_format::cTFBC7_RGBA; bytes_per = 16; has_alpha = true;
 				is_srgb = (dxgi_format == DXGI_BC7_UNORM_SRGB); break;
+			case DXGI_BC6H_UF16:
+				// HDR, RGB only (no alpha), linear. BC6H_SF16 (signed) and BC6H_TYPELESS fall to the default case and are
+				// rejected: every HDR target (BC6H, ASTC HDR, half) here is unsigned/positive-only per the transcoder's formats.
+				kind = source_kind::cBC6H; contained = transcoder_texture_format::cTFBC6H; bytes_per = 16; has_alpha = false; is_srgb = false; break;
 			case DXGI_R8G8B8A8_UNORM:
 			case DXGI_R8G8B8A8_UNORM_SRGB:
 				setup_uncompressed(32, 0x000000FFu, 0x0000FF00u, 0x00FF0000u, 0xFF000000u);
@@ -675,7 +699,7 @@ namespace basist
 			case DXGI_A8_UNORM:
 				setup_byte_aligned_format(1, true, false, dds_format::cA8, cForce0, cForce0, cForce0, 0); break;			// (0,0,0,A)
 			default:
-				// BC4_SNORM/BC5_SNORM/BC6H/float/etc. - unsupported.
+				// BC4_SNORM/BC5_SNORM/BC6H_SF16/BC6H_TYPELESS/float/etc. - unsupported.
 				return false;
 			}
 		}
@@ -911,12 +935,21 @@ namespace basist
 
 	bool dds_transcoder::get_image_level_info(ktx2_image_level_info& level_info, uint32_t level_index, uint32_t layer_index, uint32_t face_index) const
 	{
+		// Only fails for caller errors: a call without a successful init(), or an out of range index.
 		if (!m_init_succeeded)
+		{
+			BASIST_ASSERT_CALLER_ERROR();
+			BASISU_DEVEL_ERROR("dds_transcoder::get_image_level_info: init() wasn't called or failed\n");
 			return false;
+		}
 
 		const uint32_t eff_layers = m_layers ? m_layers : 1;
 		if ((level_index >= m_levels) || (layer_index >= eff_layers) || (face_index >= m_faces))
+		{
+			BASIST_ASSERT_CALLER_ERROR();
+			BASISU_DEVEL_ERROR("dds_transcoder::get_image_level_info: level_index, layer_index or face_index is out of range\n");
 			return false;
+		}
 
 		const slice_desc& sd = m_slices[slice_index(level_index, layer_index, face_index)];
 
@@ -945,25 +978,68 @@ namespace basist
 	// Advanced: expose a slice's stored byte range + geometry so callers can handle the raw data themselves.
 	bool dds_transcoder::get_slice_desc(slice_desc& out, uint32_t level_index, uint32_t layer_index, uint32_t face_index) const
 	{
+		// Only fails for caller errors: a call without a successful init(), or an out of range index.
 		if (!m_init_succeeded)
+		{
+			BASIST_ASSERT_CALLER_ERROR();
+			BASISU_DEVEL_ERROR("dds_transcoder::get_slice_desc: init() wasn't called or failed\n");
 			return false;
+		}
 		const uint32_t eff_layers = m_layers ? m_layers : 1;
 		if ((level_index >= m_levels) || (layer_index >= eff_layers) || (face_index >= m_faces))
+		{
+			BASIST_ASSERT_CALLER_ERROR();
+			BASISU_DEVEL_ERROR("dds_transcoder::get_slice_desc: level_index, layer_index or face_index is out of range\n");
 			return false;
+		}
 		out = m_slices[slice_index(level_index, layer_index, face_index)];
 		return true;
 	}
 
 	bool dds_transcoder::is_transcode_format_supported(transcoder_texture_format fmt) const
 	{
-		// Takes the same transcoder_texture_format the transcoder uses. BC1-7, ETC1/ETC2/EAC, ASTC LDR 4x4,
-		// and the uncompressed formats (RGBA32/565/4444) are always supported; PVRTC1 is supported only when
-		// this texture's dimensions are powers of 2. Anything not in our target set is unsupported.
+		if (!m_init_succeeded)
+		{
+			BASIST_ASSERT_CALLER_ERROR();
+			BASISU_DEVEL_ERROR("dds_transcoder::is_transcode_format_supported: init() wasn't called or failed\n");
+			return false;
+		}
+
+		// Takes the same transcoder_texture_format the transcoder uses. For an LDR source: BC1-7, ETC1/ETC2 RGB/ETC2 RGBA/EAC,
+		// ASTC LDR 4x4, and the uncompressed formats (RGBA32, RGB565, BGR565, RGBA4444) are supported; PVRTC1 is supported only when
+		// this texture's dimensions are powers of 2. For an HDR (BC6H) source: BC6H (passthrough), and, when their
+		// code is compiled in, ASTC HDR 4x4, RGB_HALF/RGBA_HALF and RGB_9E5. LDR and HDR targets don't mix. Anything else is unsupported.
+		// cTFBC7_ALT is a legacy alias of cTFBC7_RGBA.
+		if (fmt == transcoder_texture_format::cTFBC7_ALT)
+			fmt = transcoder_texture_format::cTFBC7_RGBA;
+
 		target_info ti;
 		if (!get_target_info(fmt, ti))
 			return false;
-		if (ti.m_mode == repack_mode::cPVRTC1)
+		if (ti.m_hdr != is_hdr())
+			return false;
+#if !BASISD_SUPPORT_XUASTC
+		// Without XUASTC there's no LDR decode->repack (see transcode_image_level()), so an LDR source only supports
+		// a passthrough of its contained format. Keep this test in sync with transcode_image_level()'s passthrough check.
+		if (!ti.m_hdr)
+		{
+			const bool src_compressed = (m_src_kind != source_kind::cUncompressed);
+			return (fmt == m_format) && ((src_compressed && (m_src_kind != source_kind::cBC2)) ||
+				((fmt == transcoder_texture_format::cTFRGBA32) && m_uncompressed_is_canonical_rgba8));
+		}
+#endif
+		switch (ti.m_mode)
+		{
+		case repack_mode::cPVRTC1:
 			return basisu::is_pow2(m_width) && basisu::is_pow2(m_height);
+		case repack_mode::cASTC_HDR4x4:
+			return (BASISD_SUPPORT_UASTC_HDR && BASISD_SUPPORT_ASTC_HDR_4X4_RT_ENC) != 0;
+		case repack_mode::cRGBHalf:
+		case repack_mode::cRGB9E5:
+			return BASISD_SUPPORT_UASTC_HDR != 0;
+		default:
+			break;
+		}
 		return true;
 	}
 
@@ -1096,11 +1172,14 @@ namespace basist
 		}
 		case dds_transcoder::source_kind::cBC7:
 		{
-			bc7u::unpack_bc7(pBlock, reinterpret_cast<color_rgba*>(pTexels));
+			// A reserved-mode block (first byte 0) has no texels: unpack_bc7() returns false without writing any. Decode it as
+			// transparent black (0,0,0,0), like the D3D11 BC7 decoder, so the output never depends on uninitialized memory.
+			if (!bc7u::unpack_bc7(pBlock, reinterpret_cast<color_rgba*>(pTexels)))
+				memset(pTexels, 0, sizeof(color32) * 16);
 			break;
 		}
 		default:
-			assert(0);
+			BASIST_ASSERT(0);
 			break;
 		}
 	}
@@ -1112,17 +1191,23 @@ namespace basist
 	// DDS has no "original" (pre-block-padding) dimensions, so the caller supplies them via output pitch/rows as a
 	// proxy. Both default to 0 == the tight image size. By destination kind:
 	//
-	//  UNCOMPRESSED (cTFRGBA32/RGB565/RGBA4444, incl. BGRA/X8/16-bpp/byte swizzles): pitch = dest stride in PIXELS,
+	//  UNCOMPRESSED (cTFRGBA32/RGB565/BGR565/RGBA4444, incl. BGRA/X8/16-bpp/byte swizzles; cTFRGB_HALF/RGBA_HALF/RGB_9E5): pitch = dest stride in PIXELS,
 	//    output_rows = rows. The dest may be SMALLER than the image (we clip the blit to the top-left overlap, e.g.
 	//    a 4x4 DDS -> 3x3 buffer) or LARGER (expanded pitch/rows). We decode ALL source blocks; boundary blocks
-	//    partial-write, fully-outside blocks are skipped; row writes never exceed the image height. Canonical RGBA8
-	//    -> cTFRGBA32 is a passthrough copy.
+	//    partial-write, fully-outside blocks are skipped; row writes never exceed the image height. With a pitch wider
+	//    than the image, the columns past the width up to the last block's edge (and the pitch) also get that block's
+	//    decoded texels, like ktx2_transcoder. Canonical RGBA8 -> cTFRGBA32 is a passthrough copy.
 	//
-	//  COMPRESSED (BC/ETC/EAC/ASTC4x4/PVRTC1): pitch = dest stride in BLOCKS (output_rows unused). Pitch may EXPAND
-	//    beyond num_blocks_x but can't shrink (every block is emitted). PVRTC1 is whole-image (tight pitch only). A
+	//  COMPRESSED (BC/ETC/EAC/ASTC4x4/PVRTC1; BC6H, ASTC HDR 4x4): pitch = dest stride in BLOCKS (output_rows unused). Pitch may EXPAND
+	//    beyond num_blocks_x but can't shrink (every block is emitted). PVRTC1 is whole-image (tight pitch only); for levels
+	//    smaller than 8x8 texels it also fills the GL-sized 2x2 block minimum if the buffer holds it (see pvrtc1_4_tile_small_level()). A
 	//    same-format passthrough (e.g. BC7->BC7) copies stored blocks verbatim, NEVER decoding to texels.
 	//
 	// In all cases a non-zero pitch/rows is obeyed and the output buffer is bounds-checked before any store.
+	// Required buffer size: the decode paths need only the extent actually written (rows up to min(height, rows),
+	// the last one through the end of the pitch; for blocks, through the last block of the last block row), while a
+	// passthrough copy requires the full pitch * rows. (ktx2_transcoder requires the full pitch * rows for uncompressed targets; for block
+	// targets it likewise requires and checks only through the last block: (num_blocks_y - 1) * pitch + num_blocks_x blocks.)
 	// ============================================================================================================
 	bool dds_transcoder::transcode_image_level(
 		uint32_t level_index, uint32_t layer_index, uint32_t face_index,
@@ -1133,16 +1218,56 @@ namespace basist
 		uint32_t output_rows_in_pixels,
 		int channel0, int channel1)
 	{
-		if (!m_init_succeeded || !pOutput_blocks)
+		// Caller errors (the parameters, or using the transcoder after a failed/missing init()) assert in Debug builds and return false. Anything that
+		// depends only on the DDS file returns false without asserting.
+
+		if (!g_transcoder_initialized)
+		{
+			BASIST_ASSERT_CALLER_ERROR();
+			BASISU_DEVEL_ERROR("dds_transcoder::transcode_image_level: basisu_transcoder_init() must be called first\n");
 			return false;
+		}
+
+		// cTFBC7_ALT is a legacy alias of cTFBC7_RGBA (so a BC7 DDS is still a passthrough).
+		if (fmt == transcoder_texture_format::cTFBC7_ALT)
+			fmt = transcoder_texture_format::cTFBC7_RGBA;
+
+		if (!m_init_succeeded)
+		{
+			BASIST_ASSERT_CALLER_ERROR();
+			BASISU_DEVEL_ERROR("dds_transcoder::transcode_image_level: init() wasn't called or failed\n");
+			return false;
+		}
+
+		if (!pOutput_blocks)
+		{
+			BASIST_ASSERT_CALLER_ERROR();
+			BASISU_DEVEL_ERROR("dds_transcoder::transcode_image_level: pOutput_blocks is nullptr\n");
+			return false;
+		}
 
 		const uint32_t eff_layers = m_layers ? m_layers : 1;
 		if ((level_index >= m_levels) || (layer_index >= eff_layers) || (face_index >= m_faces))
+		{
+			BASIST_ASSERT_CALLER_ERROR();
+			BASISU_DEVEL_ERROR("dds_transcoder::transcode_image_level: level_index, layer_index or face_index is out of range\n");
 			return false;
+		}
 
 		target_info ti;
 		if (!get_target_info(fmt, ti))
+		{
+			BASIST_ASSERT_CALLER_ERROR();
+			BASISU_DEVEL_ERROR("dds_transcoder::transcode_image_level: Invalid fmt (unsupported for DDS)\n");
 			return false;
+		}
+		// LDR and HDR targets don't mix (an LDR source can't produce BC6H/ASTC HDR/half, nor a BC6H source an LDR format).
+		if (ti.m_hdr != is_hdr())
+		{
+			BASIST_ASSERT_CALLER_ERROR();
+			BASISU_DEVEL_ERROR("dds_transcoder::transcode_image_level: Invalid fmt (LDR and HDR don't mix: see is_hdr())\n");
+			return false;
+		}
 
 		const slice_desc& sd = m_slices[slice_index(level_index, layer_index, face_index)];
 		const uint8_t* pSrc = m_pData + sd.m_ofs;
@@ -1150,10 +1275,25 @@ namespace basist
 		const uint32_t num_blocks_x = sd.m_num_blocks_x, num_blocks_y = sd.m_num_blocks_y;
 		const bool src_compressed = (m_src_kind != source_kind::cUncompressed);
 
+		// Only BC4, BC5, EAC R11 and EAC RG11 read a channel (they have a default >= 0); reject values outside [-1, 3]
+		// BEFORE passthrough so caller errors are caught consistently across every path.
+		if (((ti.m_def_channel0 >= 0) && ((channel0 < -1) || (channel0 > 3))) ||
+			((ti.m_def_channel1 >= 0) && ((channel1 < -1) || (channel1 > 3))))
+		{
+			BASIST_ASSERT_CALLER_ERROR();
+			BASISU_DEVEL_ERROR("dds_transcoder::transcode_image_level: Invalid channel0/channel1\n");
+			return false;
+		}
+
 		// ---- Passthrough (memcpy) when the requested format is exactly what's stored and the byte
-		// layout matches a transcoder output format. BGRA / X8 / 16-bpp never qualify (need swizzle/repack). ----
+		// layout matches a transcoder output format. BGRA / X8 / 16-bpp never qualify (need swizzle/repack).
+		// For BC4/BC5, only default/identity channels qualify; explicit non-identity channels fall through to decode->repack. ----
+		const bool identity_channels =
+			((fmt != transcoder_texture_format::cTFBC4_R) || (channel0 == -1) || (channel0 == 0)) &&
+			((fmt != transcoder_texture_format::cTFBC5_RG) || (((channel0 == -1) || (channel0 == 0)) && ((channel1 == -1) || (channel1 == 1))));
+
 		bool passthrough = false;
-		if (fmt == m_format)
+		if ((fmt == m_format) && identity_channels)
 		{
 			// cBC2 reports cTFBC3 as a compatibility hint but is NOT byte-compatible with BC3 (explicit vs
 			// interpolated alpha), so it must NEVER passthrough -- it always decode->repacks below.
@@ -1181,7 +1321,11 @@ namespace basist
 			{
 				// Compressed: the destination pitch must hold every block (>= num_blocks_x) or larger; it can't shrink.
 				if (out_pitch_units < img_units_per_row)
+				{
+					BASIST_ASSERT_CALLER_ERROR();
+					BASISU_DEVEL_ERROR("dds_transcoder::transcode_image_level: output_row_pitch_in_blocks_or_pixels is below the blocks per row\n");
 					return false;
+				}
 				copy_units_per_row = img_units_per_row;
 				copy_rows          = img_rows;
 			}
@@ -1194,7 +1338,11 @@ namespace basist
 
 			// The destination buffer must hold its declared extent (out_pitch_units * out_rows units).
 			if ((uint64_t)output_blocks_buf_size_in_blocks_or_pixels < (uint64_t)out_pitch_units * out_rows)
+			{
+				BASIST_ASSERT_CALLER_ERROR();
+				BASISU_DEVEL_ERROR("dds_transcoder::transcode_image_level: output buffer is too small\n");
 				return false;
+			}
 
 			uint8_t* pDst = static_cast<uint8_t*>(pOutput_blocks);
 			const size_t row_copy_bytes = (size_t)copy_units_per_row * unit_bytes;
@@ -1212,16 +1360,24 @@ namespace basist
 			return true;
 		}
 
+		// ---- HDR (BC6H source) decode -> repack: ASTC HDR 4x4, RGB_HALF/RGBA_HALF or RGB_9E5. Independent of BASISD_SUPPORT_XUASTC. ----
+		if (ti.m_hdr)
+			return transcode_bc6h_image_level(sd, pOutput_blocks, output_blocks_buf_size_in_blocks_or_pixels, fmt, decode_flags, output_row_pitch_in_blocks_or_pixels, output_rows_in_pixels);
+
 #if BASISD_SUPPORT_XUASTC
 		// ---- Decode -> repack ----
 		const bool high_quality = (decode_flags & cDecodeFlagsHighQuality) != 0;
+		const bool full_etc2 = (decode_flags & cDecodeFlagsNoFullETC2Encoder) == 0; // ETC2 RGBA color half and ETC2 RGB: etc2f (if compiled in) or etc1f
 		const uint32_t bc7f_flags = high_quality ? bc7f::cPackBC7FlagDefaultPartiallyAnalytical : bc7f::cPackBC7FlagDefault;
+		// BC7 output only (not the ASTC LDR 4x4 re-encode, which also runs bc7f): cDecodeFlagsBC7ExactOpaqueAlpha.
+		const uint32_t bc7_out_flags = bc7f_flags | ((decode_flags & cDecodeFlagsBC7ExactOpaqueAlpha) ? (uint32_t)bc7f::cPackBC7FlagExactOpaqueAlpha : 0);
 		const bool from_alpha = m_has_alpha && ((decode_flags & cDecodeFlagsTranscodeAlphaDataToOpaqueFormats) != 0);
 		// has_alpha hint for the block encoders: 1 = potentially has alpha, 0 = definitely opaque. BC1 reports
 		// m_has_alpha == true (it may carry per-block punchthrough alpha), so it correctly lands on 1 here.
 		const int has_alpha_arg = m_has_alpha ? 1 : 0;
 
 		// Resolve effective channels: caller override (>=0) wins, else the target's sensible default.
+		// Range [-1, 3] for BC4/BC5/EAC R11/RG11 was already validated above before passthrough.
 		const int c0 = (channel0 >= 0) ? channel0 : ti.m_def_channel0;
 		const int c1 = (channel1 >= 0) ? channel1 : ti.m_def_channel1;
 
@@ -1231,12 +1387,24 @@ namespace basist
 		{
 			// PVRTC1: whole-image. Requires power-of-2 dimensions.
 			if (!basisu::is_pow2(width) || !basisu::is_pow2(height))
+			{
+				BASISU_PVRTC1_NPOT_CALLER_ERROR();
+				BASISU_DEVEL_ERROR("dds_transcoder::transcode_image_level: PVRTC1 only supports power of 2 dimensions\n");
 				return false;
+			}
 			// encode_pvrtc1 writes blocks contiguously, so a non-tight output pitch can't be honored -- reject it.
 			if (output_row_pitch_in_blocks_or_pixels && (output_row_pitch_in_blocks_or_pixels != num_blocks_x))
+			{
+				BASIST_ASSERT_CALLER_ERROR();
+				BASISU_DEVEL_ERROR("dds_transcoder::transcode_image_level: PVRTC1 needs a tight output_row_pitch_in_blocks_or_pixels (0 or num_blocks_x)\n");
 				return false;
+			}
 			if (output_blocks_buf_size_in_blocks_or_pixels < (num_blocks_x * num_blocks_y))
+			{
+				BASIST_ASSERT_CALLER_ERROR();
+				BASISU_DEVEL_ERROR("dds_transcoder::transcode_image_level: output buffer is too small\n");
 				return false;
+			}
 
 			basisu::vector2D<color32> temp_image;
 			if (!temp_image.try_resize(num_blocks_x * 4, num_blocks_y * 4))
@@ -1257,6 +1425,11 @@ namespace basist
 
 			// Levels smaller than 8x8 texels: fill the 2x2 block minimum (see pvrtc1_4_tile_small_level()).
 			pvrtc1_4_tile_small_level(pOutput_blocks, output_blocks_buf_size_in_blocks_or_pixels, num_blocks_x, num_blocks_y);
+
+			// Clear the rest of a larger buffer, like ktx2_transcoder and basisu_transcoder do (only after a successful transcode).
+			const uint32_t total_pvrtc1_blocks = pvrtc1_4_blocks_written(output_blocks_buf_size_in_blocks_or_pixels, num_blocks_x, num_blocks_y);
+			if (output_blocks_buf_size_in_blocks_or_pixels > total_pvrtc1_blocks)
+				memset(static_cast<uint8_t*>(pOutput_blocks) + (size_t)total_pvrtc1_blocks * 8, 0, (size_t)(output_blocks_buf_size_in_blocks_or_pixels - total_pvrtc1_blocks) * 8);
 			return true;
 		}
 
@@ -1267,12 +1440,20 @@ namespace basist
 			// and re-encode via fast_pack_astc(pixels, bc7f_flags). Honor the output row pitch (in blocks).
 			const uint32_t out_pitch_blocks = output_row_pitch_in_blocks_or_pixels ? output_row_pitch_in_blocks_or_pixels : num_blocks_x;
 			if (out_pitch_blocks < num_blocks_x)
+			{
+				BASIST_ASSERT_CALLER_ERROR();
+				BASISU_DEVEL_ERROR("dds_transcoder::transcode_image_level: output_row_pitch_in_blocks_or_pixels is below the blocks per row\n");
 				return false;
+			}
 			const uint64_t max_index = (uint64_t)(num_blocks_y - 1) * out_pitch_blocks + (num_blocks_x - 1);
 			if ((uint64_t)output_blocks_buf_size_in_blocks_or_pixels <= max_index)
+			{
+				BASIST_ASSERT_CALLER_ERROR();
+				BASISU_DEVEL_ERROR("dds_transcoder::transcode_image_level: output buffer is too small\n");
 				return false;
+			}
 
-			// Note: from_alpha is only meaningful for ETC1 and PVRTC1 (handled by transcode_4x4_block /
+			// Note: from_alpha is only meaningful for ETC1, ETC2 RGB and PVRTC1 (handled by transcode_4x4_block /
 			// encode_pvrtc1); it has no useful meaning for ASTC, so it's ignored here.
 			const bool bc7_source = (m_src_kind == source_kind::cBC7);
 
@@ -1282,16 +1463,20 @@ namespace basist
 				{
 					uint8_t* pDst = static_cast<uint8_t*>(pOutput_blocks) + ((uint64_t)by * out_pitch_blocks + bx) * 16;
 
-					if (bc7_source)
+					// A reserved-mode BC7 block (first byte 0) can't be transcoded latent to latent (fast_pack_astc() fails on it,
+					// returning a zeroed block): take the texel path below, which decodes it as transparent black.
+					if ((bc7_source) && (pSrc[((uint64_t)by * num_blocks_x + bx) * m_bytes_per_block_or_pixel] != 0))
 					{
 						// BC7 latent to ASTC latent, when possible, otherwise it'll use bc7f from texels.
-						const basist::bc7_block* pSrc_bc7 = reinterpret_cast<const basist::bc7_block*>(pSrc + ((uint64_t)by * num_blocks_x + bx) * m_bytes_per_block_or_pixel);
-						if (!bc7f::fast_pack_astc(pDst, *pSrc_bc7, bc7f_flags))
+						// Copy to an aligned local: bc7_block is uint64_t aligned, but DDS block data is only byte aligned
+						basist::bc7_block src_bc7;
+						memcpy(&src_bc7, pSrc + ((uint64_t)by * num_blocks_x + bx) * m_bytes_per_block_or_pixel, sizeof(src_bc7));
+						if (!bc7f::fast_pack_astc(pDst, src_bc7, bc7f_flags))
 							return false;
 					}
 					else
 					{
-						// Not BC7 - decode to texels, then use bc7f
+						// Not BC7 (or a reserved-mode BC7 block) - decode to texels, then use bc7f
 						decode_source_block(pSrc, width, height, num_blocks_x, sd.m_row_pitch, bx, by, texels);
 
 						if (!bc7f::fast_pack_astc(pDst, reinterpret_cast<const color_rgba*>(texels), bc7f_flags))
@@ -1302,7 +1487,7 @@ namespace basist
 			return true;
 		}
 
-		// repack_mode::cBlock4x4: transcode_4x4_block targets (BC1/3/4/5/7, ETC1/ETC2/EAC, 32/16bpp uncompressed).
+		// repack_mode::cBlock4x4: transcode_4x4_block targets (BC1/3/4/5/7, ETC1/ETC2 RGB/ETC2 RGBA/EAC, 32/16bpp uncompressed).
 		uint32_t out_row_pitch, out_rows;
 		if (ti.m_uncompressed)
 		{
@@ -1315,7 +1500,11 @@ namespace basist
 			// Writes stay within rows [0, out_rows) and columns [0, out_row_pitch); bound the buffer to that extent.
 			const uint64_t max_index = (uint64_t)(out_rows - 1) * out_row_pitch + (out_row_pitch - 1);
 			if ((uint64_t)output_blocks_buf_size_in_blocks_or_pixels <= max_index)
+			{
+				BASIST_ASSERT_CALLER_ERROR();
+				BASISU_DEVEL_ERROR("dds_transcoder::transcode_image_level: output buffer is too small\n");
 				return false;
+			}
 		}
 		else
 		{
@@ -1324,13 +1513,21 @@ namespace basist
 			out_rows = 0;
 			// A pitch smaller than the block-row width would make blocks in a row collide; reject loudly.
 			if (out_row_pitch < num_blocks_x)
+			{
+				BASIST_ASSERT_CALLER_ERROR();
+				BASISU_DEVEL_ERROR("dds_transcoder::transcode_image_level: output_row_pitch_in_blocks_or_pixels is below the blocks per row\n");
 				return false;
+			}
 			const uint64_t max_index = (uint64_t)(num_blocks_y - 1) * out_row_pitch + (num_blocks_x - 1);
 			if ((uint64_t)output_blocks_buf_size_in_blocks_or_pixels <= max_index)
+			{
+				BASIST_ASSERT_CALLER_ERROR();
+				BASISU_DEVEL_ERROR("dds_transcoder::transcode_image_level: output buffer is too small\n");
 				return false;
+			}
 		}
 
-		etc1f::pack_etc1_state etc1_pack_state;
+		pack_etc1_etc2_state etc1_pack_state;
 
 		// Decode block to texels, real-time encode to target format.
 		for (uint32_t by = 0; by < num_blocks_y; by++)
@@ -1355,8 +1552,8 @@ namespace basist
 					texels,
 					ti.m_out_bytes, out_row_pitch, out_rows,
 					c0, c1,
-					high_quality, from_alpha,
-					bc7f_flags, etc1_pack_state, has_alpha_arg))
+					high_quality, from_alpha, full_etc2,
+					bc7_out_flags, etc1_pack_state, has_alpha_arg))
 				{
 					return false;
 				}
@@ -1365,9 +1562,278 @@ namespace basist
 
 		return true;
 #else
-		// Re-encode paths require the XUASTC/bc7f/etc1f real-time encoders.
+		// Re-encode paths require the XUASTC/bc7f/etc1f real-time encoders. Requesting one when they're compiled out is a caller error
+		// (is_transcode_format_supported() returns false for it).
 		(void)output_row_pitch_in_blocks_or_pixels; (void)output_rows_in_pixels; (void)decode_flags;
 		(void)channel0; (void)channel1; (void)pSrc; (void)width; (void)height; (void)num_blocks_x; (void)num_blocks_y; (void)ti;
+		BASIST_ASSERT_CALLER_ERROR();
+		BASISU_DEVEL_ERROR("dds_transcoder::transcode_image_level: this target needs a re-encode, which is compiled out (BASISD_SUPPORT_XUASTC=0)\n");
+		return false;
+#endif
+	}
+
+#if BASISD_SUPPORT_UASTC_HDR && BASISD_SUPPORT_ASTC_HDR_4X4_RT_ENC
+	static_assert(((BASISU_BC6H_TO_ASTC_HDR_MIN_THREADED_BLOCKS) >= 0) && ((uint64_t)(BASISU_BC6H_TO_ASTC_HDR_MIN_THREADED_BLOCKS) <= 0xFFFFFFFFULL),
+		"BASISU_BC6H_TO_ASTC_HDR_MIN_THREADED_BLOCKS must be in [0, 0xFFFFFFFF]");
+	static_assert(((BASISU_BC6H_TO_ASTC_HDR_MIN_BLOCKS_PER_BAND) >= 0) && ((uint64_t)(BASISU_BC6H_TO_ASTC_HDR_MIN_BLOCKS_PER_BAND) <= 0xFFFFFFFFULL),
+		"BASISU_BC6H_TO_ASTC_HDR_MIN_BLOCKS_PER_BAND must be in [0, 0xFFFFFFFF]");
+
+	struct bc6h_to_astc_hdr_job
+	{
+		const uint8_t* m_pSrc;
+		uint8_t* m_pDst;
+		uint32_t m_num_blocks_x, m_num_blocks_y, m_out_pitch_blocks, m_block_rows_per_band;
+		astc_hdr_4x4_rt::encoder_params m_enc_params;
+		std::atomic<bool> m_failed;
+	};
+
+	// Transcodes one band of whole block rows from BC6H to ASTC HDR 4x4 (a job pool task, or the single serial band).
+	// Never throws, allocates, or waits, and no band depends on another; output is byte-identical to serial.
+	static void bc6h_to_astc_hdr_band_task(void* pData, uint32_t band_index)
+	{
+		bc6h_to_astc_hdr_job& job = *static_cast<bc6h_to_astc_hdr_job*>(pData);
+
+		// relaxed: only an early out (the result is decided by the caller's acquire load after run_tasks())
+		if (job.m_failed.load(std::memory_order_relaxed))
+			return;
+
+		const uint32_t BC6H_BLOCK_BYTES = 16;
+		const half_float ASTC_HDR_MAX_HALF = astc_hdr_4x4_rt::MAX_ENCODABLE_HALF;
+		const uint32_t by_begin = band_index * job.m_block_rows_per_band;
+		BASIST_ASSERT(by_begin < job.m_num_blocks_y);
+		const uint32_t by_end = basisu::minimum<uint32_t>(by_begin + job.m_block_rows_per_band, job.m_num_blocks_y);
+
+		half_float texels[16 * 3]; // [y][x][c]
+
+		for (uint32_t by = by_begin; by < by_end; by++)
+		{
+			if (job.m_failed.load(std::memory_order_relaxed))
+				return;
+
+			for (uint32_t bx = 0; bx < job.m_num_blocks_x; bx++)
+			{
+				// A reserved-mode BC6H block decodes to 0 (as on D3D hardware); that's not an error.
+				bcu::unpack_bc6h(job.m_pSrc + ((uint64_t)by * job.m_num_blocks_x + bx) * BC6H_BLOCK_BYTES, texels, false);
+
+				for (uint32_t i = 0; i < 16 * 3; i++)
+				{
+					BASIST_ASSERT(texels[i] <= MAX_HALF_FLOAT_AS_INT_BITS);
+					texels[i] = basisu::minimum<half_float>(texels[i], ASTC_HDR_MAX_HALF);
+				}
+
+				astc_helpers::astc_block astc_blk;
+				if (!astc_hdr_4x4_rt::encode_block(texels, astc_blk, job.m_enc_params))
+				{
+					BASIST_ASSERT(0);
+					// release: pairs with the caller's acquire load after run_tasks() (wait_group() already provides happens-before)
+					job.m_failed.store(true, std::memory_order_release);
+					return;
+				}
+
+				memcpy(job.m_pDst + ((uint64_t)by * job.m_out_pitch_blocks + bx) * sizeof(astc_blk), &astc_blk, sizeof(astc_blk));
+			}
+		}
+	}
+
+	// Shared post-validation BC6H -> ASTC HDR 4x4 decode + clamp + real-time encode loop, used by both
+	// dds_transcoder::transcode_bc6h_image_level() and ktx2_bc6h_decode_repack() (basisu_ktx2_bc_transcoder.inl).
+	// Callers must have already validated the source/destination bounds and out_pitch_blocks >= num_blocks_x.
+	static bool transcode_bc6h_to_astc_hdr_4x4(const uint8_t* pSrc, uint32_t num_blocks_x, uint32_t num_blocks_y,
+		void* pOutput_blocks, uint32_t out_pitch_blocks, uint32_t decode_flags, const char* pWho)
+	{
+		BASISU_NOTE_UNUSED(pWho);
+
+		const uint32_t BC6H_BLOCK_BYTES = 16;
+
+		// The two formats' ranges differ: unsigned BC6H decodes to [0, 65504.0] (half 0x7BFF, the largest finite half),
+		// but ASTC HDR can only encode up to astc_hdr_4x4_rt::MAX_ENCODABLE_VALUE (65216.0, half 0x7BF6). So clamp every
+		// decoded texel to that before encoding. BC6H UF16 never decodes to a negative, NaN or Inf half, so for these
+		// values the half bit patterns order like the floats and an integer min is an exact float clamp.
+		BASIST_ASSERT(half_to_float(astc_hdr_4x4_rt::MAX_ENCODABLE_HALF) == astc_hdr_4x4_rt::MAX_ENCODABLE_VALUE);
+		BASIST_ASSERT(astc_hdr_4x4_rt::MAX_ENCODABLE_VALUE == ASTC_HDR_MAX_VAL);
+		BASIST_ASSERT((num_blocks_x >= 1) && (num_blocks_y >= 1) && (out_pitch_blocks >= num_blocks_x));
+
+		bc6h_to_astc_hdr_job job;
+		job.m_pSrc = pSrc;
+		job.m_pDst = static_cast<uint8_t*>(pOutput_blocks);
+		job.m_num_blocks_x = num_blocks_x;
+		job.m_num_blocks_y = num_blocks_y;
+		job.m_out_pitch_blocks = out_pitch_blocks;
+		job.m_block_rows_per_band = num_blocks_y;
+		job.m_enc_params.set_high_quality((decode_flags & cDecodeFlagsHighQuality) != 0);
+		job.m_failed.store(false, std::memory_order_relaxed);
+
+		transcoder_job_pool* pJob_pool = nullptr;
+		uint32_t rows_per_band = 0;
+
+		if (decode_flags & cDecodeFlagsAllowJobPool)
+		{
+			pJob_pool = basisu_transcoder_get_job_pool();
+			if (!pJob_pool)
+			{
+				BASISU_DEVEL_ERROR("%s: cDecodeFlagsAllowJobPool set, but no global job pool, transcoding serially\n", pWho);
+			}
+			else
+			{
+				// In-place (overlapping) transcoding isn't supported, and bands would race on it, so an output byte range
+				// that overlaps the source data is transcoded serially. Compared as address differences, so nothing can overflow.
+				const uint64_t src_bytes = (uint64_t)num_blocks_x * num_blocks_y * BC6H_BLOCK_BYTES;
+				const uint64_t dst_bytes = ((uint64_t)(num_blocks_y - 1) * out_pitch_blocks + num_blocks_x) * sizeof(astc_helpers::astc_block);
+				const uintptr_t dst_addr = reinterpret_cast<uintptr_t>(job.m_pDst), src_addr = reinterpret_cast<uintptr_t>(pSrc);
+				const bool overlap = (dst_addr <= src_addr) ? ((uint64_t)(src_addr - dst_addr) < dst_bytes) : ((uint64_t)(dst_addr - src_addr) < src_bytes);
+				if (overlap)
+					pJob_pool = nullptr;
+			}
+
+			if (pJob_pool)
+			{
+				const uint32_t total_threads = pJob_pool->get_total_threads();
+				if (total_threads > 1)
+				{
+					const uint64_t total_blocks = (uint64_t)num_blocks_x * num_blocks_y;
+					const uint64_t min_threaded_blocks = (uint64_t)(BASISU_BC6H_TO_ASTC_HDR_MIN_THREADED_BLOCKS);	// a local: no -Wtype-limits warning for 0
+					if ((total_blocks > (uint64_t)BASISU_XUASTC_LDR_MIN_THREADED_TRANSCODE_BLOCKS) && (total_blocks >= min_threaded_blocks))
+						rows_per_band = astc_hdr_block_rows_per_band((uint64_t)(BASISU_BC6H_TO_ASTC_HDR_MIN_BLOCKS_PER_BAND), num_blocks_x, num_blocks_y, total_threads, 1);
+				}
+			}
+		}
+
+		if (rows_per_band)
+			job.m_block_rows_per_band = rows_per_band;
+		else
+		{
+			pJob_pool = nullptr;
+			job.m_block_rows_per_band = num_blocks_y;
+		}
+
+		run_tasks(pJob_pool, (num_blocks_y + job.m_block_rows_per_band - 1) / job.m_block_rows_per_band, bc6h_to_astc_hdr_band_task, &job);
+		return !job.m_failed.load(std::memory_order_acquire);
+	}
+#endif
+
+	// BC6H source -> ASTC HDR 4x4, RGB_HALF/RGBA_HALF or RGB_9E5. Each stored block is decoded to 16 RGB half texels (bcu::unpack_bc6h),
+	// then either re-encoded with the real-time ASTC HDR 4x4 encoder or written out as pixels (RGB_9E5: each half converted to float, exactly,
+	// then astc_helpers::pack_rgb9e5()). Pitch/rows follow the transcode_image_level() contract above: ASTC pitch is in blocks (may expand,
+	// can't shrink); the pixel targets' pitch/rows are in pixels (the destination may clip or expand). The output buffer is bounds-checked
+	// before any store.
+	bool dds_transcoder::transcode_bc6h_image_level(const slice_desc& sd, void* pOutput_blocks, uint32_t output_blocks_buf_size_in_blocks_or_pixels,
+		transcoder_texture_format fmt, uint32_t decode_flags, uint32_t output_row_pitch_in_blocks_or_pixels, uint32_t output_rows_in_pixels) const
+	{
+#if BASISD_SUPPORT_UASTC_HDR
+		BASIST_ASSERT(m_src_kind == source_kind::cBC6H);
+
+		target_info ti;
+		if (!get_target_info(fmt, ti) || !ti.m_hdr)
+			return false;
+
+		const uint8_t* pSrc = m_pData + sd.m_ofs;
+		const uint32_t num_blocks_x = sd.m_num_blocks_x, num_blocks_y = sd.m_num_blocks_y;
+
+		if (ti.m_mode == repack_mode::cASTC_HDR4x4)
+		{
+#if BASISD_SUPPORT_ASTC_HDR_4X4_RT_ENC
+			const uint32_t out_pitch_blocks = output_row_pitch_in_blocks_or_pixels ? output_row_pitch_in_blocks_or_pixels : num_blocks_x;
+			if (out_pitch_blocks < num_blocks_x)
+			{
+				BASIST_ASSERT_CALLER_ERROR();
+				BASISU_DEVEL_ERROR("dds_transcoder::transcode_image_level: output_row_pitch_in_blocks_or_pixels is below the blocks per row\n");
+				return false;
+			}
+			const uint64_t max_index = (uint64_t)(num_blocks_y - 1) * out_pitch_blocks + (num_blocks_x - 1);
+			if ((uint64_t)output_blocks_buf_size_in_blocks_or_pixels <= max_index)
+			{
+				BASIST_ASSERT_CALLER_ERROR();
+				BASISU_DEVEL_ERROR("dds_transcoder::transcode_image_level: output buffer is too small\n");
+				return false;
+			}
+
+			return transcode_bc6h_to_astc_hdr_4x4(pSrc, num_blocks_x, num_blocks_y, pOutput_blocks, out_pitch_blocks, decode_flags, "dds_transcoder::transcode_image_level");
+#else
+			// Compiled out: a caller error (is_transcode_format_supported() returns false for this target).
+			(void)decode_flags;
+			BASIST_ASSERT_CALLER_ERROR();
+			BASISU_DEVEL_ERROR("dds_transcoder::transcode_bc6h_image_level: ASTC HDR 4x4 encoding is compiled out (BASISD_SUPPORT_ASTC_HDR_4X4_RT_ENC=0)\n");
+			return false;
+#endif
+		}
+
+		if ((ti.m_mode == repack_mode::cRGBHalf) || (ti.m_mode == repack_mode::cRGB9E5))
+		{
+			// RGB_HALF (3 halfs/pixel) or RGBA_HALF (4 halfs/pixel). BC6H has no alpha, so RGBA_HALF's alpha is always 1.0.
+			// RGB_9E5 (one uint32 per pixel): pack_rgb9e5() of the decoded halfs (UF16: never negative, NaN or Inf; values above the
+			// format's maximum 65408 clamp).
+			const uint32_t BC6H_BLOCK_BYTES = 16;
+			half_float texels[16 * 3]; // [y][x][c]
+			const uint32_t bytes_per_pixel = ti.m_out_bytes;
+			const bool has_alpha_channel = (fmt == transcoder_texture_format::cTFRGBA_HALF);
+			const bool is_9e5 = (ti.m_mode == repack_mode::cRGB9E5);
+			const half_float HALF_ONE = 0x3C00;
+			const uint32_t out_row_pitch = output_row_pitch_in_blocks_or_pixels ? output_row_pitch_in_blocks_or_pixels : sd.m_width;
+			const uint32_t dst_rows = output_rows_in_pixels ? output_rows_in_pixels : sd.m_height;
+			// Rows actually written: never past the image's own rows nor past the destination's rows.
+			const uint32_t out_rows = basisu::minimum(sd.m_height, dst_rows);
+			const uint64_t max_index = (uint64_t)(out_rows - 1) * out_row_pitch + (out_row_pitch - 1);
+			if ((uint64_t)output_blocks_buf_size_in_blocks_or_pixels <= max_index)
+			{
+				BASIST_ASSERT_CALLER_ERROR();
+				BASISU_DEVEL_ERROR("dds_transcoder::transcode_image_level: output buffer is too small\n");
+				return false;
+			}
+
+			uint8_t* pDst = static_cast<uint8_t*>(pOutput_blocks);
+
+			for (uint32_t by = 0; by < num_blocks_y; by++)
+			{
+				// Skip blocks entirely outside the destination (clipped); straddling blocks partial-write.
+				if (by * 4 >= out_rows)
+					break;
+				const uint32_t max_y = basisu::minimum<uint32_t>(4, out_rows - by * 4);
+
+				for (uint32_t bx = 0; bx < num_blocks_x; bx++)
+				{
+					if (bx * 4 >= out_row_pitch)
+						break;
+					const uint32_t max_x = basisu::minimum<uint32_t>(4, out_row_pitch - bx * 4);
+
+					bcu::unpack_bc6h(pSrc + ((uint64_t)by * num_blocks_x + bx) * BC6H_BLOCK_BYTES, texels, false);
+
+					for (uint32_t y = 0; y < max_y; y++)
+					{
+						uint8_t* pRow = pDst + ((uint64_t)(by * 4 + y) * out_row_pitch + bx * 4) * bytes_per_pixel;
+						if (is_9e5)
+						{
+							for (uint32_t x = 0; x < max_x; x++)
+							{
+								const half_float* pT = &texels[(y * 4 + x) * 3];
+								const uint32_t packed = astc_helpers::pack_rgb9e5(astc_helpers::half_to_float(pT[0]), astc_helpers::half_to_float(pT[1]), astc_helpers::half_to_float(pT[2]));
+								memcpy(pRow + (size_t)x * bytes_per_pixel, &packed, sizeof(packed));
+							}
+							continue;
+						}
+						if (!has_alpha_channel)
+						{
+							memcpy(pRow, &texels[y * 4 * 3], (size_t)max_x * bytes_per_pixel);
+							continue;
+						}
+						for (uint32_t x = 0; x < max_x; x++)
+						{
+							const half_float rgba[4] = { texels[(y * 4 + x) * 3 + 0], texels[(y * 4 + x) * 3 + 1], texels[(y * 4 + x) * 3 + 2], HALF_ONE };
+							memcpy(pRow + (size_t)x * bytes_per_pixel, rgba, sizeof(rgba));
+						}
+					}
+				}
+			}
+			return true;
+		}
+
+		// A BC6H target is always a passthrough copy (handled by transcode_image_level), so nothing else gets here.
+		return false;
+#else
+		// Compiled out: a caller error (is_transcode_format_supported() returns false for these targets).
+		(void)sd; (void)pOutput_blocks; (void)output_blocks_buf_size_in_blocks_or_pixels; (void)fmt;
+		(void)decode_flags; (void)output_row_pitch_in_blocks_or_pixels; (void)output_rows_in_pixels;
+		BASIST_ASSERT_CALLER_ERROR();
+		BASISU_DEVEL_ERROR("dds_transcoder::transcode_bc6h_image_level: BC6H decoding is compiled out (BASISD_SUPPORT_UASTC_HDR=0)\n");
 		return false;
 #endif
 	}

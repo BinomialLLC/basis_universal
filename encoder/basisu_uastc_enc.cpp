@@ -1,6 +1,14 @@
 // basisu_uastc_enc.cpp
 // Copyright (C) 2019-2026 Binomial LLC. All Rights Reserved.
 //
+// WARNING (BC1 hint0/hint1 forward & backward compatibility):
+// compute_bc1_hints() dual-verifies bc1_hint0 and bc1_hint1 against BOTH the v3.0 basist::encode_bc1()
+// transcoder AND the frozen v2.50.0 oracle in basisu_uastc_legacy_bc1.inl so newly emitted UASTC LDR 4x4
+// files remain high-quality on both shipped v2.50.0/older transcoders and v3.0 transcoders.
+// Once v3.0 ships, emitted hint0/hint1 bits are validated against v2.50.0 and v3.0: any future changes to
+// hint computation or to basist::encode_bc1()'s cEncodeBC1UseSelectors (hint1) path MUST be verified in a
+// full 2x2 matrix against both legacy (v2.50.0/v3.0) files and legacy transcoders to prevent regressions.
+//
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -16,7 +24,7 @@
 #include "basisu_gpu_texture.h"
 #include "basisu_bc7enc.h"
 
-#ifdef _DEBUG
+#if BASISU_DEBUG_CHECKS
 // When BASISU_VALIDATE_UASTC_ENC is 1, we pack and unpack to/from UASTC and ASTC, then validate that each codec returns the exact same results. This is slower.
 #define BASISU_VALIDATE_UASTC_ENC 1
 #endif
@@ -34,7 +42,7 @@ namespace basisu
 	{
 		if (!condition)
 		{
-			fprintf(stderr, "basisu_uastc_enc: Internal validation failed on line %u!\n", line);
+			fprintf(stderr, "basisu_uastc_enc: Internal validation failed on line %i!\n", line);
 		}
 	}
 
@@ -80,6 +88,13 @@ namespace basisu
 
 		static uint16_t pack_unscaled_color(uint32_t r, uint32_t g, uint32_t b) { return static_cast<uint16_t>(b | (g << 5U) | (r << 11U)); }
 	};
+
+#include "basisu_uastc_legacy_bc1.inl"
+
+	void uastc_enc_init()
+	{
+		uastc_legacy_bc1::init();
+	}
 
 #define UASTC_WRITE_MODE_DESCS 0
 
@@ -203,7 +218,7 @@ namespace basisu
 			break;
 		}
 
-#ifdef _DEBUG
+#if BASISU_DEBUG_CHECKS
 		uint32_t part_seed = 0;
 		switch (result.m_uastc_mode)
 		{
@@ -270,7 +285,7 @@ namespace basisu
 			{
 				const uint32_t anchor_index = pSubset_anchor_indices[subset_index];
 
-#ifdef _DEBUG
+#if BASISU_DEBUG_CHECKS
 				if (subsets >= 2)
 				{
 					for (uint32_t i = 0; i < 16; i++)
@@ -296,7 +311,7 @@ namespace basisu
 					{
 						const uint32_t part_index = pPartition_pattern[i];
 
-#ifdef _DEBUG
+#if BASISU_DEBUG_CHECKS
 						if (subsets >= 2)
 						{
 							assert(part_index == (uint32_t)astc_compute_texel_partition(part_seed, i & 3, i >> 2, 0, subsets, true));
@@ -1369,7 +1384,7 @@ namespace basisu
 			{
 				const uint8_t* pPartition = &g_bc7_3_astc2_patterns2[common_pattern][0];
 
-#ifdef _DEBUG
+#if BASISU_DEBUG_CHECKS
 				const uint32_t astc_pattern = g_bc7_3_astc2_common_partitions[common_pattern].m_astc2;
 				const uint32_t bc7_pattern = g_bc7_3_astc2_common_partitions[common_pattern].m_bc73;
 				const uint32_t common_pattern_k = g_bc7_3_astc2_common_partitions[common_pattern].k;
@@ -1423,7 +1438,7 @@ namespace basisu
 				for (uint32_t x = 0; x < 4; x++)
 				{
 					const uint32_t astc_part = bc7_convert_partition_index_3_to_2(g_bc7_partition3[16 * bc7_pattern + x + y * 4], common_pattern_k);
-#ifdef _DEBUG					
+#if BASISU_DEBUG_CHECKS					
 					assert((int)astc_part == astc_compute_texel_partition(astc_pattern, x, y, 0, 2, true));
 #endif					
 
@@ -1583,7 +1598,7 @@ namespace basisu
 			}
 		}
 
-#ifdef _DEBUG
+#if BASISU_DEBUG_CHECKS
 		for (uint32_t i = 0; i < max_parts - 1; i++)
 		{
 			assert(part_error[i] <= part_error[i + 1]);
@@ -1648,7 +1663,7 @@ namespace basisu
 			last_common_pattern = estimate_partition_list_size;
 			use_part_list = true;
 
-#ifdef _DEBUG
+#if BASISU_DEBUG_CHECKS
 			assert(parts[0] == estimate_partition2(4, 4, g_bc7_weights2, (const color_rgba(*)[4])pBlock, weights));
 #endif
 		}
@@ -1902,7 +1917,7 @@ namespace basisu
 
 	// 11. DualPlane: 1, WeightRange: 2 (4), Subsets: 1, CEM: 12 (RGBA Direct), EndpointRange: 13 (48)        MODE5
 	// 17. DualPlane: 1, WeightRange : 2 (4), Subsets : 1, CEM : 4 (LA Direct), EndpointRange : 20 (256)    BC7 MODE5
-	static void astc_mode11_or_17(uint32_t mode, const color_rgba block[4][4], uastc_encode_results* pResults, uint32_t& total_results, bc7enc_compress_block_params& comp_params)
+	static void astc_mode11_or_17(uint32_t mode, const color_rgba block[4][4], uastc_encode_results* pResults, uint32_t& total_results, bc7enc_compress_block_params& comp_params, bool is_la)
 	{
 		assert((mode == 11) || (mode == 17));
 
@@ -1916,9 +1931,11 @@ namespace basisu
 		local_comp_params.m_weights[2] = 1;
 		local_comp_params.m_weights[3] = 1;
 
+		const uint32_t first_rot_comp = ((mode == 11) && is_la) ? 3 : 0;
 		const uint32_t last_rot_comp = (mode == 17) ? 1 : 4;
+		assert(first_rot_comp < last_rot_comp);
 
-		for (uint32_t rot_comp = 0; rot_comp < last_rot_comp; rot_comp++)
+		for (uint32_t rot_comp = first_rot_comp; rot_comp < last_rot_comp; rot_comp++)
 		{
 			color_quad_u8 block_rgb[16];
 			color_quad_u8 block_a[16];
@@ -2179,7 +2196,7 @@ namespace basisu
 	}
 
 	// 13. DualPlane: 1, WeightRange: 0 (2), Subsets: 1, CEM: 12 (RGBA Direct      ), EndpointRange: 20 (256)        MODE5
-	static void astc_mode13(const color_rgba block[4][4], uastc_encode_results* pResults, uint32_t& total_results, bc7enc_compress_block_params& comp_params)
+	static void astc_mode13(const color_rgba block[4][4], uastc_encode_results* pResults, uint32_t& total_results, bc7enc_compress_block_params& comp_params, bool is_la)
 	{
 		bc7enc_compress_block_params local_comp_params(comp_params);
 		local_comp_params.m_perceptual = false;
@@ -2188,7 +2205,10 @@ namespace basisu
 		local_comp_params.m_weights[2] = 1;
 		local_comp_params.m_weights[3] = 1;
 
-		for (uint32_t rot_comp = 0; rot_comp < 4; rot_comp++)
+		const uint32_t first_rot_comp = is_la ? 3 : 0;
+		assert(first_rot_comp < 4);
+
+		for (uint32_t rot_comp = first_rot_comp; rot_comp < 4; rot_comp++)
 		{
 			const uint32_t weight_range = 0;
 			const uint32_t endpoint_range = 20;
@@ -2527,7 +2547,9 @@ namespace basisu
 			}
 		}
 
-		total_la_err = total_err_r + total_err_a;
+		// Average R/G/B error with ceiling (+2)/3 so total_la_err == 0 iff all 4 channels are exact,
+		// while staying identically equal to total_err_r + total_err_a whenever R == G == B (matching LA modes 15/16/17).
+		total_la_err = ((total_err_r + total_err_g + total_err_b + 2) / 3) + total_err_a;
 		total_rgb_err = total_err_r + total_err_g + total_err_b;
 		total_rgba_err = total_rgb_err + total_err_a;
 	}
@@ -2547,9 +2569,9 @@ namespace basisu
 			return;
 
 		color_rgba tblock_bc1[4][4];
-		dxt1_block tbc1_block[8];
-		basist::encode_bc1(tbc1_block, (const uint8_t*)&decoded_uastc_block[0][0], 0);
-		unpack_block(texture_format::cBC1, tbc1_block, &tblock_bc1[0][0], false);
+		dxt1_block tbc1_block;
+		basist::encode_bc1(&tbc1_block, (const uint8_t*)&decoded_uastc_block[0][0], 0);
+		unpack_block(texture_format::cBC1, &tbc1_block, &tblock_bc1[0][0], false);
 
 		color_rgba tblock_hint0_bc1[4][4];
 		color_rgba tblock_hint1_bc1[4][4];
@@ -2619,12 +2641,44 @@ namespace basisu
 
 		const float err_thresh0 = 1.075f;
 		const float err_thresh1 = 1.075f;
-		
-		if ((g_uastc_mode_has_bc1_hint0[best_mode]) && (t_err_hint0 <= t_err * err_thresh0))
-			bc1_hint0 = true;
 
-		if ((g_uastc_mode_has_bc1_hint1[best_mode]) && (t_err_hint1 <= t_err * err_thresh1))
-			bc1_hint1 = true;
+		const bool want_hint0 = (g_uastc_mode_has_bc1_hint0[best_mode]) && (t_err_hint0 <= t_err * err_thresh0);
+		const bool want_hint1 = (g_uastc_mode_has_bc1_hint1[best_mode]) && (t_err_hint1 <= t_err * err_thresh1);
+
+		if (want_hint0 || want_hint1)
+		{
+			color_rgba tblock_bc1_legacy[4][4];
+			dxt1_block tbc1_block_legacy;
+			uastc_legacy_bc1::encode_bc1(&tbc1_block_legacy, (const uint8_t*)&decoded_uastc_block[0][0], 0);
+			unpack_block(texture_format::cBC1, &tbc1_block_legacy, &tblock_bc1_legacy[0][0], false);
+
+			uint64_t total_t_err_legacy = 0;
+			for (uint32_t y = 0; y < 4; y++)
+				for (uint32_t x = 0; x < 4; x++)
+					total_t_err_legacy += color_distance(perceptual, block[y][x], tblock_bc1_legacy[y][x], false);
+
+			const float t_err_legacy = sqrtf((float)total_t_err_legacy);
+
+			if (want_hint0 && (t_err_hint0 <= t_err_legacy * err_thresh0))
+				bc1_hint0 = true;
+
+			if (want_hint1)
+			{
+				color_rgba tblock_hint1_bc1_legacy[4][4];
+				uastc_legacy_bc1::transcode_uastc_to_bc1_hint1(ublock, (const color32 (*)[4])decoded_uastc_block, &b, false);
+				unpack_block(texture_format::cBC1, &b, &tblock_hint1_bc1_legacy[0][0], false);
+
+				uint64_t total_hint1_err_legacy = 0;
+				for (uint32_t y = 0; y < 4; y++)
+					for (uint32_t x = 0; x < 4; x++)
+						total_hint1_err_legacy += color_distance(perceptual, block[y][x], tblock_hint1_bc1_legacy[y][x], false);
+
+				const float t_err_hint1_legacy = sqrtf((float)total_hint1_err_legacy);
+
+				if (t_err_hint1_legacy <= t_err_legacy * err_thresh1)
+					bc1_hint1 = true;
+			}
+		}
 	}
 
 	struct ycbcr
@@ -3176,9 +3230,14 @@ namespace basisu
 			return;
 		}
 		
-		int level = flags & 7;
+		int level = static_cast<int>(flags & cPackUASTCLevelMask);
+#if 0
 		const bool favor_uastc_error = (flags & cPackUASTCFavorUASTCError) != 0;
 		const bool favor_bc7_error = !favor_uastc_error && ((flags & cPackUASTCFavorBC7Error) != 0);
+#else
+		const bool favor_uastc_error = false;
+		const bool favor_bc7_error = false;
+#endif
 		//const bool etc1_perceptual = true;
 		
 		// TODO: This uses 64KB of stack space!
@@ -3295,7 +3354,7 @@ namespace basisu
 				astc_mode9_or_16(16, block, results, total_results, comp_params, estimate_partition ? 4 : 0);
 
 			if (mode_mask & (1U << 17))
-				astc_mode11_or_17(17, block, results, total_results, comp_params);
+				astc_mode11_or_17(17, block, results, total_results, comp_params, is_la);
 		}
 
 		if (!has_alpha)
@@ -3318,7 +3377,8 @@ namespace basisu
 			if (mode_mask & (1U << 5))
 				astc_mode5(block, results, total_results, comp_params);
 
-			if (mode_mask & (1U << 6))
+			// Mode 6 puts one RGB channel on plane 1 (BC7 Mode 5 8-bit slot), which tints opaque grayscale blocks.
+			if ((mode_mask & (1U << 6)) && !is_la)
 				astc_mode6(block, results, total_results, comp_params);
 
 			if (mode_mask & (1U << 7))
@@ -3337,13 +3397,13 @@ namespace basisu
 				astc_mode10(block, results, total_results, comp_params);
 
 			if (mode_mask & (1U << 11))
-				astc_mode11_or_17(11, block, results, total_results, comp_params);
+				astc_mode11_or_17(11, block, results, total_results, comp_params, is_la);
 
 			if (mode_mask & (1U << 12))
 				astc_mode12(block, results, total_results, comp_params);
 
 			if (mode_mask & (1U << 13))
-				astc_mode13(block, results, total_results, comp_params);
+				astc_mode13(block, results, total_results, comp_params, is_la);
 
 			if (mode_mask & (1U << 14))
 				astc_mode14(block, results, total_results, comp_params);
@@ -3373,14 +3433,11 @@ namespace basisu
 			{
 				if (!g_uastc_mode_is_la[r.m_uastc_mode])
 				{
-					color_rgba unpacked_block[16];
-					unpack_uastc(r.m_uastc_mode, r.m_common_pattern, r.m_solid_color.get_color32(), r.m_astc, (basist::color32 *)unpacked_block, false);
+					color_rgba unpacked_block[4][4];
+					unpack_uastc(r.m_uastc_mode, r.m_common_pattern, r.m_solid_color.get_color32(), r.m_astc, (basist::color32 *)&unpacked_block[0][0], false);
 
-					uint64_t total_err = 0;
-					for (uint32_t j = 0; j < 16; j++)
-						total_err += color_distance_la(unpacked_block[j], ((const color_rgba*)block)[j]);
-
-					r.m_astc_err = total_err;
+					uint64_t dummy_rgb_err = 0, dummy_rgba_err = 0;
+					compute_block_error(block, unpacked_block, dummy_rgb_err, dummy_rgba_err, r.m_astc_err);
 				}
 			}
 		}
@@ -3667,7 +3724,7 @@ namespace basisu
 		bool bc1_hints = true;
 		uint32_t eac_a8_mul_search_rad = 3;
 		uint32_t eac_a8_table_mask = UINT32_MAX;
-		const uint32_t level = flags & cPackUASTCLevelMask;
+		const int level = clampi(static_cast<int>(flags & cPackUASTCLevelMask), cPackUASTCLevelFastest, cPackUASTCLevelVerySlow);
 		switch (level)
 		{
 		case cPackUASTCLevelFastest:
@@ -3889,7 +3946,7 @@ namespace basisu
 
 			// Divide by 16*4 to compute RMS error
 			const float cur_ms_err = (float)cur_err * (1.0f / 64.0f);
-			const float cur_rms_err = sqrt(cur_ms_err);
+			const float cur_rms_err = sqrtf(cur_ms_err);
 
 			const uint32_t first_sel_bit = g_uastc_mode_selector_bits[block_mode][0];
 			const uint32_t total_sel_bits = g_uastc_mode_selector_bits[block_mode][1];
@@ -4107,9 +4164,12 @@ namespace basisu
 	// One nice advantage of the method used here is that it works for any input, no matter which or how many modes it uses.
 	bool uastc_rdo(uint32_t num_blocks, basist::uastc_block* pBlocks, const color_rgba* pBlock_pixels, const uastc_rdo_params& params, uint32_t flags, job_pool* pJob_pool, uint32_t total_jobs)
 	{
-		assert(params.m_max_allowed_rms_increase_ratio > 1.0f);
+		assert(params.m_max_allowed_rms_increase_ratio >= 1.0f);
 		assert(params.m_lz_dict_size > 0);
 		assert(params.m_lambda > 0.0f);
+		// Debug-only: the smooth-block scale divides by this; 0 gives 0/0 = NaN on solid blocks, which silently skips their RDO.
+		// basis_compressor clamps it to [.01, 65536]; only a direct uastc_rdo() caller could pass 0.
+		BASISU_ASSERT(params.m_max_smooth_block_std_dev > 0.0f);
 
 		uint32_t total_skipped = 0, total_modified = 0, total_refined = 0, total_smooth = 0;
 
@@ -4119,9 +4179,32 @@ namespace basisu
 
 		bool status = false;
 
-		if ((!pJob_pool) || (total_jobs <= 1) || (blocks_per_job <= 8))
+		if ((total_jobs <= 1) || (blocks_per_job <= 8))
 		{
 			status = uastc_rdo_blocks(0, num_blocks, pBlocks, pBlock_pixels, params, flags, total_skipped, total_refined, total_modified, total_smooth);
+		}
+		else if ((!pJob_pool) || (pJob_pool->get_total_threads() <= 1))
+		{
+			// Execute the exact same fixed-chunk boundaries serially so single-threaded / 1T / WASI /
+			// basis_parallel_compress runs match multi-threaded runs bit-for-bit.
+			bool all_succeeded = true;
+
+			for (uint32_t block_index_iter = 0; block_index_iter < num_blocks; block_index_iter += blocks_per_job)
+			{
+				const uint32_t first_index = block_index_iter;
+				const uint32_t last_index = minimum<uint32_t>(num_blocks, block_index_iter + blocks_per_job);
+
+				uint32_t job_skipped = 0, job_modified = 0, job_refined = 0, job_smooth = 0;
+				const bool chunk_status = uastc_rdo_blocks(first_index, last_index, pBlocks, pBlock_pixels, params, flags, job_skipped, job_refined, job_modified, job_smooth);
+
+				all_succeeded = all_succeeded && chunk_status;
+				total_skipped += job_skipped;
+				total_modified += job_modified;
+				total_refined += job_refined;
+				total_smooth += job_smooth;
+			}
+
+			status = all_succeeded;
 		}
 		else
 		{

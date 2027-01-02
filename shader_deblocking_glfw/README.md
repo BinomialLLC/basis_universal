@@ -2,7 +2,9 @@
 
 *Block boundaries are predictable.*
 
-A WebGL port of this sample is [here](https://github.com/BinomialLLC/basis_universal/tree/master/webgl/shader_deblocking), and is [live here](https://binomial.biz/shader_deblocking/).
+A WebGL port of this sample is [here](../webgl/shader_deblocking), and is [live here](https://binomial.biz/shader_deblocking/).
+
+> **Anisotropic filtering:** For a complete demonstration of GPU shader deblocking combined with **anisotropic filtering** (exact 2×2 Jacobian singular-value LOD + `textureGrad()`), see the WebGL2 Texture Viewer sample in [`webgl/texture_test/`](../webgl/texture_test/README.md) ([`renderer.js`](../webgl/texture_test/renderer.js) · [live demo](https://binomial.biz/texture_test/)).
 
 This is a native C++ port (using GLFW + OpenGL) of the Python+GLSL shader deblocking
 sample. It demonstrates how to use a simple pixel shader to greatly reduce ASTC
@@ -120,16 +122,22 @@ compiled from the repo sources.
 ### Windows (MSVC, with Visual Studio project files)
 
 ```
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_TOOLCHAIN_FILE=<vcpkg>\scripts\buildsystems\vcpkg.cmake
+cmake -S . -B build -A x64 -DCMAKE_TOOLCHAIN_FILE=<vcpkg>\scripts\buildsystems\vcpkg.cmake
 cmake --build build --config Debug
 ```
 
-Then open `build\shader_deblocking_glfw.sln` in Visual Studio, set `deblock` as the
-startup project, and build/run (F5). The debugger working directory is set to `bin\`
-automatically (via `VS_DEBUGGER_WORKING_DIRECTORY` in `CMakeLists.txt`). The `bin\`
+With no `-G`, CMake uses the newest Visual Studio installed (e.g. VS 2026). To pick a
+specific one (optional), add e.g. `-G "Visual Studio 17 2022"` to the first command, or
+set CMake's `CMAKE_GENERATOR` environment variable first
+(`set CMAKE_GENERATOR=Visual Studio 17 2022`). A build directory keeps the generator it
+was first configured with, so use a fresh one to switch Visual Studio.
+
+Then open `build\shader_deblocking_glfw.slnx` (`.sln` with VS 2022) in Visual Studio, set
+`deblock` as the startup project, and build/run (F5). The debugger working directory is
+set to `bin\` automatically (via `VS_DEBUGGER_WORKING_DIRECTORY` in `CMakeLists.txt`). The `bin\`
 directory is the program's runtime home: it holds the one and only `shader.glsl` plus
 the test `.ktx2` files. Set the command argument to one of the `.ktx2` files, e.g.
-`kodim26_12x12.ktx2`.
+`frymire_12x12.ktx2`.
 
 ### Linux
 
@@ -196,13 +204,16 @@ and the test `.ktx2` files, so it can be run in place. The shader is loaded from
 ```
 # Linux / macOS
 cd bin
-./deblock kodim26_12x12.ktx2
-./deblock kodim26_12x12.ktx2 --etc2     # prefer ETC2 if available
+./deblock frymire_12x12.ktx2
+./deblock frymire_12x12.ktx2 --etc2     # prefer ETC2 if available
 
 # Windows
 cd bin
-deblock.exe kodim26_12x12.ktx2
+deblock.exe frymire_12x12.ktx2      # deblockD.exe after the Debug build above
 ```
+
+A Debug build is named `deblockD` (`deblockD.exe` on Windows) and prints
+`DEBUG build (assertions enabled)` first; Release keeps `deblock`.
 
 (In Visual Studio just press F5 — the debugger working directory is already set to
 `bin/`, and the exe is built there.)
@@ -212,7 +223,7 @@ Expected console output (on a typical desktop GPU):
 ```
 OpenGL: 3.3.0 ...
 GPU compressed format support:  ASTC=0  BC7=1  ETC2=1
-Loading KTX2: kodim26_12x12.ktx2
+Loading KTX2: frymire_12x12.ktx2
   Source     : 1118x1105  levels=11  fmt=XUASTC LDR 12x12
   GPU format : BC7  GL_COMPRESSED_RGBA_BPTC_UNORM (0x8E8C)  block=4x4
   Deblock    : ON  filter block=12x12

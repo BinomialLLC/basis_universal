@@ -1,4 +1,7 @@
 build/
+webgl/basisu_image/build_debug/
+webgl/live/
+shader_deblocking_glfw/bin/deblock
 
 # VS project and working files
 *.vcxproj.user
@@ -9,3 +12,7 @@ x64/
 
 # Mac finder
 .DS_Store
+
+# Python bytecode
+__pycache__/
+*.py[cod]

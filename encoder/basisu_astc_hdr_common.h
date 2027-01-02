@@ -277,6 +277,8 @@ namespace basisu
 		cNoOpt,
 		cOrdinaryLeastSquares,
 		cWeightedLeastSquares,
+		// TODO: FT-HDR-MODE11-DEAD-CODE-1 [unused opt mode]: nothing selects cWeightedLeastSquaresHeavy (the 4x4 encoder always uses cOrdinaryLeastSquares,
+		// the 6x6 encoder cOrdinaryLeastSquares or cWeightedLeastSquares), so it and the *_EMPHASIS_WEIGHT_HEAVY constants are dead code. Remove later.
 		cWeightedLeastSquaresHeavy,
 		cWeightedAverage
 	};

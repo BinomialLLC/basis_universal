@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <RollForward>Major</RollForward>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <RootNamespace>BasisUniversal.Tests</RootNamespace>
+    <!-- Allow test-only NuGet packages; keep library projects strictly zero-dependency -->
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.11.1" />
+    <PackageReference Include="xunit" Version="2.9.2" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\BasisUniversal.AstcHelpers\BasisUniversal.AstcHelpers.csproj" />
+    <ProjectReference Include="..\..\src\BasisUniversal.Bc7f\BasisUniversal.Bc7f.csproj" />
+    <ProjectReference Include="..\..\src\BasisUniversal.Bc7fAstc\BasisUniversal.Bc7fAstc.csproj" />
+    <ProjectReference Include="..\..\src\BasisUniversal.RtEncode\BasisUniversal.RtEncode.csproj" />
+    <ProjectReference Include="..\..\src\BasisUniversal.XuastcDec\BasisUniversal.XuastcDec.csproj" />
+    <ProjectReference Include="..\..\src\BasisUniversal.XuastcDec.ZstdSharp\BasisUniversal.XuastcDec.ZstdSharp.csproj" />
+    <ProjectReference Include="..\..\src\BasisUniversal.TexFiles\BasisUniversal.TexFiles.csproj" />
+    <ProjectReference Include="..\..\cli\RtPackCli\RtPackCli.csproj" />
+    <ProjectReference Include="..\..\cli\XuastcDecCli\XuastcDecCli.csproj" />
+  </ItemGroup>
+</Project>

@@ -17,6 +17,14 @@
 // This code originally supported full ETC1 and ETC1S, so there's some legacy stuff to be cleaned up in here.
 // Add endpoint tiling support (where we force adjacent blocks to use the same endpoints during quantization), for a ~10% or more increase in bitrate at same SSIM. The backend already supports this.
 //
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#elif defined(_MSC_VER)
+#pragma fp_contract(off)
+#elif defined(__GNUC__)
+#pragma GCC optimize("fp-contract=off")
+#endif
+
 #include "../transcoder/basisu.h"
 #include "basisu_frontend.h"
 #include "basisu_opencl.h"
@@ -32,7 +40,9 @@
 
 namespace basisu
 {
-	const uint32_t cMaxCodebookCreationThreads = 8;
+	// Fixed algorithmic top-level partition count for large hierarchical codebooks (>= 262,144 unique vectors).
+	// Decoupled from hardware/job-pool thread counts so ETC1S output is bit-identical across 1T..NT and all CPUs.
+	const uint32_t cHierarchicalCodebookPartitions = 8;
 
 	const uint32_t BASISU_MAX_ENDPOINT_REFINEMENT_STEPS = 3;
 	//const uint32_t BASISU_MAX_SELECTOR_REFINEMENT_STEPS = 3;
@@ -51,7 +61,7 @@ namespace basisu
 	bool basisu_frontend::init(const params &p)
 	{
 		debug_printf("basisu_frontend::init: Multithreaded: %u, Job pool total threads: %u, NumEndpointClusters: %u, NumSelectorClusters: %u, Perceptual: %u, CompressionLevel: %u\n",
-			p.m_multithreaded, p.m_pJob_pool ? p.m_pJob_pool->get_total_threads() : 0,
+			p.m_multithreaded, p.m_pJob_pool ? (uint32_t)p.m_pJob_pool->get_total_threads() : 0,
 			p.m_max_endpoint_clusters, p.m_max_selector_clusters, p.m_perceptual, p.m_compression_level);
 				
 		if ((p.m_max_endpoint_clusters < 1) || (p.m_max_endpoint_clusters > cMaxEndpointClusters))
@@ -756,7 +766,7 @@ namespace basisu
 				use_cpu = false;
 			else
 			{
-				error_printf("basisu_frontend::init_etc1_images: opencl_encode_etc1s_blocks() failed! Using CPU.\n");
+				warning_printf("basisu_frontend::init_etc1_images: opencl_encode_etc1s_blocks() failed! Using CPU.\n");
 				m_params.m_pOpenCL_context = nullptr;
 				m_opencl_failed = true;
 			}
@@ -870,17 +880,14 @@ namespace basisu
 		debug_printf("Begin endpoint quantization\n");
 
 		const uint32_t parent_codebook_size = (m_params.m_max_endpoint_clusters >= 256) ? BASISU_ENDPOINT_PARENT_CODEBOOK_SIZE : 0;
-		uint32_t max_threads = 0;
-		max_threads = m_params.m_multithreaded ? minimum<int>(get_num_hardware_threads(), cMaxCodebookCreationThreads) : 0;
-		if (m_params.m_pJob_pool)
-			max_threads = minimum<int>((int)m_params.m_pJob_pool->get_total_threads(), max_threads);
+		job_pool *pJob_pool = m_params.m_multithreaded ? m_params.m_pJob_pool : nullptr;
 
-		debug_printf("max_threads: %u\n", max_threads);
+		debug_printf("codebook_partitions: %u, job_pool_threads: %u\n", cHierarchicalCodebookPartitions, pJob_pool ? (uint32_t)pJob_pool->get_total_threads() : 1u);
 		bool status = generate_hierarchical_codebook_threaded(m_endpoint_clusterizer,
 			m_params.m_max_endpoint_clusters, m_use_hierarchical_endpoint_codebooks ? parent_codebook_size : 0,
 			m_endpoint_clusters,
 			m_endpoint_parent_clusters,
-			max_threads, m_params.m_pJob_pool, true);
+			cHierarchicalCodebookPartitions, pJob_pool, true);
 		BASISU_FRONTEND_VERIFY(status);
 
 		if (m_use_hierarchical_endpoint_codebooks)
@@ -1197,6 +1204,8 @@ namespace basisu
 	{
 		inline std::size_t operator()(const color_rgba& k) const
 		{
+			// Strict-aliasing issue: color_rgba has only uint8_t members, so reading it through a uint32_t* is UB.
+			// If this hasher is ever used again, load v with memcpy. (Currently unused: its only use is the commented-out typedef below.)
 			uint32_t v = *(const uint32_t*)&k;
 			
 			//return bitmix32(v);
@@ -1421,7 +1430,7 @@ namespace basisu
 
 			debug_printf("Total hash time: %3.3f secs\n", hash_tm.get_elapsed_secs());
 
-			debug_printf("Total unique colors: %llu\n", input_pixels.size());
+			debug_printf("Total unique colors: %llu\n", (unsigned long long)input_pixels.size());
 
 			uint_vec sorted_cluster_indices_new_to_old(total_clusters);
 			indirect_sort(total_clusters, sorted_cluster_indices_new_to_old.data(), cluster_sizes.data());
@@ -1472,7 +1481,7 @@ namespace basisu
 			}
 			else
 			{
-				error_printf("basisu_frontend::generate_endpoint_codebook: opencl_encode_etc1s_pixel_clusters() failed! Using CPU.\n");
+				warning_printf("basisu_frontend::generate_endpoint_codebook: opencl_encode_etc1s_pixel_clusters() failed! Using CPU.\n");
 				m_params.m_pOpenCL_context = nullptr;
 				m_opencl_failed = true;
 			}
@@ -1763,7 +1772,7 @@ namespace basisu
 			}
 			else
 			{
-				error_printf("basisu_frontend::refine_endpoint_clusterization: opencl_refine_endpoint_clusterization() failed! Using CPU.\n");
+				warning_printf("basisu_frontend::refine_endpoint_clusterization: opencl_refine_endpoint_clusterization() failed! Using CPU.\n");
 				m_params.m_pOpenCL_context = nullptr;
 				m_opencl_failed = true;
 			}
@@ -1836,7 +1845,9 @@ namespace basisu
 #else
 							if (m_params.m_perceptual)
 							{
-								if (!g_cpu_supports_sse41)
+#if BASISU_SUPPORT_SSE
+								if (!(g_use_simd_if_available && g_cpu_supports_sse41))
+#endif
 								{
 									for (uint32_t p = 0; p < num_subblock_pixels; p++)
 									{
@@ -1855,16 +1866,18 @@ namespace basisu
 											break;
 									} // p
 								}
+#if BASISU_SUPPORT_SSE
 								else
 								{
-#if BASISU_SUPPORT_SSE
 									find_lowest_error_perceptual_rgb_4_N_sse41((int64_t*)&total_err, subblock_colors, pSubblock_pixels, num_subblock_pixels, best_cluster_err);
-#endif
 								}
+#endif
 							}
 							else
 							{
-								if (!g_cpu_supports_sse41)
+#if BASISU_SUPPORT_SSE
+								if (!(g_use_simd_if_available && g_cpu_supports_sse41))
+#endif
 								{
 									for (uint32_t p = 0; p < num_subblock_pixels; p++)
 									{
@@ -1883,12 +1896,12 @@ namespace basisu
 											break;
 									} // p
 								}
+#if BASISU_SUPPORT_SSE
 								else
 								{
-#if BASISU_SUPPORT_SSE
 									find_lowest_error_linear_rgb_4_N_sse41((int64_t*)&total_err, subblock_colors, pSubblock_pixels, num_subblock_pixels, best_cluster_err);
-#endif
 								}
+#endif
 							}
 #endif
 
@@ -2039,7 +2052,7 @@ namespace basisu
 				m_params.m_perceptual);
 			if (!status)
 			{
-				error_printf("basisu_frontend::create_initial_packed_texture: opencl_determine_selectors() failed! Using CPU.\n");
+				warning_printf("basisu_frontend::create_initial_packed_texture: opencl_determine_selectors() failed! Using CPU.\n");
 				m_params.m_pOpenCL_context = nullptr;
 				m_opencl_failed = true;
 			}
@@ -2192,16 +2205,13 @@ namespace basisu
 		const uint32_t parent_codebook_size = (m_params.m_max_selector_clusters >= 256) ? selector_parent_codebook_size : 0;
 		debug_printf("Using selector parent codebook size %u\n", parent_codebook_size);
 
-		uint32_t max_threads = 0;
-		max_threads = m_params.m_multithreaded ? minimum<int>(get_num_hardware_threads(), cMaxCodebookCreationThreads) : 0;
-		if (m_params.m_pJob_pool)
-			max_threads = minimum<int>((int)m_params.m_pJob_pool->get_total_threads(), max_threads);
+		job_pool *pJob_pool = m_params.m_multithreaded ? m_params.m_pJob_pool : nullptr;
 
 		bool status = generate_hierarchical_codebook_threaded(selector_clusterizer,
 			m_params.m_max_selector_clusters, m_use_hierarchical_selector_codebooks ? parent_codebook_size : 0,
 			m_selector_cluster_block_indices,
 			m_selector_parent_cluster_block_indices,
-			max_threads, m_params.m_pJob_pool, false);
+			cHierarchicalCodebookPartitions, pJob_pool, false);
 		BASISU_FRONTEND_VERIFY(status);
 
 		if (m_use_hierarchical_selector_codebooks)
@@ -2500,7 +2510,7 @@ namespace basisu
 			
 			if (!status)
 			{
-				error_printf("basisu_frontend::find_optimal_selector_clusters_for_each_block: opencl_find_optimal_selector_clusters_for_each_block() failed! Using CPU.\n");
+				warning_printf("basisu_frontend::find_optimal_selector_clusters_for_each_block: opencl_find_optimal_selector_clusters_for_each_block() failed! Using CPU.\n");
 				m_params.m_pOpenCL_context = nullptr;
 				m_opencl_failed = true;
 			}
@@ -2777,6 +2787,7 @@ namespace basisu
 			etc1_optimizer::results cluster_optimizer_results[2];
 			bool results_valid[2] = { false, false };
 
+			// Redundant with etc1_optimizer::results default member initializers, kept conservatively to also zero padding bytes.
 			clear_obj(cluster_optimizer_results);
 
 			basisu::vector<uint8_t> cluster_selectors[2];
@@ -3199,7 +3210,7 @@ namespace basisu
 				m_encoded_blocks[block_index].set_inten_tables_etc1s(get_endpoint_cluster_inten_table(endpoint_cluster_index, false));
 			}
 
-			debug_printf("Final (post-RDO) endpoint clusters: %u\n", m_endpoint_clusters.size());
+			debug_printf("Final (post-RDO) endpoint clusters: %u\n", (uint32_t)m_endpoint_clusters.size());
 		}
 						
 		//debug_printf("validate_output: %u\n", validate_output());

@@ -22,8 +22,9 @@ namespace basisu
 {
 	float gauss(int x, int y, float sigma_sqr)
 	{
-		float pow = expf(-((x * x + y * y) / (2.0f * sigma_sqr)));
-		float g = (1.0f / (sqrtf((float)(2.0f * M_PI * sigma_sqr)))) * pow;
+		// Evaluate exp() in double and narrow to float so kernel weights are identically rounded across all libms.
+		const float pow = det_narrow_f32(std::exp(-static_cast<double>(x * x + y * y) / (2.0 * static_cast<double>(sigma_sqr))));
+		const float g = (1.0f / (sqrtf((float)(2.0f * M_PI * sigma_sqr)))) * pow;
 		return g;
 	}
 
@@ -151,7 +152,7 @@ namespace basisu
 				if ((power[0] == 2.0f) && (power[1] == 2.0f) && (power[2] == 2.0f) && (power[3] == 2.0f))
 					dst(x, y).set(p[0] * p[0], p[1] * p[1], p[2] * p[2], p[3] * p[3]);
 				else
-					dst(x, y).set(powf(p[0], power[0]), powf(p[1], power[1]), powf(p[2], power[2]), powf(p[3], power[3]));
+					dst(x, y).set(det_powf(p[0], power[0]), det_powf(p[1], power[1]), det_powf(p[2], power[2]), det_powf(p[3], power[3]));
 			}
 		}
 	}

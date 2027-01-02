@@ -66,22 +66,43 @@
 #define MINIZ_X86_OR_X64_CPU 1
 #endif
 
-#if (__BYTE_ORDER__==__ORDER_LITTLE_ENDIAN__) || MINIZ_X86_OR_X64_CPU
-// Set MINIZ_LITTLE_ENDIAN to 1 if the processor is little endian.
-#define MINIZ_LITTLE_ENDIAN 1
+// basisu: little-endian 64-bit ARM (MSVC _M_ARM64, gcc/clang __aarch64__, Apple __arm64__; not big-endian __AARCH64EB__). ARMv8 handles unaligned
+// integer loads/stores on normal memory, so we take the same unaligned paths as x86/x64 below. That makes miniz's deflate output (PNG, zlib)
+// byte-identical to x64 (otherwise level 1 falls back from tdefl_compress_fast to tdefl_compress_normal), and faster. ARM64EC defines _M_X64,
+// so it is already covered above. 32-bit ARM is unchanged. All unaligned loads/stores use byte-addressed memcpy() helpers.
+#if (defined(_M_ARM64) || defined(__aarch64__) || defined(__arm64__)) && !defined(__AARCH64EB__)
+#define MINIZ_ARM64_LE_CPU 1
 #endif
 
-#if MINIZ_X86_OR_X64_CPU
-// Set MINIZ_USE_UNALIGNED_LOADS_AND_STORES to 1 on CPU's that permit efficient integer loads and stores from unaligned addresses.
-#define MINIZ_USE_UNALIGNED_LOADS_AND_STORES 1
+#ifndef MINIZ_LITTLE_ENDIAN
+	#if defined(BASISD_IS_BIG_ENDIAN) && BASISD_IS_BIG_ENDIAN
+		// Explicit big-endian override.
+		#define MINIZ_LITTLE_ENDIAN 0
+	#elif defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+		// Compiler reports big-endian.
+		#define MINIZ_LITTLE_ENDIAN 0
+	#elif defined(__BIG_ENDIAN__)
+		// Compiler reports big-endian.
+		#define MINIZ_LITTLE_ENDIAN 0
+	#elif (defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)) || \
+	      defined(__LITTLE_ENDIAN__) || defined(_WIN32) || \
+	      (defined(MINIZ_X86_OR_X64_CPU) && MINIZ_X86_OR_X64_CPU) || \
+	      (defined(MINIZ_ARM64_LE_CPU) && MINIZ_ARM64_LE_CPU)
+		// Set MINIZ_LITTLE_ENDIAN to 1 if the processor is little endian.
+		#define MINIZ_LITTLE_ENDIAN 1
+	#else
+		#define MINIZ_LITTLE_ENDIAN 0
+	#endif
 #endif
 
-// Using unaligned loads and stores causes errors when using UBSan. Jam it off.
-#if defined(__has_feature)
-#if __has_feature(undefined_behavior_sanitizer)
-#undef MINIZ_USE_UNALIGNED_LOADS_AND_STORES
-#define MINIZ_USE_UNALIGNED_LOADS_AND_STORES 0
-#endif
+#ifndef MINIZ_USE_UNALIGNED_LOADS_AND_STORES
+	#if (defined(MINIZ_X86_OR_X64_CPU) && MINIZ_X86_OR_X64_CPU) || (defined(MINIZ_ARM64_LE_CPU) && MINIZ_ARM64_LE_CPU)
+		// Set MINIZ_USE_UNALIGNED_LOADS_AND_STORES to 1 on CPU's that permit efficient integer loads and stores from unaligned addresses.
+		// All unaligned reads/writes below use byte-addressed memcpy() helpers so GCC, Clang, and MSVC compile the exact same UB-free code path under strict -fsanitize=alignment.
+		#define MINIZ_USE_UNALIGNED_LOADS_AND_STORES 1
+	#else
+		#define MINIZ_USE_UNALIGNED_LOADS_AND_STORES 0
+	#endif
 #endif
 
 #if defined(_M_X64) || defined(_WIN64) || defined(__MINGW64__) || defined(_LP64) || defined(__LP64__) || defined(__ia64__) || defined(__x86_64__)
@@ -411,6 +432,9 @@ typedef enum
 
 // Main low-level decompressor coroutine function. This is the only function actually needed for decompression. All the other functions are just high-level helpers for improved usability.
 // This is a universal API, i.e. it can be used as a building block to build any desired higher level decompression API. In the limit case, it can be called once per every byte input or output.
+// Note on *pIn_buf_size: speculative bit-buffer lookahead bytes (num_bits >> 3, up to 7 bytes on 64-bit / 3 bytes on 32-bit for raw DEFLATE, or up to 3 bytes after the Adler-32 on 64-bit zlib)
+// are not rewound on TINFL_STATUS_DONE, so *pIn_buf_size can over-report bytes consumed into trailing bytes if extra data follows the stream (no OOB read or output error; relevant only if a
+// caller concatenates streams and uses *pIn_buf_size to locate the next stream).
 tinfl_status tinfl_decompress(tinfl_decompressor *r, const mz_uint8 *pIn_buf_next, size_t *pIn_buf_size, mz_uint8 *pOut_buf_start, mz_uint8 *pOut_buf_next, size_t *pOut_buf_size, const mz_uint32 decomp_flags);
 
 // Internal/private bits follow.
@@ -440,7 +464,7 @@ typedef struct
 
 struct tinfl_decompressor_tag
 {
-  mz_uint32 m_state, m_num_bits, m_zhdr0, m_zhdr1, m_z_adler32, m_final, m_type, m_check_adler32, m_dist, m_counter, m_num_extra, m_table_sizes[TINFL_MAX_HUFF_TABLES];
+  mz_uint32 m_state, m_num_bits, m_zhdr0, m_zhdr1, m_z_adler32, m_final, m_type, m_check_adler32, m_dist, m_counter, m_num_extra, m_dict_written, m_table_sizes[TINFL_MAX_HUFF_TABLES];
   tinfl_bit_buf_t m_bit_buf;
   size_t m_dist_from_out_buf_start;
   tinfl_huff_table m_tables[TINFL_MAX_HUFF_TABLES];
@@ -628,20 +652,33 @@ typedef unsigned char mz_validate_uint64[sizeof(mz_uint64)==8 ? 1 : -1];
 #define MZ_MIN(a,b) (((a)<(b))?(a):(b))
 #define MZ_CLEAR_OBJ(obj) memset(&(obj), 0, sizeof(obj))
 
-#if MINIZ_USE_UNALIGNED_LOADS_AND_STORES && MINIZ_LITTLE_ENDIAN
-  #define MZ_READ_LE16(p) *((const mz_uint16 *)(p))
-  #define MZ_READ_LE32(p) *((const mz_uint32 *)(p))
-#else
-  #define MZ_READ_LE16(p) ((mz_uint32)(((const mz_uint8 *)(p))[0]) | ((mz_uint32)(((const mz_uint8 *)(p))[1]) << 8U))
-  #define MZ_READ_LE32(p) ((mz_uint32)(((const mz_uint8 *)(p))[0]) | ((mz_uint32)(((const mz_uint8 *)(p))[1]) << 8U) | ((mz_uint32)(((const mz_uint8 *)(p))[2]) << 16U) | ((mz_uint32)(((const mz_uint8 *)(p))[3]) << 24U))
-#endif
-
 #ifdef _MSC_VER
   #define MZ_FORCEINLINE __forceinline
 #elif defined(__GNUC__)
   #define MZ_FORCEINLINE inline __attribute__((__always_inline__))
 #else
   #define MZ_FORCEINLINE inline
+#endif
+
+// Byte-addressed memcpy helpers for UB-free unaligned loads/stores under strict -fsanitize=alignment across GCC, Clang, and MSVC.
+// Parameters take const void* / void* (never typed mz_uint16*/mz_uint32*/mz_uint64*) so Clang does not attach type alignment assumptions to memcpy args.
+#if MINIZ_USE_UNALIGNED_LOADS_AND_STORES
+static MZ_FORCEINLINE mz_uint16 mz_read_unaligned_u16(const void *p) { mz_uint16 v; memcpy(&v, p, sizeof(mz_uint16)); return v; } // memcpy avoids misaligned mz_uint16* load UB under -fsanitize=alignment
+#endif
+#if MINIZ_USE_UNALIGNED_LOADS_AND_STORES && MINIZ_LITTLE_ENDIAN
+static MZ_FORCEINLINE mz_uint32 mz_read_unaligned_u32(const void *p) { mz_uint32 v; memcpy(&v, p, sizeof(mz_uint32)); return v; } // memcpy avoids misaligned mz_uint32* load UB under -fsanitize=alignment
+static MZ_FORCEINLINE void mz_write_unaligned_u16(void *p, mz_uint16 v) { memcpy(p, &v, sizeof(mz_uint16)); } // memcpy avoids misaligned mz_uint16* store UB under -fsanitize=alignment
+#endif
+#if MINIZ_USE_UNALIGNED_LOADS_AND_STORES && MINIZ_LITTLE_ENDIAN && MINIZ_HAS_64BIT_REGISTERS
+static MZ_FORCEINLINE void mz_write_unaligned_u64(void *p, mz_uint64 v) { memcpy(p, &v, sizeof(mz_uint64)); } // memcpy avoids misaligned mz_uint64* store UB under -fsanitize=alignment
+#endif
+
+#if MINIZ_USE_UNALIGNED_LOADS_AND_STORES && MINIZ_LITTLE_ENDIAN
+  #define MZ_READ_LE16(p) mz_read_unaligned_u16(p) // UB-free unaligned LE16 load via memcpy
+  #define MZ_READ_LE32(p) mz_read_unaligned_u32(p) // UB-free unaligned LE32 load via memcpy
+#else
+  #define MZ_READ_LE16(p) ((mz_uint32)(((const mz_uint8 *)(p))[0]) | ((mz_uint32)(((const mz_uint8 *)(p))[1]) << 8U))
+  #define MZ_READ_LE32(p) ((mz_uint32)(((const mz_uint8 *)(p))[0]) | ((mz_uint32)(((const mz_uint8 *)(p))[1]) << 8U) | ((mz_uint32)(((const mz_uint8 *)(p))[2]) << 16U) | ((mz_uint32)(((const mz_uint8 *)(p))[3]) << 24U))
 #endif
 
 // ------------------- zlib-style API's
@@ -796,15 +833,17 @@ int mz_deflateEnd(mz_streamp pStream)
 mz_ulong mz_deflateBound(mz_streamp pStream, mz_ulong source_len)
 {
   (void)pStream;
-  // This is really over conservative. (And lame, but it's actually pretty tricky to compute a true upper bound given the way tdefl's blocking works.)
-  mz_uint64 a = 128ULL + (source_len * 110ULL) / 100ULL;
-  mz_uint64 b = 128ULL + (mz_uint64)source_len + ((source_len / (31 * 1024)) + 1ULL) * 5ULL;
-
-  mz_uint64 t = MZ_MAX(a, b);
-  if (((mz_ulong)t) != t)
-     t = (mz_ulong)(-1);
-
-  return (mz_ulong)t;
+  // basisu: worst case is forced static blocks (MZ_FIXED / TDEFL_FORCE_ALL_STATIC_BLOCKS) on incompressible data: literals 144-255 cost
+  // 9 bits (+12.5%), and a block larger than the 32KB dictionary can't fall back to a stored block. Every other symbol costs <= 9 bits per
+  // input byte (a length-3 match is at most 7+5+13 = 25 bits). Add 8 bytes per ~31KB block (3-bit header + 7-bit EOB + byte padding, or a
+  // 5-byte stored-block header) plus 128 bytes for the zlib header/Adler-32 and small inputs. A dynamic block that can't fall back is
+  // > 28KB and its optimal Huffman body is <= ~8.75 bits/byte, so its table (< 300 bytes) fits in the n/8 term. Assumes MZ_NO_FLUSH/MZ_FINISH only.
+  const mz_uint64 n = (mz_uint64)source_len;
+  const mz_uint64 overhead = 128ULL + (n >> 3) + ((n / (31 * 1024)) + 1ULL) * 8ULL;
+  const mz_uint64 max_ulong = (mz_uint64)(mz_ulong)(-1);
+  if (n > (max_ulong - overhead))
+    return (mz_ulong)(-1);
+  return (mz_ulong)(n + overhead);
 }
 
 int mz_compress2(unsigned char *pDest, mz_ulong *pDest_len, const unsigned char *pSource, mz_ulong source_len, int level)
@@ -1129,12 +1168,12 @@ tinfl_status tinfl_decompress(tinfl_decompressor *r, const mz_uint8 *pIn_buf_nex
   num_bits = r->m_num_bits; bit_buf = r->m_bit_buf; dist = r->m_dist; counter = r->m_counter; num_extra = r->m_num_extra; dist_from_out_buf_start = r->m_dist_from_out_buf_start;
   TINFL_CR_BEGIN
 
-  bit_buf = num_bits = dist = counter = num_extra = r->m_zhdr0 = r->m_zhdr1 = 0; r->m_z_adler32 = r->m_check_adler32 = 1;
+  bit_buf = num_bits = dist = counter = num_extra = r->m_zhdr0 = r->m_zhdr1 = r->m_dict_written = 0; r->m_z_adler32 = r->m_check_adler32 = 1;
   if (decomp_flags & TINFL_FLAG_PARSE_ZLIB_HEADER)
   {
     TINFL_GET_BYTE(1, r->m_zhdr0); TINFL_GET_BYTE(2, r->m_zhdr1);
-    counter = (((r->m_zhdr0 * 256 + r->m_zhdr1) % 31 != 0) || (r->m_zhdr1 & 32) || ((r->m_zhdr0 & 15) != 8));
-    if (!(decomp_flags & TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF)) counter |= (((1U << (8U + (r->m_zhdr0 >> 4))) > 32768U) || ((out_buf_size_mask + 1) < (size_t)(1ULL << (8U + (r->m_zhdr0 >> 4)))));
+    counter = (((r->m_zhdr0 * 256 + r->m_zhdr1) % 31 != 0) || (r->m_zhdr1 & 32) || ((r->m_zhdr0 & 15) != 8) || ((r->m_zhdr0 >> 4) > 7));
+    if ((!counter) && !(decomp_flags & TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF)) counter |= ((out_buf_size_mask + 1) < (size_t)(1ULL << (8U + (r->m_zhdr0 >> 4))));
     if (counter) { TINFL_CR_RETURN_FOREVER(36, TINFL_STATUS_FAILED); }
   }
 
@@ -1186,6 +1225,7 @@ tinfl_status tinfl_decompress(tinfl_decompressor *r, const mz_uint8 *pIn_buf_nex
       else
       {
         for (counter = 0; counter < 3; counter++) { TINFL_GET_BITS(11, r->m_table_sizes[counter], "\05\05\04"[counter]); r->m_table_sizes[counter] += s_min_table_sizes[counter]; }
+        if ((r->m_table_sizes[0] > 286) || (r->m_table_sizes[1] > 30)) { TINFL_CR_RETURN_FOREVER(62, TINFL_STATUS_FAILED); } // basisu: reject invalid deflate symbols (RFC 1951 3.2.5-3.2.7); previously HLIT 287/288 or HDIST 31/32 let a dynamic block define codes for the invalid symbols below
         MZ_CLEAR_OBJ(r->m_tables[2].m_code_size); for (counter = 0; counter < r->m_table_sizes[2]; counter++) { mz_uint s; TINFL_GET_BITS(14, s, 3); r->m_tables[2].m_code_size[s_length_dezigzag[counter]] = (mz_uint8)s; }
         r->m_table_sizes[2] = 19;
       }
@@ -1287,27 +1327,35 @@ tinfl_status tinfl_decompress(tinfl_decompressor *r, const mz_uint8 *pIn_buf_nex
           }
         }
         if ((counter &= 511) == 256) break;
+        if (counter > 285) { TINFL_CR_RETURN_FOREVER(60, TINFL_STATUS_FAILED); } // basisu: reject invalid deflate symbols (RFC 1951 3.2.5-3.2.7); previously symbols 286/287 mapped to length 0 -> 3-byte write past the output end
 
         num_extra = s_length_extra[counter - 257]; counter = s_length_base[counter - 257];
         if (num_extra) { mz_uint extra_bits; TINFL_GET_BITS(25, extra_bits, num_extra); counter += extra_bits; }
 
         TINFL_HUFF_DECODE(26, dist, &r->m_tables[1]);
+        if (dist > 29) { TINFL_CR_RETURN_FOREVER(61, TINFL_STATUS_FAILED); } // basisu: reject invalid deflate symbols (RFC 1951 3.2.5-3.2.7); previously distance codes 30/31 mapped to distance 0 -> copied stale output
         num_extra = s_dist_extra[dist]; dist = s_dist_base[dist];
         if (num_extra) { mz_uint extra_bits; TINFL_GET_BITS(27, extra_bits, num_extra); dist += extra_bits; }
 
         dist_from_out_buf_start = pOut_buf_cur - pOut_buf_start;
-        if ((dist > dist_from_out_buf_start) && (decomp_flags & TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF))
+        if ((decomp_flags & TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF)
+          ? (dist > dist_from_out_buf_start)
+          : ((dist > ((size_t)r->m_dict_written + (size_t)(pOut_buf_cur - pOut_buf_next))) || ((out_buf_size_mask != (size_t)-1) && (dist > (out_buf_size_mask + 1)))))
         {
           TINFL_CR_RETURN_FOREVER(37, TINFL_STATUS_FAILED);
         }
 
-        pSrc = pOut_buf_start + ((dist_from_out_buf_start - dist) & out_buf_size_mask);
+        pSrc = (pOut_buf_cur < pOut_buf_end) ? (pOut_buf_start + ((dist_from_out_buf_start - dist) & out_buf_size_mask)) : pOut_buf_cur;
 
-        if ((MZ_MAX(pOut_buf_cur, pSrc) + counter) > pOut_buf_end)
+        if ((pOut_buf_cur >= pOut_buf_end) || ((size_t)(pOut_buf_end - MZ_MAX(pOut_buf_cur, pSrc)) < counter))
         {
           while (counter--)
           {
-            while (pOut_buf_cur >= pOut_buf_end) { TINFL_CR_RETURN(53, TINFL_STATUS_HAS_MORE_OUTPUT); }
+            if (pOut_buf_cur >= pOut_buf_end)
+            {
+              do { TINFL_CR_RETURN(53, TINFL_STATUS_HAS_MORE_OUTPUT); } while (pOut_buf_cur >= pOut_buf_end);
+              if (!(decomp_flags & TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF) && (dist > (out_buf_size_mask + 1))) { TINFL_CR_RETURN_FOREVER(63, TINFL_STATUS_FAILED); }
+            }
             *pOut_buf_cur++ = pOut_buf_start[(dist_from_out_buf_start++ - dist) & out_buf_size_mask];
           }
           continue;
@@ -1318,8 +1366,12 @@ tinfl_status tinfl_decompress(tinfl_decompressor *r, const mz_uint8 *pIn_buf_nex
           const mz_uint8 *pSrc_end = pSrc + (counter & ~7);
           do
           {
-            ((mz_uint32 *)pOut_buf_cur)[0] = ((const mz_uint32 *)pSrc)[0];
-            ((mz_uint32 *)pOut_buf_cur)[1] = ((const mz_uint32 *)pSrc)[1];
+            // Staged memcpy via local mz_uint64 avoids misaligned mz_uint32* load/store UB under -fsanitize=alignment,
+            // handles wrapping ring-buffer overlap when dist is in [N-7, N] (e.g. dist 32761..32768 on a 32 KiB dict),
+            // and inlines to unaligned loads/stores (no memmove call) on both 32-bit and 64-bit GCC/Clang/MSVC.
+            mz_uint64 v;
+            memcpy(&v, pSrc, sizeof(v));
+            memcpy(pOut_buf_cur, &v, sizeof(v));
             pOut_buf_cur += 8;
           } while ((pSrc += 8) < pSrc_end);
           if ((counter &= 7) < 3)
@@ -1361,7 +1413,15 @@ tinfl_status tinfl_decompress(tinfl_decompressor *r, const mz_uint8 *pIn_buf_nex
 
 common_exit:
   r->m_num_bits = num_bits; r->m_bit_buf = bit_buf; r->m_dist = dist; r->m_counter = counter; r->m_num_extra = num_extra; r->m_dist_from_out_buf_start = dist_from_out_buf_start;
+  // Note: speculative bit-buffer lookahead bytes (num_bits >> 3, up to 7 bytes on 64-bit / 3 bytes on 32-bit for raw DEFLATE, or up to 3 bytes after the Adler-32
+  // on 64-bit zlib) are not rewound on TINFL_STATUS_DONE, so *pIn_buf_size can over-report bytes consumed into trailing bytes if extra data follows the stream
+  // (no OOB read or output error; relevant only if a caller concatenates streams and uses *pIn_buf_size to locate the next stream).
   *pIn_buf_size = pIn_buf_cur - pIn_buf_next; *pOut_buf_size = pOut_buf_cur - pOut_buf_next;
+  if (r->m_dict_written < TINFL_LZ_DICT_SIZE)
+  {
+    const size_t produced = *pOut_buf_size;
+    r->m_dict_written = (produced >= (size_t)(TINFL_LZ_DICT_SIZE - r->m_dict_written)) ? TINFL_LZ_DICT_SIZE : (r->m_dict_written + (mz_uint32)produced);
+  }
   //if ((decomp_flags & (TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_COMPUTE_ADLER32)) && (status >= 0))
   if ((decomp_flags & TINFL_FLAG_COMPUTE_ADLER32) && (status >= 0))
   {
@@ -1723,7 +1783,7 @@ static mz_bool tdefl_compress_lz_codes(tdefl_compressor *d)
     if (flags & 1)
     {
       mz_uint s0, s1, n0, n1, sym, num_extra_bits;
-      mz_uint match_len = pLZ_codes[0], match_dist = *(const mz_uint16 *)(pLZ_codes + 1); pLZ_codes += 3;
+      mz_uint match_len = pLZ_codes[0], match_dist = mz_read_unaligned_u16(pLZ_codes + 1); pLZ_codes += 3; // memcpy avoids misaligned mz_uint16* load UB under -fsanitize=alignment
 
       MZ_ASSERT(d->m_huff_code_sizes[0][s_tdefl_len_sym[match_len]]);
       TDEFL_PUT_BITS_FAST(d->m_huff_codes[0][s_tdefl_len_sym[match_len]], d->m_huff_code_sizes[0][s_tdefl_len_sym[match_len]]);
@@ -1767,7 +1827,7 @@ static mz_bool tdefl_compress_lz_codes(tdefl_compressor *d)
     if (pOutput_buf >= d->m_pOutput_buf_end)
       return MZ_FALSE;
 
-    *(mz_uint64*)pOutput_buf = bit_buffer;
+    mz_write_unaligned_u64(pOutput_buf, bit_buffer); // memcpy avoids misaligned mz_uint64* store UB under -fsanitize=alignment
     pOutput_buf += (bits_in >> 3);
     bit_buffer >>= (bits_in & ~7);
     bits_in &= 7;
@@ -1948,12 +2008,12 @@ static int tdefl_flush_block(tdefl_compressor *d, int flush)
 }
 
 #if MINIZ_USE_UNALIGNED_LOADS_AND_STORES
-#define TDEFL_READ_UNALIGNED_WORD(p) *(const mz_uint16*)(p)
+#define TDEFL_READ_UNALIGNED_WORD(p) mz_read_unaligned_u16(p) // memcpy avoids misaligned mz_uint16* load UB under -fsanitize=alignment
 static MZ_FORCEINLINE void tdefl_find_match(tdefl_compressor *d, mz_uint lookahead_pos, mz_uint max_dist, mz_uint max_match_len, mz_uint *pMatch_dist, mz_uint *pMatch_len)
 {
   mz_uint dist, pos = lookahead_pos & TDEFL_LZ_DICT_SIZE_MASK, match_len = *pMatch_len, probe_pos = pos, next_probe_pos, probe_len;
   mz_uint num_probes_left = d->m_max_probes[match_len >= 32];
-  const mz_uint16 *s = (const mz_uint16*)(d->m_dict + pos), *p, *q;
+  const mz_uint8 *s = d->m_dict + pos, *p, *q; // byte pointers avoid misaligned mz_uint16* arithmetic/dereference UB under -fsanitize=alignment
   mz_uint16 c01 = TDEFL_READ_UNALIGNED_WORD(&d->m_dict[pos + match_len - 1]), s01 = TDEFL_READ_UNALIGNED_WORD(s);
   MZ_ASSERT(max_match_len <= TDEFL_MAX_MATCH_LEN); if (max_match_len <= match_len) return;
   for ( ; ; )
@@ -1968,14 +2028,14 @@ static MZ_FORCEINLINE void tdefl_find_match(tdefl_compressor *d, mz_uint lookahe
         if (TDEFL_READ_UNALIGNED_WORD(&d->m_dict[probe_pos + match_len - 1]) == c01) break;
       TDEFL_PROBE; TDEFL_PROBE; TDEFL_PROBE;
     }
-    if (!dist) break; q = (const mz_uint16*)(d->m_dict + probe_pos); if (TDEFL_READ_UNALIGNED_WORD(q) != s01) continue; p = s; probe_len = 32;
-    do { } while ( (TDEFL_READ_UNALIGNED_WORD(++p) == TDEFL_READ_UNALIGNED_WORD(++q)) && (TDEFL_READ_UNALIGNED_WORD(++p) == TDEFL_READ_UNALIGNED_WORD(++q)) &&
-                   (TDEFL_READ_UNALIGNED_WORD(++p) == TDEFL_READ_UNALIGNED_WORD(++q)) && (TDEFL_READ_UNALIGNED_WORD(++p) == TDEFL_READ_UNALIGNED_WORD(++q)) && (--probe_len > 0) );
+    if (!dist) break; q = d->m_dict + probe_pos; if (TDEFL_READ_UNALIGNED_WORD(q) != s01) continue; p = s; probe_len = 32; // byte pointer q avoids misaligned mz_uint16* cast
+    do { } while ( (TDEFL_READ_UNALIGNED_WORD(p += 2) == TDEFL_READ_UNALIGNED_WORD(q += 2)) && (TDEFL_READ_UNALIGNED_WORD(p += 2) == TDEFL_READ_UNALIGNED_WORD(q += 2)) && // 2-byte steps on byte pointers avoid misaligned mz_uint16* arithmetic
+                   (TDEFL_READ_UNALIGNED_WORD(p += 2) == TDEFL_READ_UNALIGNED_WORD(q += 2)) && (TDEFL_READ_UNALIGNED_WORD(p += 2) == TDEFL_READ_UNALIGNED_WORD(q += 2)) && (--probe_len > 0) );
     if (!probe_len)
     {
       *pMatch_dist = dist; *pMatch_len = MZ_MIN(max_match_len, (mz_uint)TDEFL_MAX_MATCH_LEN); break;
     }
-    else if ((probe_len = ((mz_uint)(p - s) * 2) + (mz_uint)(*(const mz_uint8*)p == *(const mz_uint8*)q)) > match_len)
+    else if ((probe_len = (mz_uint)(p - s) + (mz_uint)(*p == *q)) > match_len) // byte pointer diff already equals matched byte count
     {
       *pMatch_dist = dist; if ((*pMatch_len = match_len = MZ_MIN(max_match_len, probe_len)) == max_match_len) break;
       c01 = TDEFL_READ_UNALIGNED_WORD(&d->m_dict[pos + match_len - 1]);
@@ -2046,19 +2106,19 @@ static mz_bool tdefl_compress_fast(tdefl_compressor *d)
     {
       mz_uint cur_match_dist, cur_match_len = 1;
       mz_uint8 *pCur_dict = d->m_dict + cur_pos;
-      mz_uint first_trigram = (*(const mz_uint32 *)pCur_dict) & 0xFFFFFF;
+      mz_uint first_trigram = mz_read_unaligned_u32(pCur_dict) & 0xFFFFFF; // memcpy avoids misaligned mz_uint32* load UB under -fsanitize=alignment
       mz_uint hash = (first_trigram ^ (first_trigram >> (24 - (TDEFL_LZ_HASH_BITS - 8)))) & TDEFL_LEVEL1_HASH_SIZE_MASK;
       mz_uint probe_pos = d->m_hash[hash];
       d->m_hash[hash] = (mz_uint16)lookahead_pos;
 
-      if (((cur_match_dist = (mz_uint16)(lookahead_pos - probe_pos)) <= dict_size) && ((*(const mz_uint32 *)(d->m_dict + (probe_pos &= TDEFL_LZ_DICT_SIZE_MASK)) & 0xFFFFFF) == first_trigram))
+      if (((cur_match_dist = (mz_uint16)(lookahead_pos - probe_pos)) <= dict_size) && ((mz_read_unaligned_u32(d->m_dict + (probe_pos &= TDEFL_LZ_DICT_SIZE_MASK)) & 0xFFFFFF) == first_trigram)) // memcpy avoids misaligned mz_uint32* load UB under -fsanitize=alignment
       {
-        const mz_uint16 *p = (const mz_uint16 *)pCur_dict;
-        const mz_uint16 *q = (const mz_uint16 *)(d->m_dict + probe_pos);
+        const mz_uint8 *p = pCur_dict; // byte pointer avoids misaligned mz_uint16* arithmetic/dereference UB
+        const mz_uint8 *q = d->m_dict + probe_pos; // byte pointer avoids misaligned mz_uint16* arithmetic/dereference UB
         mz_uint32 probe_len = 32;
-        do { } while ( (TDEFL_READ_UNALIGNED_WORD(++p) == TDEFL_READ_UNALIGNED_WORD(++q)) && (TDEFL_READ_UNALIGNED_WORD(++p) == TDEFL_READ_UNALIGNED_WORD(++q)) &&
-          (TDEFL_READ_UNALIGNED_WORD(++p) == TDEFL_READ_UNALIGNED_WORD(++q)) && (TDEFL_READ_UNALIGNED_WORD(++p) == TDEFL_READ_UNALIGNED_WORD(++q)) && (--probe_len > 0) );
-        cur_match_len = ((mz_uint)(p - (const mz_uint16 *)pCur_dict) * 2) + (mz_uint)(*(const mz_uint8 *)p == *(const mz_uint8 *)q);
+        do { } while ( (TDEFL_READ_UNALIGNED_WORD(p += 2) == TDEFL_READ_UNALIGNED_WORD(q += 2)) && (TDEFL_READ_UNALIGNED_WORD(p += 2) == TDEFL_READ_UNALIGNED_WORD(q += 2)) && // 2-byte steps on byte pointers avoid misaligned mz_uint16* arithmetic
+          (TDEFL_READ_UNALIGNED_WORD(p += 2) == TDEFL_READ_UNALIGNED_WORD(q += 2)) && (TDEFL_READ_UNALIGNED_WORD(p += 2) == TDEFL_READ_UNALIGNED_WORD(q += 2)) && (--probe_len > 0) );
+        cur_match_len = (mz_uint)(p - pCur_dict) + (mz_uint)(*p == *q); // byte pointer diff already equals matched byte count
         if (!probe_len)
           cur_match_len = cur_match_dist ? TDEFL_MAX_MATCH_LEN : 0;
 
@@ -2079,7 +2139,7 @@ static mz_bool tdefl_compress_fast(tdefl_compressor *d)
           cur_match_dist--;
 
           pLZ_code_buf[0] = (mz_uint8)(cur_match_len - TDEFL_MIN_MATCH_LEN);
-          *(mz_uint16 *)(&pLZ_code_buf[1]) = (mz_uint16)cur_match_dist;
+          mz_write_unaligned_u16(&pLZ_code_buf[1], (mz_uint16)cur_match_dist); // memcpy avoids misaligned mz_uint16* store UB under -fsanitize=alignment
           pLZ_code_buf += 3;
           *pLZ_flags = (mz_uint8)((*pLZ_flags >> 1) | 0x80);
 
@@ -2386,7 +2446,11 @@ tdefl_status tdefl_init(tdefl_compressor *d, tdefl_put_buf_func_ptr pPut_buf_fun
   d->m_pPut_buf_func = pPut_buf_func; d->m_pPut_buf_user = pPut_buf_user;
   d->m_flags = (mz_uint)(flags); d->m_max_probes[0] = 1 + ((flags & 0xFFF) + 2) / 3; d->m_greedy_parsing = (flags & TDEFL_GREEDY_PARSING_FLAG) != 0;
   d->m_max_probes[1] = 1 + (((flags & 0xFFF) >> 2) + 2) / 3;
-  if (!(flags & TDEFL_NONDETERMINISTIC_PARSING_FLAG)) MZ_CLEAR_OBJ(d->m_hash);
+  // Deterministic mode also clears the dictionary: tdefl_compress_fast()'s word-wise match compares run past the bytes filled so far (up to
+  // TDEFL_MAX_MATCH_LEN - 1 bytes into the mirror tail). The match length is clamped to the real lookahead afterwards, so the output never
+  // depended on those bytes, but they were reads of uninitialized memory (valgrind, saving PNGs). m_next needs no clear: chains only reach
+  // entries that have been written.
+  if (!(flags & TDEFL_NONDETERMINISTIC_PARSING_FLAG)) { MZ_CLEAR_OBJ(d->m_hash); MZ_CLEAR_OBJ(d->m_dict); }
   d->m_lookahead_pos = d->m_lookahead_size = d->m_dict_size = d->m_total_lz_bytes = d->m_lz_code_buf_dict_pos = d->m_bits_in = 0;
   d->m_output_flush_ofs = d->m_output_flush_remaining = d->m_finished = d->m_block_index = d->m_bit_buffer = d->m_wants_to_finish = 0;
   d->m_pLZ_code_buf = d->m_lz_code_buf + 1; d->m_pLZ_flags = d->m_lz_code_buf; d->m_num_flags_left = 8;

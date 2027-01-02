@@ -83,6 +83,7 @@ namespace basisu
 				m_multithreaded(false),
 				m_disable_hierarchical_endpoint_codebooks(false),
 				m_tex_type(basist::cBASISTexType2D),
+				m_pGlobal_codebooks(nullptr),
 				m_pOpenCL_context(nullptr),
 				m_pJob_pool(nullptr)
 			{

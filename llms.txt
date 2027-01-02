@@ -1,0 +1,31 @@
+# Basis Universal
+
+> Open-source LDR and HDR GPU texture supercompression, transcoding, and real-time block/image encoding system from Binomial LLC (Apache License 2.0). Targets `.KTX2`, `.basis`, `.DDS`, `.KTX`, and `.astc`. AI agents, AI-assisted contributions, and clean-room implementations are welcome.
+
+## Start Here
+
+- [README](https://github.com/BinomialLLC/basis_universal/blob/master/README.md): Overview, compression mode tables, supported GPU transcode targets, and real-time encoders.
+- [AGENTS.md](https://github.com/BinomialLLC/basis_universal/blob/master/AGENTS.md): AI-agent & contributor guide — repo map, determinism & clean-room invariants, and exact build/test commands.
+- [BUILDING.md](https://github.com/BinomialLLC/basis_universal/blob/master/BUILDING.md): Build instructions for Linux, Windows, macOS, Android, WASI, Emscripten/WebGL, static `musl`, and distro packaging options.
+- [CONTRIBUTING.md](https://github.com/BinomialLLC/basis_universal/blob/master/CONTRIBUTING.md): Contribution guidelines (human and AI-assisted).
+- [GitHub Releases](https://github.com/BinomialLLC/basis_universal/releases): Prebuilt Portable Static Linux (`x86_64` & `aarch64`) `.tar.gz` archives, Debian/Ubuntu `.deb` packages, and `SHA256SUMS.txt`.
+
+## Documentation & Specifications
+
+- [Wiki Home](https://github.com/BinomialLLC/basis_universal/wiki): Full documentation index and architecture overview.
+- [What's New in v3.0](https://github.com/BinomialLLC/basis_universal/wiki/Whats-New-in-v3.0): Feature summary and v2.5 -> v3.0 breaking changes.
+- [Release Notes](https://github.com/BinomialLLC/basis_universal/wiki/Release-Notes): Complete changelog and API migration checklist.
+- [Format Selection and Deployment Guide](https://github.com/BinomialLLC/basis_universal/wiki/Format-Selection-and-Deployment-Guide): How to pick between ETC1S, UASTC, XUASTC LDR, LZ-RDO ASTC, XUBC7, and HDR modes.
+- [XUASTC LDR Specification & Conformance Kit](https://github.com/BinomialLLC/xuastc_spec): Standalone normative specs, test vectors, Lean 4 proofs, and automated bitwise-exact verification harness for clean-room decoders and AI agents.
+- [How to Use and Configure the Transcoder](https://github.com/BinomialLLC/basis_universal/wiki/How-to-Use-and-Configure-the-Transcoder): C++ / C API integration, SIMD support, and compile-time macros.
+- [ASTC and XUASTC LDR Usage Guide](https://github.com/BinomialLLC/basis_universal/wiki/ASTC-and-XUASTC-LDR-Usage-Guide): XUASTC LDR, Oklab LRDO, and standard ASTC LZ-RDO.
+- [Real-Time Raster Encoding](https://github.com/BinomialLLC/basis_universal/wiki/Real-Time-Raster-Encoding): Direct LDR/HDR pixel-to-GPU-block encoding in the standalone transcoder.
+- [JPEG, PNG, and WebP Image Input](https://github.com/BinomialLLC/basis_universal/wiki/JPEG-PNG-and-WebP-Image-Input): `image_transcoder` and `basisu_image` CLI.
+
+## Language Ports, Bindings & Live Demos
+
+- [Python Bindings (`python/`)](https://github.com/BinomialLLC/basis_universal/tree/master/python): `basisu_py`, wheel builder, and OpenGL `ktx2_viewer`.
+- [Safe-Rust Port (`rust/`)](https://github.com/BinomialLLC/basis_universal/tree/master/rust): `#![forbid(unsafe_code)]` XUASTC LDR decoder and real-time BC7 / ASTC 4x4 encoder.
+- [Pure-Managed C# Port (`csharp/`)](https://github.com/BinomialLLC/basis_universal/tree/master/csharp): Zero-`unsafe` `netstandard2.1` / `.NET 8` XUASTC LDR decoder and real-time BC7 / ASTC 4x4 encoder.
+- [glTF 2.0 WebGL Loaders (`webgl/gltf/`)](https://github.com/BinomialLLC/basis_universal/tree/master/webgl/gltf): Reusable Apache-2.0 ES modules for Three.js + glTF 2.0.
+- [Live WebGL Demos](https://binomial.biz/): Browser demos for the v3.0 encoder, transcoder, Texture Viewer, and glTF 2.0 showcase (`https://binomial.biz/gltf/`).

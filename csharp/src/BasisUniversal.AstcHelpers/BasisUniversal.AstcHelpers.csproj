@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>netstandard2.1</TargetFramework>
+    <RootNamespace>BasisUniversal.AstcHelpers</RootNamespace>
+    <AssemblyName>BasisUniversal.AstcHelpers</AssemblyName>
+    <Description>Pure managed, zero-unsafe, Unity/Godot-compatible C# port of Basis Universal astc_helpers.</Description>
+  </PropertyGroup>
+</Project>

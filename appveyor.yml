@@ -2,8 +2,8 @@
 
 image:
   - macos
-  - Ubuntu2004
-  - Visual Studio 2019
+  - Ubuntu2404
+  - Visual Studio 2026
 
 configuration: Release
 
@@ -15,24 +15,27 @@ build_script:
   # Windows (PowerShell)
   # ============================
   - ps: |
+      $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+      $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+      if (-not $vsPath) {
+          Write-Host "ERROR: Visual Studio C++ tools not found via vswhere"
+          exit 1
+      }
+      Write-Host "Using Visual Studio at: $vsPath"
+
+      $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+      $vsCmakeBin = Join-Path $vsPath "Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin"
+      $vsNinjaBin = Join-Path $vsPath "Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja"
+      if (Test-Path $vsCmakeBin) { $env:PATH = "$vsCmakeBin;$env:PATH" }
+      if (Test-Path $vsNinjaBin) { $env:PATH = "$vsNinjaBin;$env:PATH" }
+
       New-Item -Path . -Name "build" -ItemType "directory"
-      cd build
-
-      cmake --version
-
-      cmake ../ -DCMAKE_BUILD_TYPE:STRING="$env:CONFIGURATION"
+      $ErrorActionPreference = 'Continue'
+      cmd /c "(`"$vcvars`" && cd build && cmake --version && cmake -G Ninja ../ -DCMAKE_BUILD_TYPE:STRING=$env:CONFIGURATION && cmake --build . --parallel 2) 2>&1"
       if ($LASTEXITCODE -ne 0) {
-          Write-Host "ERROR: CMake configuration failed"
+          Write-Host "ERROR: Build failed (exit code $LASTEXITCODE)"
           exit $LASTEXITCODE
       }
-
-      cmake --build . --config $env:CONFIGURATION
-      if ($LASTEXITCODE -ne 0) {
-          Write-Host "ERROR: Build failed"
-          exit $LASTEXITCODE
-      }
-
-      cd ../
 
 
   # ============================
@@ -50,7 +53,7 @@ build_script:
           exit 1
       fi
 
-      cmake --build . --config ${CONFIGURATION}
+      cmake --build . --config ${CONFIGURATION} --parallel 2
       if [ $? -ne 0 ]; then
           echo "ERROR: Build failed"
           exit 1
@@ -64,4 +67,4 @@ artifacts:
   # MacOS
   - path: bin/basisu
   # Windows
-  - path: bin\$(CONFIGURATION)\basisu.exe
+  - path: bin\basisu.exe

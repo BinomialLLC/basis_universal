@@ -1,7 +1,21 @@
-from basisu_py import Encoder
+# AUTO backend selection: native first, WASM fallback.
+from basisu_py import Encoder, Transcoder
 
-enc = Encoder()    # AUTO mode
-print("Encoder backend:", enc.backend)
-print("Native loaded:", enc._native is not None)
-print("WASM loaded:", enc._wasm is not None)
-print("Version:", enc._native.get_version() if enc._native else enc._wasm.get_version())
+from tests.conftest import required_backends
+
+
+def test_auto_encoder_selection():
+    enc = Encoder()  # AUTO
+    assert enc.backend_name in ("NATIVE", "WASM")
+    assert (enc._native is not None) == (enc.backend_name == "NATIVE")
+    assert (enc._wasm is not None) == (enc.backend_name == "WASM")
+    if "native" in required_backends():
+        assert enc.backend_name == "NATIVE"
+
+
+def test_auto_transcoder_selection():
+    t = Transcoder()  # AUTO
+    assert t.backend_name in ("NATIVE", "WASM")
+    if "native" in required_backends():
+        assert t.backend_name == "NATIVE"
+    assert isinstance(t.get_version(), int)

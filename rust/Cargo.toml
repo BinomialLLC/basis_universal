@@ -1,0 +1,40 @@
+# xuastc-dec: an independent, safe-Rust decoder for XUASTC LDR .ktx2 files (Basis Universal).
+#
+# Virtual workspace:
+#   bc7f            the real-time BC7 encoder and BC7 decoder (crate `bc7f`; C++ `bc7f` / `bc7u`)
+#   xuastc-dec      the library (crate `xuastc_dec`)
+#   xuastc-dec-cli  the command line tool (binary `xuastc-dec`)
+#   rt-encode       the real-time raster encode API clone (BC7, ASTC LDR 4x4)
+#   tex-files       .astc / .dds / .ktx2 writers shared by the tools
+#   rt-pack-cli     the rt-pack tool (basisu_pack options subset; binary `rt-pack`)
+#
+# No rust-toolchain.toml on purpose: the workspace must build with every toolchain from the MSRV (1.87) up
+# (tested: Windows MSVC 1.100, WSL 1.93).
+[workspace]
+resolver = "3"
+members = ["bc7f", "xuastc-dec", "xuastc-dec-cli", "rt-encode", "tex-files", "rt-pack-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.87"
+license = "Apache-2.0"
+authors = ["Binomial LLC"]
+repository = "https://github.com/BinomialLLC/basis_universal"
+
+# Panics: rt-pack turns a panic inside the `image` crate's decoders into a clean error with `std::panic::catch_unwind`
+# (rt-pack-cli/src/load.rs), which needs `panic = "unwind"` (the default). No profile here may set `panic = "abort"`.
+
+# Lint policy. Library-only restriction lints (unwrap/expect/indexing/panic) are set as crate
+# attributes in xuastc-dec/src/lib.rs, because a package cannot combine `lints.workspace = true` with its own entries.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# Explicit pedantic allow list. cast_possible_truncation / cast_lossless stay on: reviewed per site.
+module_name_repetitions = "allow"
+similar_names = "allow"
+too_many_lines = "allow"

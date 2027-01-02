@@ -1,0 +1,341 @@
+@@SHORT_BEGIN
+Unpacks GPU texture files (.ktx2, .ktx, .dds, .astc, .pvr, .basis) into PNG
+(8/16-bit), EXR (HDR/signed), or QOI images, or inspects them (-info). Every
+mipmap level, cubemap face, and array layer becomes its own file.
+Project & wiki: https://github.com/BinomialLLC/basis_universal/wiki
+
+Quick start:
+  basisu_unpack albedo.ktx2                     # Unpack mips/layers -> PNG
+  basisu_unpack env_bc6h.dds                    # HDR -> linear EXR (default)
+  basisu_unpack -info sky.dds                   # Describe file, write nothing
+  basisu_unpack -level 0 -output_path out a.dds b.ktx c.ktx2
+  basisu_unpack -level 0 -output_file tex.png tex.ktx2
+  basisu_unpack -out_swizzle rrr1 bc4.dds       # View 1-ch BC4 as grayscale
+  basisu_unpack -signed_out png8 snorm_bc5.dds  # Signed [-1,1] -> 8-bit PNG
+
+Core options (accept -opt or --opt):
+  -info                Describe each file (no decoding, writes no images)
+  -file <path>         Specify input texture (optional prefix; @listfile OK)
+  -output_file <path>  Set exact output path (1 input / 1 image; -out_file)
+  -output_path <dir>   Set output dir (must exist; default: .; -out_path)
+  -level / -layer / -face <N>   Select one mip level, layer/frame, or face 0-5
+  -png / -exr / -qoi   Select output type for unsigned data (default: auto)
+  -png8                Write 16-bit PNGs as 8-bit
+  -exr_half / -exr_float  Set EXR type (default: half; F32/SNORM16 -> float)
+  -signed_out <mode>   Set signed output: exr (default), png8, png16, or qoi
+  -no_alpha / -force_alpha / -split_alpha   Control alpha or split _rgb / _a
+  -out_swizzle <xyzw>  Swizzle output channels using r g b a 0 1 (default: rgba)
+  -y_flip / -apply_orientation / -apply_swizzle   Flip or apply file metadata
+  -tag_colorspace      Tag PNG sRGB / QOI colorspace (-out_srgb / -out_linear)
+  -max_threads <N>     Limit total threads (-no_multithreading disables)
+  -verbose / -debug    Print per-image outputs / settings & file internals
+  -quiet               Print only warnings and errors (-no_status_output)
+  -test / -version     Run built-in self test / print version and exit
+@@SHORT_END
+
+@@TOPIC general | Overview, examples, inputs, output files, image selection | io,options,input,inputs,select,selection,files
+Unpacks GPU texture files (.ktx2 .ktx .dds .astc .pvr .basis) into ordinary
+images: PNG (8- or 16-bit), EXR (HDR and signed data) or QOI. Every mipmap
+level, cubemap face and array layer becomes its own file. Use it to see
+what's really inside a texture, to compare encoders, or to get the pixels
+back out. Guide: the "basisu_unpack Command Line Tool" page at
+https://github.com/BinomialLLC/basis_universal/wiki
+
+Examples:
+  basisu_unpack albedo.ktx2              # Writes albedo_unpacked_level_0_...
+  basisu_unpack -info sky.dds            # Describes the file, writes nothing
+  basisu_unpack -level 0 -output_path out a.dds b.ktx c.ktx2
+  basisu_unpack -level 0 -output_file normals.png normals.ktx2
+  basisu_unpack -out_swizzle rrr1 roughness_bc4.dds  # View BC4 as gray
+  basisu_unpack -signed_out png8 normals_bc5_snorm.dds
+
+The defaults pick the image type, bit depth and alpha for each file. Each
+input is unpacked on its own; one that fails doesn't stop the others. Exit
+code: 0 if everything worked, 1 if any input failed (or a bad option).
+Options may go anywhere on the command line and apply to every input.
+
+Output names: <base>_unpacked_level_<L>_face_<F>_layer_<NNNN>.<ext>, where
+<base> is the input's name without its extension (the same names as
+basisu_pack -unpack_png). Existing files are overwritten, except the input
+itself and files an earlier input wrote in the same run (that input fails).
+
+Inputs:
+
+ <path> ..., -file <path>: the texture files. The file type comes from the
+  file's first bytes, not its extension (a mismatch gets a warning). Use
+  -file for a name that starts with - or @.
+
+ @<file.txt>: read file names from a text file, one per line, in ASCII or
+  UTF-8, or UTF-16 with a byte order mark.
+
+Output files:
+
+ -output_path <dir> (alias -out_path): an existing directory to write into.
+  Default: the current directory.
+
+ -output_file <path> (alias -out_file): the exact output name, for one
+  input that gives exactly one image (pick it with -level, -layer, -face).
+  Its extension (.png .exr .qoi, or none) picks the type (signed data: match
+  -signed_out; see -help output). Not with -info or -split_alpha, and not a
+  directory. -output_path is then ignored (with a warning).
+
+Choosing images (each one left out = all):
+
+ -level <N>: only mipmap level N (0 = the largest).
+ -layer <N>: only array layer N (.basis: image N; video: frame N).
+ -face <N>: only cubemap face N (0-5 = +X -X +Y -Y +Z -Z).
+
+@@TOPIC output | Output types (PNG/EXR/QOI), alpha, swizzle, signed, HDR, tags | out,image,images,alpha,swizzle,signed,hdr,colorspace,color,png,exr,qoi
+Output type and precision:
+
+  Defaults: 8-bit data -> 8-bit PNG; more than 8 bits (16-bit UNORM,
+  10:10:10:2, EAC 11-bit) -> 16-bit PNG; HDR and float data -> EXR; signed
+  data -> see -signed_out.
+
+ -png / -exr / -qoi: the type for unsigned data. -png and -qoi clamp HDR
+  values to 0..1 (with a warning; -png then writes 16-bit). -exr writes
+  8-bit data as v/255 and 16-bit as v/65535 (no sRGB-to-linear conversion).
+  QOI is 8-bit RGB/RGBA: 16-bit data is reduced as -png8 does.
+
+ -png8: write 16-bit PNGs as 8-bit (EAC uses basisu's exact rounding, so it
+  matches basisu_pack -unpack_png).
+
+ -exr_half / -exr_float: EXR sample type. Default: half, but float for
+  32-bit float and 16-bit SNORM sources.
+
+Alpha, channels and orientation:
+
+ By default alpha is written when at least one decoded pixel's alpha isn't
+  fully opaque (8-bit: not 255; 16-bit UNORM: not 65535; HDR/float: not
+  exactly 1.0), whatever the file or format says about alpha; otherwise the
+  image is RGB (or gray). A warning appears only when the file says it has
+  no alpha (the alpha flag of .basis and Basis-format .ktx2 files); it's
+  never an error. A few 254 alpha values are normal for BC7-based files
+  (e.g. XUBC7) encoded without exact opaque alpha.
+
+ -no_alpha: never write alpha. -force_alpha: always write the decoded alpha
+  (HDR too: e.g. ASTC HDR endpoint modes 14/15; 1.0 where the format has
+  none, e.g. BC6H).
+
+ -split_alpha: color and alpha as two images, _rgb and _a (the _a image
+  whenever the format can store alpha, the decoded alpha isn't opaque, or
+  with -force_alpha; decided per file: if any image has alpha, every image
+  gets its _a).
+
+ -out_swizzle <xyzw>: rearrange output channels: four letters from r g b a
+  0 1, the source of output R, G, B and A (0 and 1 are constants). E.g.
+  rrr1 shows a one-channel (BC4, EAC R11) texture as gray; bgra swaps red
+  and blue. Default rgba. (In basisu_pack's -swizzle, 0-3 are channel
+  numbers; here 0 and 1 are constants.)
+  Channels a format doesn't store follow the GPU rule: color 0, alpha 1,
+  so BC4 decodes to (R, 0, 0, 1) and BC5 to (R, G, 0, 1).
+
+ -apply_swizzle: apply the file's KTXswizzle key (.ktx/.ktx2) first.
+  Default: reported, not applied.
+
+ -y_flip: flip every output upside down.
+
+ -apply_orientation: apply the file's KTXorientation (.ktx/.ktx2), PVR
+  orientation and the .basis Y-flip flag. Default: reported, not applied.
+
+Signed data (BC4/BC5 SNORM, EAC R11/RG11 signed, 8/16-bit SNORM, BC6H SF16):
+
+ -signed_out <exr|png8|png16|qoi>: exr (default) keeps the true values.
+  png8, png16 and qoi map them with x*0.5+0.5 (-1 -> black, 0 -> mid gray,
+  +1 -> white); BC6H values outside -1..1 are clamped first (a warning
+  gives the count and range). -png/-exr/-qoi don't change signed data.
+
+HDR:
+
+ HDR data (BC6H, ASTC HDR, UASTC HDR, half, float, RGB9E5, R11G11B10F) is
+  written as linear EXR. basisu's HDR formats and BC6H have no alpha (they
+  decode 1.0, so RGB is written); ASTC HDR can store alpha, written as
+  decoded.
+
+ -no_map_range: don't apply the KTXmapRange key (.ktx2 and .basis): write
+  the stored values. By default RGB = stored * scale + offset, which undoes
+  the scale basisu and basisu_pack apply to very bright HDR textures.
+
+Colorspace tagging (off by default; pixel values never change):
+
+ -tag_colorspace: record the file's sRGB/linear label in the output: an
+  sRGB chunk in PNGs of sRGB data (never a gAMA chunk), and QOI's
+  colorspace byte. Not tagged: an unknown or guessed label (.astc, DX9
+  .dds), signed data. Untagged QOI files get colorspace 0 (QOI's default).
+
+ -out_srgb / -out_linear: tag as sRGB / linear whatever the file says
+  (both imply -tag_colorspace).
+
+@@TOPIC decode | ASTC/XUASTC/ETC1S decode flags, transcoder opts, DDS workarounds | decoding,astc,transcode,transcoder,etc1s,xuastc,deblock,workarounds,etcpak
+Decoding (the defaults follow the file; change them to compare or debug):
+
+ -astc_srgb / -astc_linear: the ASTC LDR decode profile (sRGB8 or linear
+  LDR8; the results differ slightly). Default: the file's sRGB/UNORM label
+  (.astc files have none: linear). Use -astc_linear for basisu_pack
+  -astc_rt files. No effect on .basis or XUASTC (a warning says so).
+
+ -astc_hdr / -astc_ldr: for ASTC in .ktx, .astc and .pvr files that don't
+  say: decode as HDR / LDR. Default: scan every block; any HDR block makes
+  the whole texture HDR.
+
+ -transcode_no_deblocking (alias -transcode_disable_deblocking) /
+ -transcode_force_deblocking: ASTC and XUASTC LDR deblocking (a filter
+  that hides block edges). Default: .basis and .ktx2 follow the file's
+  DeblockFilterID key (key: deblocked, no key: not; as basisu -unpack;
+  basisu writes the key by default on 10x8 and larger blocks, and on 8x5,
+  8x6, 10x5, 10x6 and 8x8 ASTC/XUASTC with -lrdo above 20 or -quality 1-59);
+  .ktx/.astc/.pvr aren't deblocked. basisu's names.
+
+ -higher_quality_transcoding: basisu's option: higher quality, slower
+  transcoding of some formats (cDecodeFlagsHighQuality). No effect on ETC1S
+  (it used to enable ETC1S chroma filtering: use -etc1s_hq_chroma_filtering).
+
+ -etc1s_hq_chroma_filtering: basisu's option: ETC1S high quality chroma
+  filtering (smoother chroma across block edges, slower; off by default).
+  It changes basisu_unpack's RGBA output of ETC1S files (RGB only).
+ -no_etc1s_hq_chroma_filtering: No ETC1S chroma filtering (the default).
+  The last of the two wins.
+
+ -transcode_channels <c0> <c1>: basisu's option. Source channels (0-3 = R, G,
+  B, A) for BC4/EAC R11 (c0) and BC5/EAC RG11 (c0, c1); -1 = auto (the
+  default). Passed to every transcoder call.
+  No effect today: basisu_unpack only transcodes to RGBA32/RGBA_HALF.
+
+Transcoder pass-through flags (BC7/ETC2 output only; accepted for basisu
+compatibility and shown by -debug; pairs: last one wins; basisu's deprecated
+-no_etc1s_chroma_filtering is not accepted):
+
+ -no_fast_xuastc_ldr_bc7_transcoding: Disable much faster, but slightly
+  lower quality, XUASTC LDR 4x4/6x6/8x6/8x8/12x12 direct BC7 transcoders.
+ -fast_xuastc_ldr_bc7_transcoding: Use them (the default).
+
+ -no_full_etc2_transcoding: ETC2 RGB and ETC2 RGBA output: encode the color
+  as plain ETC1 instead of with the full ETC2 RGB encoder.
+ -full_etc2_transcoding: Use the full ETC2 RGB encoder (the default).
+
+ -bc7_exact_opaque_alpha_transcoding: BC7 output from UASTC/XUASTC/ASTC LDR
+  (and re-encoded DDS/KTX2): opaque blocks decode alpha 255 exactly.
+
+Non-standard files (recognized only by exact pattern; a warning is always
+printed, even with -quiet):
+
+ - DDS with ETC/ATC data from Compressonator (FourCCs "ETC ", ETC2, ETCA,
+   ETCP, ETCS, ETCT, ETCU, "ATC ", ATCA, ATCI).
+
+ - DDS with ETC data from etcpak: a malformed header that doesn't say which
+   codec. 8-byte blocks decode as ETC2 RGB (right for etc1 and etc2_rgb),
+   16-byte blocks as ETC2 RGBA.
+   -etcpak_dds_format <etc1|etc2_rgb|etc2_r|etc2_rgba|etc2_rg>: the codec,
+   by etcpak's -c names (etc2_r = EAC R11, etc2_rg = EAC RG11).
+
+ - DX9 DDS 10:10:10:2 with D3DX's swapped red/blue masks.
+ - PVRTexTool KTX1 RGBA4, RGB5_A1, RGB565 written with the wrong glType.
+
+@@TOPIC info | Inspection (-info), key/value data, logging, threads, SIMD, -test | kvd,metadata,logging,threads,threading,simd,test,other,misc
+Key/value data (.ktx/.ktx2 key/values, .basis key/values, PVR metadata):
+
+ -max_kvd_bytes <N>: read at most N bytes of key/value data (0 = the
+  default, 131072). A file with more still unpacks; its key/values are
+  skipped (a warning). A .ktx2 file's key/value data is still checked
+  in full: a malformed one is an error whatever its size.
+
+ -dump_kvd: write each .ktx/.ktx2/.basis key/value's value, raw, to
+  <base>_key<N>.txt in the output directory (N = 0, 1, 2, ... in file
+  order; -info lists the keys). Works with -info too.
+
+Information and messages:
+
+ -info: describe each file (container, format, sizes, labels, key/values,
+  metadata) without decoding or writing images (ASTC without an LDR/HDR
+  label is scanned block by block).
+
+ -verbose: also print each image's size and output files (with -info: each
+  image's metadata).
+
+ -debug: -verbose plus internals: every setting in effect, routing
+  decisions, the transcoder decode flags by name (with -info: the file's
+  structure with byte offsets).
+
+ -quiet (alias -no_status_output): print only warnings and errors
+  (overrides -verbose and -debug).
+
+Threading:
+
+ -max_threads <N>: use at most N threads (1-1024). Default: all CPU threads.
+ -no_multithreading (aliases -no_threading, -no_threads): use one thread.
+  The output doesn't depend on the thread count.
+
+Other:
+
+ -no_simd (alias -no_sse): disable all optional SIMD (SSE/AVX2/NEON/WASM
+  SIMD) code paths in both the encoder and the transcoder.
+
+ -test: run the built-in self test (decoders, readers, writers, the
+  unpacker and the command line); exit code 1 on any failure.
+
+ -help [topic|all] (or -h, --help, -?, -help_all): print short help, a single
+  topic, or the complete reference manual (also -help-all / --help-all).
+
+ -version: print the version and exit.
+
+Option names aren't case sensitive; --name works as well as -name.
+
+@@TOPIC formats | Supported GPU texture formats and container capabilities | format,containers,container,ktx2,ktx,dds,pvr,basis
+Formats it decodes (with their sRGB variants, where the format has one):
+
+- BC: BC1 (RGB, and RGBA with 1-bit alpha), BC2, BC3, BC4 and BC5
+  (unsigned and signed), BC6H (unsigned UF16 and signed SF16), BC7.
+- ETC and EAC: ETC1, ETC2 RGB, ETC2 RGB with punch-through alpha (RGB A1),
+  ETC2 RGBA (EAC alpha), EAC R11 and EAC RG11 (unsigned and signed).
+- ASTC: LDR and HDR, every 2D block size: 4x4 5x4 5x5 6x5 6x6 8x5 8x6 8x8
+  10x5 10x6 10x8 10x10 12x10 12x12.
+- PVRTC: PVRTC1 2bpp and 4bpp (RGB and RGBA), PVRTC2 4bpp (only the
+  blocks basisu writes).
+- ATC: RGB, RGBA with explicit alpha, RGBA with interpolated alpha.
+- FXT1 RGB (only the blocks basisu writes), UASTC LDR 4x4 blocks in .ktx.
+
+- Basis formats: ETC1S, UASTC LDR 4x4, UASTC HDR 4x4, ASTC HDR 6x6, ASTC
+  HDR 6x6i (UASTC HDR 6x6 intermediate), XUASTC LDR and ASTC LDR (4x4 to
+  12x12), XUBC7.
+
+- Uncompressed, 8-bit UNORM and SNORM: R, RG, RGB, BGR, RGBA, BGRA (UNORM
+  also RGBX, BGRX, ABGR); 16-bit UNORM and SNORM, half and float: R, RG,
+  RGB, BGR, RGBA, BGRA; luminance, alpha, luminance+alpha: 8-bit, 16-bit,
+  half and float.
+
+- Packed: RGB 3:3:2 and BGR 2:3:3; 5:6:5 (RGB, BGR); 4:4:4:4 (RGBA, BGRA,
+  ARGB, ABGR, XRGB); 5:5:5:1 and 1:5:5:5 (RGBA, BGRA, ARGB, ABGR, XRGB);
+  8:8:8:8 words (RGBA, BGRA, ARGB, ABGR); 10:10:10:2 (RGBA, BGRA, ARGB,
+  ABGR); R11G11B10 float (both bit orders); RGB9E5.
+
+What each container can hold (2D textures, arrays, cubemaps and cubemap
+arrays with mipmaps, unless noted). 1D, 3D/volume, depth/stencil, YCbCr and
+integer (UINT/SINT) formats are rejected with a message:
+
+- .basis: every Basis format above (everything basisu writes); video;
+  arrays whose images differ in size and level count.
+
+- .ktx2: the Basis formats, plus standard vkFormats: every BC format; ETC2
+  RGB, RGB A1 and RGBA; EAC R11 and RG11 (unsigned and signed); ASTC LDR
+  and HDR; PVRTC1 2bpp/4bpp; PVRTC2 4bpp; 8/16-bit UNORM and SNORM, half,
+  float; packed 4444, 565, 5551/1555, A8B8G8R8, 10:10:10:2 (A2R10G10B10,
+  A2B10G10R10), R11G11B10F, RGB9E5. Uncompressed, BasisLZ, Zstandard or
+  zlib supercompressed.
+
+- .ktx (KTX1, either byte order): every BC, ETC and EAC format; ASTC LDR
+  and HDR; PVRTC1 2bpp/4bpp; PVRTC2 4bpp; ATC; FXT1 and UASTC LDR 4x4 (as
+  basisu -unpack exports them); GL uncompressed data: 8/16-bit UNORM/SNORM,
+  half, float, luminance/alpha, and the packed types (REV and non-REV)
+  332, 565, 4444, 5551, 8888, 10:10:10:2, R11G11B10F, RGB9E5.
+
+- .dds (DX9 and DX10 headers): every BC format; 8/16-bit UNORM/SNORM,
+  half, float, packed 565/1555/4444/10:10:10:2, R11G11B10F, RGB9E5, 8-bit
+  RGB/BGR(X/A), L/A/LA, R3G3B2; non-standard ETC/ATC files (see -help decode).
+  DDS has no ASTC or PVRTC. DX9 files can't say sRGB or linear.
+
+- .astc: one 2D ASTC LDR or HDR image, any of the 14 block sizes.
+
+- .pvr (PVR v3, either byte order): every BC, ETC and EAC format; ASTC LDR
+  and HDR; PVRTC1 2bpp/4bpp; PVRTC2 4bpp; RGB9E5; most uncompressed and
+  packed channel layouts (8/16-bit, half, float; the packed ones above).
+  PVR v1/v2 are rejected.

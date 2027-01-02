@@ -1,15 +1,15 @@
 #!/bin/sh
 
-# Temporary compiled binary
-OUT_FILE="tempbin"
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd) || exit 1
+cd "$SCRIPT_DIR" || exit 1
 
 echo "Amalgamating files... this can take a while"
-# Use the faster Python script if we have 3.8 or higher
-if python3 -c 'import sys; assert sys.version_info >= (3,8)' 2>/dev/null; then
-  ./combine.py -r ../../transcoder -o basisu_transcoder.cpp basisu_transcoder-in.cpp
-else
-  ./combine.sh -r ../../transcoder -o basisu_transcoder.cpp basisu_transcoder-in.cpp
+# The combine script requires Python 3.8 or higher
+if ! python3 -c 'import sys; assert sys.version_info >= (3,8)' 2>/dev/null; then
+  echo "Combine script: FAILED (requires Python 3.8 or higher as python3)"
+  exit 1
 fi
+python3 combine.py -r ../../transcoder -k ../../zstd/zstd.h -o basisu_transcoder.cpp basisu_transcoder-in.cpp
 # Did combining work?
 if [ $? -ne 0 ]; then
   echo "Combine script: FAILED"
@@ -18,20 +18,35 @@ fi
 echo "Combine script: PASSED"
 
 # Compile the generated output
-which cc > /dev/null
-if [ $? -ne 0 ]; then
+if ! command -v cc >/dev/null 2>&1 || ! command -v c++ >/dev/null 2>&1; then
   echo "(Skipping compile test)"
 else
-  cc -std=c++17 -Wall -Wextra -Wno-unused-value -Os -g0 -fno-exceptions -fno-rtti -fno-strict-aliasing -o $OUT_FILE examples/simple.cpp ../../zstd/zstd.c -lstdc++ -lm
+  # Build and run the smoke test in a temporary directory so we don't leave or
+  # execute binaries inside the source tree.
+  TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/basisu_sft.XXXXXX") || exit 1
+  trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
+  OUT_FILE="$TMP_DIR/tempbin"
+  ZSTD_OBJ="$TMP_DIR/tempbin_zstddeclib.o"
+
+  # The transcoder needs C++17. With KTX2 Zstd support enabled (the default in
+  # basisu_transcoder-in.cpp) it also needs the Zstd single-file decoder
+  # zstd/zstddeclib.c, which is C: compile it separately as C, without the
+  # C++-only options, then link the object in.
+  cc -Wall -Wextra -Os -g0 -DNDEBUG -fno-strict-aliasing -c -o "$ZSTD_OBJ" ../../zstd/zstddeclib.c
+  # Did compilation work?
+  if [ $? -ne 0 ]; then
+    echo "Compiling zstddeclib.c: FAILED"
+    exit 1
+  fi
+  c++ -std=c++17 -Wall -Wextra -Wno-unused-value -Os -g0 -DNDEBUG -fno-exceptions -fno-rtti -fno-strict-aliasing -ffp-contract=off -I../../transcoder -o "$OUT_FILE" examples/simple.cpp "$ZSTD_OBJ" -lm
   # Did compilation work?
   if [ $? -ne 0 ]; then
     echo "Compiling simple.cpp: FAILED"
     exit 1
   fi
-  # Run then delete the compiled output
-  ./$OUT_FILE
+  # Run the compiled smoke test
+  "$OUT_FILE"
   retVal=$?
-  rm -f $OUT_FILE
   # Did the test work?
   if [ $retVal -ne 0 ]; then
     echo "Running simple.cpp: FAILED"

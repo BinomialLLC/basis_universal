@@ -1,0 +1,35 @@
+The texture test fixtures under rust/ are NOT required to build or use
+the Basis Universal codec libraries at runtime (used only by Rust cargo tests).
+
+------------------------------------------------------------------------------
+1. CC0 1.0 Test Fixtures (xuastc-dec/tests/data/)
+------------------------------------------------------------------------------
+
+- xuastc-dec/tests/data/c_arith_8x8_mips_primed.ktx2,
+  xuastc-dec/tests/data/c_hybrid_8x8_primed.ktx2,
+  xuastc-dec/tests/data/l_arith_12x12_alpha_legacy.ktx2,
+  xuastc-dec/tests/data/l_hybrid_12x12_alpha_legacy.ktx2,
+  xuastc-dec/tests/data/l_zstd_12x12_alpha_legacy.ktx2,
+  xuastc-dec/tests/data/s_arith_6x5_q50_stripes.ktx2,
+  xuastc-dec/tests/data/s_hybrid_6x5_q50_stripes.ktx2,
+  xuastc-dec/tests/data/s_zstd_6x5_q50_stripes.ktx2:
+  Encoded via basisu from ../test_files/bicycle_alpha.qoi (328x340 RGBA) —
+  bicycle silhouette illustration by ArtsyBee (Pixabay #1181493, published
+  2016-02-07, prior to Pixabay's 2019-01-09 license change).
+  Source: https://pixabay.com/illustrations/bicycle-person-man-transport-1181493/
+  License: CC0-1.0 (https://creativecommons.org/publicdomain/zero/1.0/; see ../LICENSES/CC0-1.0.txt).
+
+------------------------------------------------------------------------------
+2. Synthetic / Artificial Test Fixtures (Apache-2.0, Binomial LLC)
+------------------------------------------------------------------------------
+
+- xuastc-dec/tests/data/noalpha_lie_4x4_61x37.ktx2,
+  xuastc-dec/tests/data/noalpha_lie_6x6_96x64.ktx2:
+  Synthetic random RGBA noise test fixtures (61x37 and 96x64, header-modified
+  regression fixtures for decoder alpha-flag handling).
+- tex-files/tests/data/pack_1x1_bc7.dds,
+  tex-files/tests/data/pack_1x1_bc7.ktx2,
+  tex-files/tests/data/pack_1x1_bc7_yflip_linear.ktx2:
+  Synthetic 1x1 solid RGBA pixel (200, 100, 50, 128) BC7 regression fixtures
+  encoded with basisu_pack (see tex-files/tests/pinned.rs).
+License: Apache-2.0 (see LICENSE and ../LICENSE).

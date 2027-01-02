@@ -1,0 +1,28 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <ClCompile Include="basisu_unpack_tool.cpp" />
+    <ClCompile Include="basisu_unpack_devel.cpp" />
+    <ClCompile Include="basisu_unpack_fuzz.cpp" />
+    <ClCompile Include="basisu_unpack_test.cpp" />
+    <ClCompile Include="basisu_unpack_test_decoders.cpp" />
+    <ClCompile Include="basisu_unpack_test_golden.cpp" />
+    <ClCompile Include="basisu_unpack_test_writers.cpp" />
+    <ClCompile Include="basisu_unpack_test_readers.cpp" />
+    <ClCompile Include="basisu_unpack_test_unpacker.cpp" />
+    <ClCompile Include="basisu_unpack_test_cli.cpp" />
+    <ClCompile Include="basisu_unpack_test_astc_hdr.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <Manifest Include="basisu.manifest" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="basisu_unpack_tool_help.h" />
+    <ClInclude Include="basisu_unpack_tool.h" />
+    <ClInclude Include="basisu_unpack_test.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <Natvis Include="bu_math_fixed.natvis" />
+    <Natvis Include="basisu_containers.natvis" />
+  </ItemGroup>
+</Project>

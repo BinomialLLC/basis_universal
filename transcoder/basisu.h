@@ -15,6 +15,28 @@
 // limitations under the License.
 #pragma once
 
+#if defined(__cplusplus)
+	#if (defined(_MSVC_LANG) ? _MSVC_LANG : __cplusplus) < 201703L
+		#error "Basis Universal requires C++17 or newer (compile with -std=c++17 on GCC/Clang or /std:c++17 on MSVC)."
+	#endif
+#endif
+
+// Fast-math compiler options (GCC/Clang -ffast-math, -Ofast, -ffinite-math-only, MSVC /fp:fast) are unsupported:
+// they break NaN/Inf sanitization, half-float conversion, and bit-exact cross-ISA encoding/transcoding.
+// __FINITE_MATH_ONLY__ must be tested by value: GCC/Clang always define it (0 when off, 1 when on).
+#if ((defined(__FAST_MATH__) && (__FAST_MATH__ != 0)) || \
+	 (defined(__FINITE_MATH_ONLY__) && (__FINITE_MATH_ONLY__ != 0)) || \
+	 (defined(_M_FP_FAST) && (_M_FP_FAST != 0))) && !defined(BASISU_ALLOW_UNSAFE_FP_MATH)
+	#error "Basis Universal requires strict IEEE-754 floating-point semantics (do not compile with -ffast-math / -Ofast / -ffinite-math-only / /fp:fast). Remove fast-math flags for bit-exact cross-ISA encoding/transcoding, or define BASISU_ALLOW_UNSAFE_FP_MATH to override."
+#endif
+
+// Set to 1 (default) to detect FP contraction (FMA fusion) at runtime in basisu_transcoder_init() and
+// basisu_encoder_init(), printing a stderr warning (or error if fast-math / FTZ-DAZ / non-default rounding mode is also active)
+// while continuing execution. Set to 0 to silence FP-contraction detection (fast-math, FTZ/DAZ, and rounding-mode detection ALWAYS remain enabled).
+#ifndef BASISU_DETECT_FP_CONTRACTION
+#define BASISU_DETECT_FP_CONTRACTION 1
+#endif
+
 #ifndef BASISD_SUPPORT_XUASTC
 #define BASISD_SUPPORT_XUASTC 1
 #endif
@@ -28,6 +50,85 @@
 #define BASISD_SUPPORT_XUASTC_PACK_NONE 0
 #endif
 
+#ifndef BASISD_SUPPORT_UASTC_HDR
+#if defined(BASISD_SUPPORT_UASTC)
+#define BASISD_SUPPORT_UASTC_HDR BASISD_SUPPORT_UASTC
+#else
+#define BASISD_SUPPORT_UASTC_HDR 1
+#endif
+#endif
+
+#ifndef BASISD_SUPPORT_ASTC_HDR_4X4_RT_ENC
+#define BASISD_SUPPORT_ASTC_HDR_4X4_RT_ENC 1
+#endif
+
+// Set to 1 to compile optional SSE 4.1 code paths into the transcoder (or WASM SIMD, via Emscripten -msimd128 -msse4.1).
+// Auto-enabled when undefined and predefined compiler macros guarantee safe SSE 4.1 / WASM SIMD support (GCC/Clang -msse4.1,
+// Emscripten -msimd128 -msse4.1, or MSVC cl.exe x86/x64 which checks CPUID at runtime); explicitly define to 0 to force scalar.
+// These paths are only used if the caller permits it, see basisu_transcoder_init(bool use_simd_if_available).
+// Deprecated old name: BASISD_SUPPORT_SSE41 (still honored if BASISD_SUPPORT_SSE isn't defined).
+#if defined(BASISD_SUPPORT_SSE41) && !defined(BASISD_SUPPORT_SSE)
+#define BASISD_SUPPORT_SSE BASISD_SUPPORT_SSE41
+#endif
+#ifndef BASISD_SUPPORT_SSE
+	#if (defined(__EMSCRIPTEN__) && defined(__wasm_simd128__) && defined(__SSE4_1__)) || \
+		(!defined(__EMSCRIPTEN__) && !defined(__wasm__) && !defined(_M_ARM64EC) && \
+			(defined(__SSE4_1__) || (defined(_MSC_VER) && !defined(__clang__) && (defined(_M_IX86) || defined(_M_X64)))))
+		#define BASISD_SUPPORT_SSE 1
+	#else
+		#define BASISD_SUPPORT_SSE 0
+	#endif
+#endif
+
+// Set to 1 to compile optional AArch64 NEON code paths into the transcoder (little-endian AArch64 only, excluding ARM64EC and WASM).
+// Auto-enabled when undefined on little-endian AArch64 where AdvSIMD/NEON is mandatory; explicitly define to 0 to force scalar.
+// Ignored on non-AArch64 targets. These paths are only used if the caller permits it, see basisu_transcoder_init(bool use_simd_if_available).
+#ifndef BASISD_SUPPORT_NEON
+	#if !BASISD_SUPPORT_SSE && !defined(_M_ARM64EC) && !defined(__AARCH64EB__) && !defined(__EMSCRIPTEN__) && !defined(__wasm__) && \
+		((defined(__aarch64__) && defined(__ARM_NEON)) || (defined(_M_ARM64) && !defined(__clang__)))
+		#define BASISD_SUPPORT_NEON 1
+	#else
+		#define BASISD_SUPPORT_NEON 0
+	#endif
+#endif
+
+// Effective transcoder SIMD backend macros (derived centrally so all translation units and get_build_config_fingerprint() agree).
+#if BASISD_SUPPORT_SSE && defined(__EMSCRIPTEN__) && defined(__wasm_simd128__)
+	#define BASISD_TRANSCODER_WASM_SIMD 1
+#else
+	#define BASISD_TRANSCODER_WASM_SIMD 0
+#endif
+
+#if BASISD_SUPPORT_SSE && !defined(__EMSCRIPTEN__) && !defined(__wasm__) && !defined(_M_ARM64EC) && (defined(_M_IX86) || defined(_M_X64) || defined(__i386__) || defined(__x86_64__))
+	#define BASISD_TRANSCODER_SSE41 1
+#else
+	#define BASISD_TRANSCODER_SSE41 0
+#endif
+
+#if BASISD_TRANSCODER_SSE41 || BASISD_TRANSCODER_WASM_SIMD
+	#define BASISD_TRANSCODER_SSE 1
+#else
+	#define BASISD_TRANSCODER_SSE 0
+#endif
+
+#if BASISD_SUPPORT_SSE && defined(__EMSCRIPTEN__) && (!defined(__wasm_simd128__) || !defined(__SSE4_1__))
+	#error "BASISD_SUPPORT_SSE=1 on Emscripten requires compiling with -msimd128 -msse4.1."
+#elif BASISD_TRANSCODER_SSE && (defined(__GNUC__) || defined(__clang__)) && !defined(__SSE4_1__)
+	#error "BASISD_SUPPORT_SSE=1 on GCC/Clang requires compiling with -msse4.1 (or /clang:-msse4.1 on clang-cl)."
+#endif
+
+#if BASISD_SUPPORT_NEON && !BASISD_TRANSCODER_SSE && ((defined(__aarch64__) && defined(__ARM_NEON)) || (defined(_M_ARM64) && !defined(__clang__))) && !defined(_M_ARM64EC) && !defined(__AARCH64EB__) && !defined(__EMSCRIPTEN__) && !defined(__wasm__)
+	#define BASISD_TRANSCODER_NEON 1
+#else
+	#define BASISD_TRANSCODER_NEON 0
+#endif
+
+#if BASISD_TRANSCODER_SSE || BASISD_TRANSCODER_NEON
+	#define BASISD_TRANSCODER_SIMD 1
+#else
+	#define BASISD_TRANSCODER_SIMD 0
+#endif
+
 #ifdef _MSC_VER
 
 	#pragma warning (disable : 4201)
@@ -39,6 +140,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <math.h>
+#include <cmath>
 #include <stdarg.h>
 #include <string.h>
 #include <memory.h>
@@ -55,16 +157,87 @@
 #include <inttypes.h>
 #include <cfloat>
 
+// ---- Transcoder asserts --------------------------------------------------------------------------------------------------------------------
+// All of transcoder/ (headers included) and the transcoder's C API (encoder/basisu_wasm_transcoder_api.cpp) assert ONLY through these two macros,
+// never plain assert() (static_assert is fine). Other encoder code keeps plain assert. Either macro may be redefined before this header is
+// included (e.g. by a forced-include header in a test build, which records caller errors and continues); the defaults are plain assert, so
+// Release builds compile them out exactly like assert.
+//
+// Pick by asking what can trigger the condition:
+// 1. File contents (a corrupt, truncated, hostile, or valid-but-unsupported file): NEVER assert, in Debug either. BASISU_DEVEL_ERROR(), return false.
+// 2. Only the caller (bad or null arguments, an out of range index, a too small buffer or pitch, calling in the wrong order such as before init()
+//    or start_transcoding(), reusing a state with another file, or explicitly requesting a format that's compiled out of this build):
+//    BASIST_ASSERT_CALLER_ERROR(), then BASISU_DEVEL_ERROR(), then the failure return:
+//        if (!pOutput_blocks) { BASIST_ASSERT_CALLER_ERROR(); BASISU_DEVEL_ERROR("func: pOutput_blocks is nullptr\n"); return false; }
+//    A test build continues past the macro, so whatever follows it must be safe: the failure return (or a designed recovery, like the state
+//    self-heal), never more writes. If the same condition can come from the caller OR the file (e.g. a missing table: start_transcoding()
+//    wasn't called, or the file has none), assert only on the caller branch: if (<caller's fault>) BASIST_ASSERT_CALLER_ERROR(); and check
+//    the polarity (the condition is the negation of what a plain assert() would have tested).
+// 3. Only a bug in this library (an internal invariant that can't fail for any file or caller): BASIST_ASSERT(x). Not safe to continue past.
+// Not an assert at all: PVRTC1 requested at a non-power of 2 size is a quiet false (see BASISU_PVRTC1_NPOT_CALLER_ERROR()).
+// BASIST_ASSERT(x)'s x must have no side effects (it's compiled out in Release).
+//
+// BASIST_ASSERT_CALLER_ERROR(): case 2 above.
+#ifndef BASIST_ASSERT_CALLER_ERROR
+#define BASIST_ASSERT_CALLER_ERROR() assert(0)
+#endif
+// BASIST_ASSERT(x): case 3 above, an internal invariant. The default is object-like so assert stringizes x unexpanded (the same Debug message
+// as a plain assert); a redefinition may be function-like.
+#ifndef BASIST_ASSERT
+#define BASIST_ASSERT assert
+#endif
+
+// Heavy/internal debug self-checks (reference repacking, cross-checks, candidate validation, etc.).
+// Enabled by default only in true Debug builds (_DEBUG or DEBUG defined and non-zero/empty, AND NDEBUG not defined).
+// Callers may explicitly override with -DBASISU_DEBUG_CHECKS=1 (with NDEBUG undefined) or -DBASISU_DEBUG_CHECKS=0.
+#ifndef BASISU_DEBUG_CHECKS
+	#if ((defined(_DEBUG) && ((0 - _DEBUG - 1) != -1)) || (defined(DEBUG) && ((0 - DEBUG - 1) != -1))) && !defined(NDEBUG)
+		#define BASISU_DEBUG_CHECKS 1
+	#else
+		#define BASISU_DEBUG_CHECKS 0
+	#endif
+#endif
+#if BASISU_DEBUG_CHECKS && defined(NDEBUG)
+	#error "BASISU_DEBUG_CHECKS=1 requires NDEBUG to be undefined (assert/BASIST_ASSERT checks inside BASISU_DEBUG_CHECKS blocks would be compiled out)."
+#endif
+
+// Normalize BASISU_NO_OPTIMIZED_ASSERT_WARNING so undefined or =0 keeps the warning enabled,
+// while empty (#define BASISU_NO_OPTIMIZED_ASSERT_WARNING) or non-zero silences it.
+#ifndef BASISU_NO_OPTIMIZED_ASSERT_WARNING
+	#define BASISU_NO_OPTIMIZED_ASSERT_WARNING 0
+#elif (0 - BASISU_NO_OPTIMIZED_ASSERT_WARNING - 1) == -1
+	// Defined as 0: keep warning enabled.
+#else
+	#undef BASISU_NO_OPTIMIZED_ASSERT_WARNING
+	#define BASISU_NO_OPTIMIZED_ASSERT_WARNING 1
+#endif
+
+// WASI threading support: auto-detect from compiler's -pthread (_REENTRANT) when compiling for WASI,
+// unless explicitly overridden. Setting BASISU_WASI_THREADS=1 on WASI without -pthread is a build error.
+#ifndef BASISU_WASI_THREADS
+	#if defined(__wasi__) && defined(_REENTRANT)
+		#define BASISU_WASI_THREADS 1
+	#else
+		#define BASISU_WASI_THREADS 0
+	#endif
+#endif
+#if defined(__wasi__) && BASISU_WASI_THREADS && !defined(_REENTRANT)
+	#error "BASISU_WASI_THREADS=1 on WASI requires compiling with -pthread (which defines _REENTRANT)."
+#endif
+
 #include "basisu_containers.h"
 
-// We never use min/max macros, slam them to off.
-#ifdef max
-#undef max
-#endif
-
-#ifdef min
-#undef min
-#endif
+// Intentionally do NOT #undef min/max here in a public header: silently undefining a caller's
+// Windows <windows.h> min/max macros can break downstream headers included afterward (e.g., <gdiplus.h>).
+// Instead, public headers avoid macro expansion by parenthesizing calls like (std::numeric_limits<size_t>::max)()
+// and (std::min)(a, b).
+//#ifdef max
+//#undef max
+//#endif
+//
+//#ifdef min
+//#undef min
+//#endif
 
 #ifdef _WIN32
 #define strcasecmp _stricmp
@@ -112,7 +285,7 @@ namespace basisu
 	typedef basisu::vector<double> double_vec;
 
 	void enable_debug_printf(bool enabled);
-	void debug_printf(const char *pFmt, ...);
+	void debug_printf(const char *pFmt, ...) BASISU_PRINTF_FORMAT(1, 2);
 	void debug_puts(const char* p);
 
 	template <typename... Args>
@@ -160,7 +333,7 @@ namespace basisu
 
 	inline int imod(int i, int d)
 	{
-		assert(i != INT_MIN);
+		BASIST_ASSERT(i != INT_MIN);
 
 		if (i >= 0)
 			return i % d;
@@ -171,25 +344,25 @@ namespace basisu
 
 	inline uint8_t safe_cast_uint8(uint32_t x)
 	{
-		assert(x <= UINT8_MAX);
+		BASIST_ASSERT(x <= UINT8_MAX);
 		return (uint8_t)x;
 	}
 
 	inline int8_t safe_cast_int8(int32_t x)
 	{
-		assert((x >= INT8_MIN) && (x <= INT8_MAX));
+		BASIST_ASSERT((x >= INT8_MIN) && (x <= INT8_MAX));
 		return (int8_t)x;
 	}
 
 	inline uint16_t safe_cast_uint16(uint32_t x)
 	{
-		assert(x <= UINT16_MAX);
+		BASIST_ASSERT(x <= UINT16_MAX);
 		return (uint16_t)x;
 	}
 
 	inline int16_t safe_cast_int16(int32_t x)
 	{
-		assert((x >= INT16_MIN) && (x <= INT16_MAX));
+		BASIST_ASSERT((x >= INT16_MIN) && (x <= INT16_MAX));
 		return (int16_t)x;
 	}
 		
@@ -223,11 +396,11 @@ namespace basisu
 	inline bool is_pow2(uint32_t x) { return x && ((x & (x - 1U)) == 0U); }
 	inline bool is_pow2(uint64_t x) { return x && ((x & (x - 1U)) == 0U); }
 
-	template<typename T> inline T range_check(T v, T minv, T maxv) { assert(v >= minv && v <= maxv); BASISU_NOTE_UNUSED(minv); BASISU_NOTE_UNUSED(maxv); return v; }
-	template<typename T> inline T range_check(T v, T maxv) { assert(v <= maxv); BASISU_NOTE_UNUSED(maxv); return v; }
+	template<typename T> inline T range_check(T v, T minv, T maxv) { BASIST_ASSERT(v >= minv && v <= maxv); BASISU_NOTE_UNUSED(minv); BASISU_NOTE_UNUSED(maxv); return v; }
+	template<typename T> inline T range_check(T v, T maxv) { BASIST_ASSERT(v <= maxv); BASISU_NOTE_UNUSED(maxv); return v; }
 
-	template<typename T> inline T open_range_check(T v, T minv, T maxv) { assert(v >= minv && v < maxv); BASISU_NOTE_UNUSED(minv); BASISU_NOTE_UNUSED(maxv); return v; }
-	template<typename T> inline T open_range_check(T v, T maxv) { assert(v < maxv); BASISU_NOTE_UNUSED(maxv); return v; }
+	template<typename T> inline T open_range_check(T v, T minv, T maxv) { BASIST_ASSERT(v >= minv && v < maxv); BASISU_NOTE_UNUSED(minv); BASISU_NOTE_UNUSED(maxv); return v; }
+	template<typename T> inline T open_range_check(T v, T maxv) { BASIST_ASSERT(v < maxv); BASISU_NOTE_UNUSED(maxv); return v; }
 
 	// Open interval
 	inline bool is_in_bounds(int v, int l, int h)
@@ -248,11 +421,20 @@ namespace basisu
 
 	inline uint32_t total_bits(uint32_t v) { uint32_t l = 0; for ( ; v > 0U; ++l) v >>= 1; return l; }
 
+	// Number of levels in a full mip chain for a w x h x d base image: the bit length of the largest dimension, i.e. floor(log2(max(w, h, d))) + 1
+	// (KTX2 section 3.7: levelCount must not exceed this; 1x1 -> 1, 8x8 -> 4, 256 -> 9, 257 -> 9, 16384 -> 15). Exact integer math, no floats.
+	// A dimension of 0 (KTX2 pixelHeight/pixelDepth 0 = 1D/2D) counts as 1, so the result is always >= 1.
+	inline uint32_t get_max_mip_levels(uint32_t w, uint32_t h, uint32_t d = 1)
+	{
+		const uint32_t m = (w > h) ? w : h;
+		return total_bits(((d > m) ? d : m) | 1U);
+	}
+
 	template<typename T> inline T saturate(T val) { return clamp(val, 0.0f, 1.0f); }
 
 	inline uint32_t get_bit(uint32_t src, int ndx)
 	{
-		assert(is_in_bounds(ndx, 0, 32));
+		BASIST_ASSERT(is_in_bounds(ndx, 0, 32));
 		return (src >> ndx) & 1;
 	}
 
@@ -264,7 +446,7 @@ namespace basisu
 	inline uint32_t get_bits(uint32_t val, int low, int high)
 	{
 		const int num_bits = (high - low) + 1;
-		assert(is_in_range(num_bits, 1, 32));
+		BASIST_ASSERT(is_in_range(num_bits, 1, 32));
 
 		val >>= low;
 		if (num_bits != 32)
@@ -279,7 +461,7 @@ namespace basisu
 		{
 			if (vec.size())
 			{
-				assert((pObjs + n) <= vec.begin() || (pObjs >= vec.end()));
+				BASIST_ASSERT((pObjs + n) <= vec.begin() || (pObjs >= vec.end()));
 			}
 			const size_t cur_s = vec.size();
 			vec.resize(cur_s + n);
@@ -289,7 +471,7 @@ namespace basisu
 
 	template<typename T> inline void append_vector(T &vec, const T &other_vec)
 	{
-		assert(&vec != &other_vec);
+		BASIST_ASSERT(&vec != &other_vec);
 		if (other_vec.size())
 			append_vector(vec, &other_vec[0], other_vec.size());
 	}
@@ -303,7 +485,7 @@ namespace basisu
 	template<typename T> inline void vector_sort(T &vec)
 	{
 		if (vec.size())
-			std::sort(vec.begin(), vec.end());
+			basisu::sort(vec.begin(), vec.end());
 	}
 
 	template<typename T, typename U> inline bool unordered_set_contains(T& set, const U&obj)
@@ -313,7 +495,7 @@ namespace basisu
 
 	template<typename T> int vector_find(const T &vec, const typename T::value_type &obj)
 	{
-		assert(vec.size() <= INT_MAX);
+		BASIST_ASSERT(vec.size() <= INT_MAX);
 		for (size_t i = 0; i < vec.size(); i++)
 			if (vec[i] == obj)
 				return static_cast<int>(i);
@@ -375,9 +557,34 @@ namespace basisu
 		return m;
 	}
 
+	// Cross-libm deterministic binary32 transcendentals.
+	// Single-precision libm transcendentals (powf, expf, exp2f, logf, log2f, log10f, sinf, cosf, acosf, atan2f) are not required by IEEE-754 to be identically rounded and vary by 1+ ULP across glibc, UCRT, libSystem, msun, Bionic, and musl.
+	// Evaluating in 53-bit binary64 (double) and narrowing once to 24-bit binary32 (float) provides a 29-bit rounding margin that yields 0-ULP agreement across platforms in practice (assuming default FE_TONEAREST rounding and FP contraction disabled).
+	// On 32-bit MSVC x86, the volatile float seal in det_narrow_f32() prevents x87 ST(0) extended-precision leakage across the double-to-float rounding boundary.
+	inline float det_narrow_f32(double x) noexcept
+	{
+#if defined(_MSC_VER) && defined(_M_IX86) && !defined(__clang__)
+		volatile float r = static_cast<float>(x);
+		return r;
+#else
+		return static_cast<float>(x);
+#endif
+	}
+
+	inline float det_powf(float x, float y) noexcept   { return det_narrow_f32(std::pow(static_cast<double>(x), static_cast<double>(y))); }
+	inline float det_expf(float x) noexcept            { return det_narrow_f32(std::exp(static_cast<double>(x))); }
+	inline float det_exp2f(float x) noexcept           { return det_narrow_f32(std::exp2(static_cast<double>(x))); }
+	inline float det_logf(float x) noexcept            { return det_narrow_f32(std::log(static_cast<double>(x))); }
+	inline float det_log2f(float x) noexcept           { return det_narrow_f32(std::log2(static_cast<double>(x))); }
+	inline float det_log10f(float x) noexcept          { return det_narrow_f32(std::log10(static_cast<double>(x))); }
+	inline float det_sinf(float x) noexcept            { return det_narrow_f32(std::sin(static_cast<double>(x))); }
+	inline float det_cosf(float x) noexcept            { return det_narrow_f32(std::cos(static_cast<double>(x))); }
+	inline float det_acosf(float x) noexcept           { return det_narrow_f32(std::acos(static_cast<double>(x))); }
+	inline float det_atan2f(float y, float x) noexcept { return det_narrow_f32(std::atan2(static_cast<double>(y), static_cast<double>(x))); }
+
 	inline bool do_excl_ranges_overlap(int la, int ha, int lb, int hb)
 	{
-		assert(la < ha && lb < hb);
+		BASIST_ASSERT(la < ha && lb < hb);
 		if ((ha <= lb) || (la >= hb)) return false;
 		return true;
 	}
@@ -526,7 +733,7 @@ namespace basisu
 		// Block-based formats
 		cETC1,				// ETC1
 		cETC1S,				// ETC1 (subset: diff colors only, no subblocks)
-		cETC2_RGB,			// ETC2 color block (basisu doesn't support ETC2 planar/T/H modes - just basic ETC1)
+		cETC2_RGB,			// ETC2 color block (unpack_block() decodes all ETC2 RGB modes; the transcoder's cTFETC2_RGB and ETC2 RGBA's color half may use all of them)
 		cETC2_RGBA,			// ETC2 EAC alpha block followed by ETC2 color block
 		cETC2_ALPHA,		// ETC2 EAC alpha block 
 		cBC1,				// DXT1
@@ -575,7 +782,25 @@ namespace basisu
 		cASTC_LDR_10x8,
 		cASTC_LDR_10x10,
 		cASTC_LDR_12x10,
-		cASTC_LDR_12x12
+		cASTC_LDR_12x12,
+
+		// The remaining ASTC HDR block size variants (HDR 4x4 and 6x6 are above), appended: the transcoder's cTFASTC_HDR_5x4_RGBA-cTFASTC_HDR_12x12_RGBA
+		// (standard ASTC HDR KTX2 files). HDR only (but may use LDR ASTC blocks internally).
+		cASTC_HDR_5x4,
+		cASTC_HDR_5x5,
+		cASTC_HDR_6x5,
+		cASTC_HDR_8x5,
+		cASTC_HDR_8x6,
+		cASTC_HDR_10x5,
+		cASTC_HDR_10x6,
+		cASTC_HDR_8x8,
+		cASTC_HDR_10x8,
+		cASTC_HDR_10x10,
+		cASTC_HDR_12x10,
+		cASTC_HDR_12x12,
+
+		// BC2 (DXT2/DXT3: explicit 4-bit-per-texel alpha block followed by a 4-color BC1/DXT1 block), appended.
+		cBC2
 	};
 
 	inline bool is_astc(texture_format fmt)
@@ -584,6 +809,18 @@ namespace basisu
 		{
 			case texture_format::cASTC_HDR_4x4:
 			case texture_format::cASTC_HDR_6x6:
+			case texture_format::cASTC_HDR_5x4:
+			case texture_format::cASTC_HDR_5x5:
+			case texture_format::cASTC_HDR_6x5:
+			case texture_format::cASTC_HDR_8x5:
+			case texture_format::cASTC_HDR_8x6:
+			case texture_format::cASTC_HDR_10x5:
+			case texture_format::cASTC_HDR_10x6:
+			case texture_format::cASTC_HDR_8x8:
+			case texture_format::cASTC_HDR_10x8:
+			case texture_format::cASTC_HDR_10x10:
+			case texture_format::cASTC_HDR_12x10:
+			case texture_format::cASTC_HDR_12x12:
 			case texture_format::cASTC_LDR_4x4:
 			case texture_format::cASTC_LDR_5x4:
 			case texture_format::cASTC_LDR_5x5:
@@ -611,6 +848,18 @@ namespace basisu
 		{
 			case texture_format::cASTC_HDR_4x4:
 			case texture_format::cASTC_HDR_6x6:
+			case texture_format::cASTC_HDR_5x4:
+			case texture_format::cASTC_HDR_5x5:
+			case texture_format::cASTC_HDR_6x5:
+			case texture_format::cASTC_HDR_8x5:
+			case texture_format::cASTC_HDR_8x6:
+			case texture_format::cASTC_HDR_10x5:
+			case texture_format::cASTC_HDR_10x6:
+			case texture_format::cASTC_HDR_8x8:
+			case texture_format::cASTC_HDR_10x8:
+			case texture_format::cASTC_HDR_10x10:
+			case texture_format::cASTC_HDR_12x10:
+			case texture_format::cASTC_HDR_12x12:
 				return true;
 			default:
 				break;
@@ -711,7 +960,7 @@ namespace basisu
 	// This is qwords per block for GPU formats, or not valid for uncompressed formats.
 	inline uint32_t get_qwords_per_block(texture_format fmt)
 	{
-		assert(is_block_based_texture_format(fmt));
+		BASIST_ASSERT(is_block_based_texture_format(fmt));
 
 		const uint32_t bytes_per_block = get_bytes_per_block_or_pixel(fmt);
 		return bytes_per_block >> 3;
@@ -719,7 +968,7 @@ namespace basisu
 
 	inline uint32_t get_block_width(texture_format fmt)
 	{
-		assert(is_block_based_texture_format(fmt));
+		BASIST_ASSERT(is_block_based_texture_format(fmt));
 
 		switch (fmt)
 		{
@@ -738,6 +987,18 @@ namespace basisu
 		case texture_format::cASTC_LDR_10x10: return 10;
 		case texture_format::cASTC_LDR_12x10: return 12;
 		case texture_format::cASTC_LDR_12x12: return 12;
+		case texture_format::cASTC_HDR_5x4: return 5;
+		case texture_format::cASTC_HDR_5x5: return 5;
+		case texture_format::cASTC_HDR_6x5: return 6;
+		case texture_format::cASTC_HDR_8x5: return 8;
+		case texture_format::cASTC_HDR_8x6: return 8;
+		case texture_format::cASTC_HDR_10x5: return 10;
+		case texture_format::cASTC_HDR_10x6: return 10;
+		case texture_format::cASTC_HDR_8x8: return 8;
+		case texture_format::cASTC_HDR_10x8: return 10;
+		case texture_format::cASTC_HDR_10x10: return 10;
+		case texture_format::cASTC_HDR_12x10: return 12;
+		case texture_format::cASTC_HDR_12x12: return 12;
 		default:
 			break;
 		}
@@ -746,7 +1007,7 @@ namespace basisu
 
 	inline uint32_t get_block_height(texture_format fmt)
 	{
-		assert(is_block_based_texture_format(fmt));
+		BASIST_ASSERT(is_block_based_texture_format(fmt));
 
 		switch (fmt)
 		{
@@ -763,6 +1024,17 @@ namespace basisu
 		case texture_format::cASTC_LDR_10x10: return 10;
 		case texture_format::cASTC_LDR_12x10: return 10;
 		case texture_format::cASTC_LDR_12x12: return 12;
+		case texture_format::cASTC_HDR_5x5: return 5;
+		case texture_format::cASTC_HDR_6x5: return 5;
+		case texture_format::cASTC_HDR_8x5: return 5;
+		case texture_format::cASTC_HDR_8x6: return 6;
+		case texture_format::cASTC_HDR_10x5: return 5;
+		case texture_format::cASTC_HDR_10x6: return 6;
+		case texture_format::cASTC_HDR_8x8: return 8;
+		case texture_format::cASTC_HDR_10x8: return 8;
+		case texture_format::cASTC_HDR_10x10: return 10;
+		case texture_format::cASTC_HDR_12x10: return 10;
+		case texture_format::cASTC_HDR_12x12: return 12;
 		default:
 			break;
 		}
@@ -776,6 +1048,18 @@ namespace basisu
 		case texture_format::cASTC_HDR_4x4:
 		case texture_format::cUASTC_HDR_4x4:
 		case texture_format::cASTC_HDR_6x6:
+		case texture_format::cASTC_HDR_5x4:
+		case texture_format::cASTC_HDR_5x5:
+		case texture_format::cASTC_HDR_6x5:
+		case texture_format::cASTC_HDR_8x5:
+		case texture_format::cASTC_HDR_8x6:
+		case texture_format::cASTC_HDR_10x5:
+		case texture_format::cASTC_HDR_10x6:
+		case texture_format::cASTC_HDR_8x8:
+		case texture_format::cASTC_HDR_10x8:
+		case texture_format::cASTC_HDR_10x10:
+		case texture_format::cASTC_HDR_12x10:
+		case texture_format::cASTC_HDR_12x12:
 		case texture_format::cBC6HSigned:
 		case texture_format::cBC6HUnsigned:
 		case texture_format::cRGBA_HALF:

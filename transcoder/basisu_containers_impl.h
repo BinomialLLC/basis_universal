@@ -1,7 +1,6 @@
 // basisu_containers_impl.h
 // Do not include directly
 
-#include <ctype.h>
 #include <exception>
 
 #ifdef _MSC_VER
@@ -19,7 +18,7 @@ namespace basisu
 #endif
 	void container_abort(const char* pMsg, ...)
 	{
-		assert(0);
+		BASIST_ASSERT(0);
 
 		va_list args;
 		va_start(args, pMsg);
@@ -40,31 +39,33 @@ namespace basisu
 
 	bool elemental_vector::increase_capacity(size_t min_new_capacity, bool grow_hint, size_t element_size, object_mover pMover, bool nofail_flag)
 	{
-		assert(m_size <= m_capacity);
-		assert(min_new_capacity >= m_size);
-		assert(element_size);
+		BASIST_ASSERT(m_size <= m_capacity);
+		BASIST_ASSERT(min_new_capacity >= m_size);
+		BASIST_ASSERT(element_size);
 		
-		// Basic sanity check min_new_capacity
-		if (!can_fit_into_size_t((uint64_t)min_new_capacity * element_size))
+		// Basic sanity check min_new_capacity (check the multiply itself: on 64-bit a uint64_t product can wrap) (defensive; implied by the limit check below)
+		if (mul_overflow_check(min_new_capacity, element_size))
 		{
 			if (nofail_flag)
 				return false;
 			
-			assert(0);
+			BASIST_ASSERT(0);
 
 			container_abort("elemental_vector::increase_capacity: requesting too many elements\n");
 		}
 
-		// Check for sane library limits
-		if (sizeof(void*) == sizeof(uint64_t))
+		// Check for sane library limits: 16 GB on 64-bit, ~1.99 GB on 32-bit
+		const uint64_t max_size_in_bytes = (sizeof(void*) == sizeof(uint64_t)) ? 0x400000000ULL : 0x7FFF0000U;
+		// Capacities must stay below max_capacity elements (0 if element_size is 0: always fails).
+		const uint64_t max_capacity = element_size ? (max_size_in_bytes / element_size) : 0;
+		if (min_new_capacity >= max_capacity)
 		{
-			// 16 GB
-			assert(min_new_capacity < (0x400000000ULL / element_size));
-		}
-		else
-		{
-			// ~1.99 GB
-			assert(min_new_capacity < (0x7FFF0000U / element_size));
+			if (nofail_flag)
+				return false;
+
+			BASIST_ASSERT(0);
+
+			container_abort("elemental_vector::increase_capacity: requested size exceeds the library limit\n");
 		}
 
 		// If vector is already large enough just return.
@@ -77,30 +78,39 @@ namespace basisu
 		{
 			new_capacity_u64 = helpers::next_pow2(new_capacity_u64);
 
-			if (!can_fit_into_size_t(new_capacity_u64))
+			// Don't let the rounding take the capacity to/past the library limit: clamp it to the largest allowed capacity, max_capacity - 1
+			// (>= min_new_capacity, which is < max_capacity here), so growth stays amortized near the limit. Otherwise the vector could later
+			// grow to a size that a copy (operator=, copy constructor) or reserve(size()) can't allocate.
+			if (new_capacity_u64 >= max_capacity)
+				new_capacity_u64 = maximum<uint64_t>(max_capacity - 1, min_new_capacity);
+
+			// next_pow2() wraps to 0 for values > 2^63 (defensive; unreachable given the limit check)
+			if ((new_capacity_u64 < min_new_capacity) || (!can_fit_into_size_t(new_capacity_u64)))
 			{
 				if (nofail_flag)
 					return false;
 
-				assert(0);
+				BASIST_ASSERT(0);
 
 				container_abort("elemental_vector::increase_capacity: vector too large\n");
 			}
 		}
 
-		const uint64_t desired_size_u64 = element_size * new_capacity_u64;
+		// new_capacity_u64 fits into a size_t here (it's min_new_capacity, or was checked above).
+		// Check the multiply itself, and never request 0 bytes (realloc(p, 0) may free p and return NULL) (defensive; unreachable given the limit check).
+		const size_t new_capacity = static_cast<size_t>(new_capacity_u64);
 
-		if (!can_fit_into_size_t(desired_size_u64))
+		if ((!new_capacity) || (!element_size) || (mul_overflow_check(new_capacity, element_size)))
 		{
 			if (nofail_flag)
 				return false;
 
-			assert(0);
+			BASIST_ASSERT(0);
 
 			container_abort("elemental_vector::increase_capacity: vector too large\n");
 		}
 
-		const size_t desired_size = static_cast<size_t>(desired_size_u64);
+		const size_t desired_size = new_capacity * element_size;
 						
 		size_t actual_size = 0;
 		BASISU_NOTE_UNUSED(actual_size);
@@ -114,7 +124,7 @@ namespace basisu
 				if (nofail_flag)
 					return false;
 
-				assert(0);
+				BASIST_ASSERT(0);
 
 				container_abort("elemental_vector::increase_capacity: realloc() failed allocating %zu bytes", desired_size);
 			}
@@ -139,7 +149,7 @@ namespace basisu
 				if (nofail_flag)
 					return false;
 
-				assert(0);
+				BASIST_ASSERT(0);
 
 				container_abort("elemental_vector::increase_capacity: malloc() failed allocating %zu bytes", desired_size);
 			}
@@ -165,8 +175,9 @@ namespace basisu
 #if BASISU_VECTOR_DETERMINISTIC
 		m_capacity = static_cast<size_t>(new_capacity_u64);
 #else
+		// Clamp the CRT's usable size below the library limit too (new_capacity_u64 <= max_capacity - 1, so this never shrinks the capacity).
 		if (actual_size > desired_size)
-			m_capacity = static_cast<size_t>(actual_size / element_size);
+			m_capacity = static_cast<size_t>(minimum<uint64_t>(actual_size / element_size, max_capacity - 1));
 		else
 			m_capacity = static_cast<size_t>(new_capacity_u64);
 #endif
@@ -219,7 +230,7 @@ namespace basisu
 		{
 			if (m_val != UINT64_MAX)
 			{
-				assert(m_count > 0);
+				BASIST_ASSERT(m_count > 0);
 				m_count--;
 			}
 		}
@@ -247,7 +258,7 @@ namespace basisu
 
 	static int irand32(int l, int h)
 	{
-		assert(l < h);
+		BASIST_ASSERT(l < h);
 		if (l >= h)
 			return l;
 
@@ -258,7 +269,7 @@ namespace basisu
 		uint32_t rnd_range = static_cast<uint32_t>((((uint64_t)range) * ((uint64_t)rnd)) >> 32U);
 
 		int result = l + rnd_range;
-		assert((result >= l) && (result < h));
+		BASIST_ASSERT((result >= l) && (result < h));
 		return result;
 	}
 
@@ -473,8 +484,39 @@ namespace basisu
 
 	// String formatting
 
+	void normalize_float_decimal_point_c_locale(std::string& s)
+	{
+		// printf's "%f"/"%g"/"%e"/"%E" output is [spaces][+|-]digits[<separator>digits*][(e|E)(+|-)digits][spaces], or inf/nan text.
+		// Only <separator> depends on LC_NUMERIC (no digit grouping without the ' flag), and in a multibyte locale it may be more than one byte.
+		auto is_digit = [](char c) { return (c >= '0') && (c <= '9'); };
+
+		size_t i = 0;
+		while ((i < s.size()) && (s[i] == ' '))
+			i++;
+		if ((i < s.size()) && ((s[i] == '-') || (s[i] == '+')))
+			i++;
+
+		const size_t int_start = i;
+		while ((i < s.size()) && is_digit(s[i]))
+			i++;
+
+		// inf/nan text (no digits), no fraction, or already '.' (the "C" locale): unchanged.
+		if ((i == int_start) || (i == s.size()) || (s[i] == '.') || (s[i] == 'e') || (s[i] == 'E') || (s[i] == ' '))
+			return;
+
+		size_t j = i;
+		while ((j < s.size()) && (!is_digit(s[j])) && (s[j] != 'e') && (s[j] != 'E') && (s[j] != ' '))
+			j++;
+
+		s.replace(i, j - i, ".");
+	}
+
 	bool fmt_variant::to_string(std::string& res, std::string& fmt) const
 	{
+		// ASCII only, not <cctype>: isdigit()/isalpha() depend on the C locale and are undefined for negative char values (bytes >= 0x80).
+		auto is_ascii_digit = [](int c) { return (c >= '0') && (c <= '9'); };
+		auto is_ascii_alpha = [](int c) { return ((c >= 'a') && (c <= 'z')) || ((c >= 'A') && (c <= 'Z')); };
+
 		res.resize(0);
 
 		// Scan for allowed formatting characters.
@@ -482,10 +524,10 @@ namespace basisu
 		{
 			const char c = fmt[i];
 
-			if (isdigit(c) || (c == '.') || (c == ' ') || (c == '#') || (c == '+') || (c == '-'))
+			if (is_ascii_digit(c) || (c == '.') || (c == ' ') || (c == '#') || (c == '+') || (c == '-'))
 				continue;
 
-			if (isalpha(c))
+			if (is_ascii_alpha(c))
 			{
 				if ((i + 1) == fmt.size())
 					continue;
@@ -521,7 +563,7 @@ namespace basisu
 			if (fmt.size())
 			{
 				int e = fmt.back();
-				if (isalpha(e))
+				if (is_ascii_alpha(e))
 				{
 					if ((e != 'x') && (e != 'X') && (e != 'i') && (e != 'd') && (e != 'u'))
 						return false;
@@ -544,7 +586,7 @@ namespace basisu
 			if (fmt.size())
 			{
 				int e = fmt.back();
-				if (isalpha(e))
+				if (is_ascii_alpha(e))
 				{
 					if ((e != 'x') && (e != 'X') && (e != 'i') && (e != 'd') && (e != 'u'))
 						return false;
@@ -567,7 +609,7 @@ namespace basisu
 			if (fmt.size())
 			{
 				int e = fmt.back();
-				if (isalpha(e))
+				if (is_ascii_alpha(e))
 				{
 					if (e == 'x')
 					{
@@ -600,7 +642,7 @@ namespace basisu
 			if (fmt.size())
 			{
 				int e = fmt.back();
-				if (isalpha(e))
+				if (is_ascii_alpha(e))
 				{
 					if (e == 'x')
 					{
@@ -633,7 +675,7 @@ namespace basisu
 			if (fmt.size())
 			{
 				int e = fmt.back();
-				if (isalpha(e))
+				if (is_ascii_alpha(e))
 				{
 					if ((e != 'f') && (e != 'g') && (e != 'e') && (e != 'E'))
 						return false;
@@ -649,6 +691,7 @@ namespace basisu
 			{
 				res = string_format("%f", m_flt);
 			}
+			normalize_float_decimal_point_c_locale(res);
 			break;
 		}
 		case variant_type::cDbl:
@@ -656,7 +699,7 @@ namespace basisu
 			if (fmt.size())
 			{
 				int e = fmt.back();
-				if (isalpha(e))
+				if (is_ascii_alpha(e))
 				{
 					if ((e != 'f') && (e != 'g') && (e != 'e') && (e != 'E'))
 						return false;
@@ -672,6 +715,7 @@ namespace basisu
 			{
 				res = string_format("%f", m_dbl);
 			}
+			normalize_float_decimal_point_c_locale(res);
 			break;
 		}
 		case variant_type::cStrPtr:
@@ -713,7 +757,7 @@ namespace basisu
 		// Must specify a format string
 		if (!pFmt)
 		{
-			assert(0);
+			BASIST_ASSERT(0);
 			return false;
 		}
 
@@ -723,7 +767,7 @@ namespace basisu
 		{
 			if (variants.size())
 			{
-				assert(0);
+				BASIST_ASSERT(0);
 				return false;
 			}
 			return true;
@@ -754,13 +798,13 @@ namespace basisu
 
 					if (variant_index >= variants.size())
 					{
-						assert(0);
+						BASIST_ASSERT(0);
 						return false;
 					}
 
 					if (!variants[variant_index].to_string(tmp, var_fmt))
 					{
-						assert(0);
+						BASIST_ASSERT(0);
 						return false;
 					}
 
@@ -773,7 +817,7 @@ namespace basisu
 					// Check for forbidden formatting characters.
 					if ((c == '*') || (c == 'n') || (c == '%'))
 					{
-						assert(0);
+						BASIST_ASSERT(0);
 						return false;
 					}
 
@@ -802,13 +846,13 @@ namespace basisu
 
 		if (inside_brackets)
 		{
-			assert(0);
+			BASIST_ASSERT(0);
 			return false;
 		}
 
 		if (variant_index != variants.size())
 		{
-			assert(0);
+			BASIST_ASSERT(0);
 			return false;
 		}
 

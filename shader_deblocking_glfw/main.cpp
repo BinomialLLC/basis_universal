@@ -35,6 +35,7 @@
 #include <GLFW/glfw3.h>
 
 #include "basisu_transcoder.h"
+#include "../encoder/basisu_debug_build.h"
 
 // Set to 1 to enable GL debug contexts and more GL error checking
 #define ENABLE_GL_DEBUG 1
@@ -376,8 +377,10 @@ static std::string ktx2_format_name(basist::ktx2_transcoder& tc) {
     if (tc.is_xuastc_ldr()) { snprintf(buf,sizeof(buf),"XUASTC LDR %dx%d",bw,bh); return buf; }
     if (tc.is_astc_ldr())   { snprintf(buf,sizeof(buf),"ASTC LDR %dx%d",bw,bh); return buf; }
     if (tc.is_xubc7()) return "XUBC7";
-    if (tc.is_hdr_4x4()) return "UASTC HDR 4x4";
+    if (tc.is_bc()) return basist::basis_get_tex_format_name(tc.get_basis_tex_format()); // standard BC1-5/BC7/BC6H KTX2 files
+    if (tc.is_hdr_4x4()) return (tc.get_basis_tex_format() == basist::basis_tex_format::cASTC_HDR_4x4) ? "ASTC HDR 4x4" : "UASTC HDR 4x4"; // standard ASTC HDR 4x4 KTX2 files or UASTC HDR 4x4
     if (tc.is_hdr_6x6()) { snprintf(buf,sizeof(buf),"HDR 6x6 %dx%d",bw,bh); return buf; }
+    if (basist::basis_tex_format_is_std_astc_hdr(tc.get_basis_tex_format())) { snprintf(buf,sizeof(buf),"ASTC HDR %dx%d",bw,bh); return buf; } // standard ASTC HDR 5x4-12x12 KTX2 files (4x4 is handled above)
     if (tc.is_hdr()) return "HDR";
     snprintf(buf,sizeof(buf),"basis_fmt %d",(int)tc.get_basis_tex_format());
     return buf;
@@ -731,6 +734,8 @@ static void set_uniforms() {
 }
 
 int main(int argc, char** argv) {
+    basisu_print_debug_build_banner(); // first line of Debug builds: "DEBUG build (assertions enabled)" (encoder/basisu_debug_build.h)
+
     // First non-flag argument is the .ktx2 path. Optional --astc/--bc7/--etc2/--rgba32
     // flags set a PREFERRED GPU format (used if available, else the default ladder).
     std::string ktx2_path;
@@ -756,7 +761,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    basist::basisu_transcoder_init();
+    basist::basisu_transcoder_init(true);
 
     // Report GLFW errors with the code + description (the biggest aid when window/
     // context creation fails on a new platform). Safe to set before glfwInit.

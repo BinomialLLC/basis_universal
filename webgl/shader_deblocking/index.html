@@ -76,6 +76,11 @@
          position: fixed;
          top: calc(112px + env(safe-area-inset-top));
          left: calc(8px + env(safe-area-inset-left));
+         display: flex;
+         align-items: center;
+         flex-wrap: wrap;
+         gap: 6px;
+         max-width: calc(100vw - 16px - env(safe-area-inset-left) - env(safe-area-inset-right));
          pointer-events: auto;
          font-size: 13px;
       }
@@ -83,12 +88,28 @@
          background: #303030;
          color: #e0e0e0;
          border: 1px solid #555;
+         border-radius: 5px;
          font-family: inherit;
          font-size: 16px;     /* >=16px stops iOS auto-zoom on focus */
          padding: 8px 10px;
          min-height: 44px;
          touch-action: manipulation;
       }
+      #controls button {
+         background: #303030;
+         color: #e0e0e0;
+         border: 1px solid #555;
+         border-radius: 5px;
+         font-family: inherit;
+         font-size: 13px;
+         padding: 8px 12px;
+         min-height: 44px;
+         white-space: nowrap;
+         cursor: pointer;
+         touch-action: manipulation;
+      }
+      @media (hover: hover) { #controls button:hover { background: #3a3a3a; border-color: #7aa8ff; } }
+      #controls button:active { background: #454545; }
       #error {
          position: fixed;
          left: 50%;
@@ -99,6 +120,155 @@
          max-width: 80vw;
          text-align: center;
          display: none;
+      }
+
+      /* Licenses modal dialog (dark-themed to harmonize with the shader viewport) */
+      dialog.licenses-dialog {
+         box-sizing: border-box;
+         max-width: min(820px, calc(100vw - 24px));
+         max-height: calc(100vh - 24px);
+         max-height: min(88vh, calc(100dvh - 24px));
+         padding: 0;
+         border: 1px solid #444b57;
+         border-radius: 12px;
+         background: #1b2028;
+         color: #e6ebf2;
+         font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+         font-size: 13.5px;
+         line-height: 1.48;
+         overflow: hidden;
+         overflow-wrap: anywhere;
+         z-index: 100;
+      }
+      dialog.licenses-dialog[open] {
+         display: flex;
+         flex-direction: column;
+      }
+      dialog.licenses-dialog::backdrop {
+         background: rgba(0, 0, 0, 0.62);
+      }
+      dialog.licenses-dialog a { color: #7aa8ff; text-decoration: none; }
+      dialog.licenses-dialog a:hover { text-decoration: underline; }
+      dialog.licenses-dialog code {
+         font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+         font-size: 12px;
+         padding: 1px 4px;
+         border-radius: 4px;
+         background: #12151a;
+      }
+      dialog.licenses-dialog button {
+         min-height: 32px;
+         padding: 0 12px;
+         border-radius: 7px;
+         border: 1px solid #3c4454;
+         background: #252b36;
+         color: #e6ebf2;
+         font: inherit;
+         cursor: pointer;
+         touch-action: manipulation;
+      }
+      @media (hover: hover) { dialog.licenses-dialog button:hover { border-color: #7aa8ff; } }
+      .dialog-header {
+         display: flex;
+         align-items: center;
+         justify-content: space-between;
+         gap: 12px;
+         padding: 14px 20px;
+         border-bottom: 1px solid #2c3340;
+         flex: 0 0 auto;
+      }
+      .dialog-header h2 { margin: 0; font-size: 16px; }
+      .dialog-close-x {
+         min-height: 28px !important;
+         min-width: 28px;
+         padding: 0 !important;
+         display: inline-flex;
+         align-items: center;
+         justify-content: center;
+         font-size: 18px !important;
+         line-height: 1;
+         background: #12151a !important;
+         color: #9aa4b5 !important;
+      }
+      @media (hover: hover) { .dialog-close-x:hover { color: #e6ebf2 !important; border-color: #7aa8ff !important; } }
+      .dialog-body {
+         padding: 14px 20px;
+         overflow-y: auto;
+         flex: 1 1 auto;
+         -webkit-overflow-scrolling: touch;
+      }
+      .dialog-footer {
+         display: flex;
+         justify-content: flex-end;
+         gap: 8px;
+         padding: 12px 20px;
+         border-top: 1px solid #2c3340;
+         background: #1b2028;
+         flex: 0 0 auto;
+      }
+      .license-callout {
+         padding: 10px 12px;
+         border-radius: 8px;
+         border: 1px solid #2c3340;
+         background: #12151a;
+         margin: 0 0 14px;
+      }
+      .license-callout p { margin: 4px 0; }
+      .license-callout p:first-child { margin-top: 0; }
+      .license-callout p:last-child { margin-bottom: 0; }
+      .license-section { margin: 16px 0 0; }
+      .license-section:first-child { margin-top: 0; }
+      .license-section h3 {
+         margin: 0 0 6px;
+         font-size: 14px;
+         font-weight: 600;
+         color: #e6ebf2;
+         display: flex;
+         align-items: center;
+         gap: 8px;
+         flex-wrap: wrap;
+      }
+      .license-note { color: #9aa4b5; font-size: 12.5px; margin: 4px 0 10px; }
+      .license-list { display: flex; flex-direction: column; gap: 8px; }
+      .license-item {
+         border: 1px solid #2c3340;
+         border-radius: 8px;
+         padding: 10px 12px;
+         background: #12151a;
+      }
+      .license-item-head {
+         display: flex;
+         align-items: baseline;
+         justify-content: space-between;
+         gap: 8px;
+         flex-wrap: wrap;
+         margin-bottom: 4px;
+      }
+      .license-title { font-weight: 600; color: #e6ebf2; }
+      .license-tag {
+         display: inline-block;
+         border-radius: 999px;
+         padding: 1px 8px;
+         font-size: 11px;
+         font-weight: 600;
+         white-space: nowrap;
+         background: #1f2d47;
+         color: #7aa8ff;
+      }
+      .license-tag.pd { background: #163223; color: #6fd49c; }
+      .license-tag.warn { background: #3b2f13; color: #f2c66d; }
+      .license-meta {
+         display: grid;
+         grid-template-columns: max-content 1fr;
+         gap: 2px 10px;
+         margin: 4px 0 0;
+         font-size: 12.5px;
+      }
+      .license-meta dt { color: #9aa4b5; font-weight: 500; }
+      .license-meta dd { margin: 0; min-width: 0; }
+      @media (max-width: 520px) {
+         .license-meta { grid-template-columns: 1fr; gap: 1px; }
+         .license-meta dt { margin-top: 4px; }
       }
    </style>
 </head>
@@ -122,13 +292,80 @@
          <option value="assets/kodim01.ktx2">kodim01.ktx2</option>
          <option value="assets/kodim03.ktx2">kodim03.ktx2</option>
          <option value="assets/kodim23.ktx2" selected>kodim23.ktx2</option>
-         <option value="assets/tng.ktx2">tng.ktx2 (8x8, mipped)</option>
-         <option value="assets/tng2.ktx2">tng2.ktx2 (8x8, mipped, 1000h)</option>
-         <option value="assets/tng3.ktx2">tng3.ktx2 (12x12, mipped)</option>
+         <option value="assets/mars.ktx2">mars.ktx2 (8x8, mipped)</option>
+         <option value="assets/mars2.ktx2">mars2.ktx2 (8x8, mipped, 1000h)</option>
+         <option value="assets/mars3.ktx2">mars3.ktx2 (12x12, mipped)</option>
          <option value="assets/frymire.ktx2">frymire.ktx2</option>
          <option value="assets/frymire2.ktx2">frymire2.ktx2</option>
       </select>
+      <button type="button" id="btn-licenses" aria-haspopup="dialog" aria-controls="licenses-dialog">Licenses</button>
    </div>
+
+   <dialog id="licenses-dialog" class="licenses-dialog" aria-labelledby="licenses-dialog-title" aria-describedby="licenses-dialog-desc">
+      <div class="dialog-header">
+         <h2 id="licenses-dialog-title">Asset Licenses &amp; Attributions</h2>
+         <button type="button" id="btn-licenses-close-x" class="dialog-close-x" aria-label="Close licenses dialog">&times;</button>
+      </div>
+      <div id="licenses-dialog-body" class="dialog-body">
+         <section class="license-section" aria-labelledby="lic-sec-software">
+            <h3 id="lic-sec-software">Software vs. Test Textures</h3>
+            <div id="licenses-dialog-desc" class="license-callout">
+               <p><b>Basis Universal software:</b> The Basis Universal codec, transcoder, and this WebGL2 shader deblocking sample (Binomial LLC, <a href="https://github.com/BinomialLLC/basis_universal" target="_blank" rel="noopener noreferrer">GitHub</a>) are licensed under the <a href="https://www.apache.org/licenses/LICENSE-2.0" target="_blank" rel="noopener noreferrer">Apache License 2.0</a>.</p>
+               <p><b>Test texture assets:</b> The textures in <code>webgl/shader_deblocking/assets/</code> are <b>not required</b> to build or use Basis Universal and are not copyrighted or owned by Binomial LLC. See <code>../image_license.txt</code> for details.</p>
+            </div>
+         </section>
+
+         <section class="license-section" aria-labelledby="lic-sec-pd">
+            <h3 id="lic-sec-pd">Public Domain U.S. Government Assets</h3>
+            <div class="license-list">
+               <article class="license-item">
+                  <div class="license-item-head">
+                     <span class="license-title">JPL Visions of the Future: Mars &mdash; <code>mars.ktx2</code>, <code>mars2.ktx2</code>, <code>mars3.ktx2</code></span>
+                     <span class="license-tag pd">Public Domain (PD-USGov-NASA)</span>
+                  </div>
+                  <dl class="license-meta">
+                     <dt>Creator / credit</dt><dd>NASA Jet Propulsion Laboratory (<em>JPL Visions of the Future: Mars</em>)</dd>
+                     <dt>Source</dt><dd><a href="https://commons.wikimedia.org/wiki/File:JPL_Visions_of_the_Future,_Mars.jpg" target="_blank" rel="noopener noreferrer">Wikimedia Commons &mdash; JPL_Visions_of_the_Future,_Mars.jpg</a></dd>
+                     <dt>License</dt><dd>Public Domain (<code>PD-USGov-NASA</code>; U.S. Government work)</dd>
+                     <dt>Assets</dt><dd><code>mars.ktx2</code> (700&times;999 XUASTC LDR 8&times;8, <code>DeblockFilterID=1</code>), <code>mars2.ktx2</code> (700&times;1000 RGBA XUASTC LDR 8&times;8, <code>DeblockFilterID=1</code>), <code>mars3.ktx2</code> (700&times;1000 RGBA XUASTC LDR 12&times;12, <code>DeblockFilterID=1</code>).</dd>
+                  </dl>
+               </article>
+            </div>
+         </section>
+
+         <section class="license-section" aria-labelledby="lic-sec-legacy">
+            <h3 id="lic-sec-legacy">Legacy Academic Image-Compression Benchmark Assets</h3>
+            <p class="license-note">Classic academic image-compression reference textures included solely for visual shader-deblocking comparison.</p>
+            <div class="license-list">
+               <article class="license-item">
+                  <div class="license-item-head">
+                     <span class="license-title">Kodak Photo CD Sampler &mdash; <code>kodim01.ktx2</code>, <code>kodim03.ktx2</code>, <code>kodim23.ktx2</code></span>
+                     <span class="license-tag warn">Kodak Photo CD Sampler</span>
+                  </div>
+                  <dl class="license-meta">
+                     <dt>Origin &amp; Terms</dt><dd>Kodak Photo CD Photo Sampler (Eastman Kodak Company) &mdash; <a href="https://www.math.purdue.edu/~lucier/PHOTO_CD/RIGHTS/RIGHTS.USE" target="_blank" rel="noopener noreferrer"><code>RIGHTS.USE</code></a> (permits electronic imaging use by authorized holders with photographer picture credits).</dd>
+                     <dt>Photographers</dt><dd><code>kodim01.ktx2</code> (Stone building): <strong>Don Cochran</strong>; <code>kodim03.ktx2</code> (Hats): <strong>Don Cochran</strong>; <code>kodim23.ktx2</code> (Two macaws): <strong>Steve Kelly</strong>.</dd>
+                  </dl>
+               </article>
+
+               <article class="license-item">
+                  <div class="license-item-head">
+                     <span class="license-title">Frymire &mdash; <code>frymire.ktx2</code>, <code>frymire2.ktx2</code></span>
+                     <span class="license-tag warn">Academic Benchmark</span>
+                  </div>
+                  <dl class="license-meta">
+                     <dt>Author</dt><dd>William Frymire &mdash; <em>&ldquo;Rex&rdquo;</em> (1992 CorelDRAW vector illustration, 1118&times;1105)</dd>
+                     <dt>Source</dt><dd><a href="https://links.uwaterloo.ca/oldwebsite/colorset.base.html" target="_blank" rel="noopener noreferrer">University of Waterloo BragZone ColorSet</a> (<code>frymire.tif</code>; legacy academic image-compression benchmark)</dd>
+                     <dt>Assets</dt><dd><code>frymire.ktx2</code>, <code>frymire2.ktx2</code></dd>
+                  </dl>
+               </article>
+            </div>
+         </section>
+      </div>
+      <div class="dialog-footer">
+         <button type="button" id="btn-licenses-close">Close</button>
+      </div>
+   </dialog>
 
    <div id="error"></div>
 

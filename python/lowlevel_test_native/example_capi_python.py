@@ -311,14 +311,13 @@ def transcode_ktx2_file(ktx2_data: bytes) -> int:
 
                 # 1) Transcode to RGBA32 and write TGA
                 tga_name = f"transcoded_{level_index}_{layer_index}_{face_index}.tga"
-                trans_size_rgba = bt.basis_compute_transcoded_image_size_in_bytes(TF.TF_RGBA32, ow, oh)
-                assert trans_size_rgba > 0
+                # Buffer size in bytes (for alloc()), and in the unit ktx2_transcode_image_level() takes: blocks (GPU formats)
+                # or pixels (uncompressed), NOT bytes -- it's used as a buffer-overrun guard. For RGBA32 that's the pixel count.
+                trans_size_rgba = bt.ktx2_get_level_transcoded_size_in_bytes(ktx2_handle, level_index, layer_index, face_index, TF.TF_RGBA32)
+                rgba_buf_pixels = bt.ktx2_get_level_transcoded_size_in_blocks_or_pixels(ktx2_handle, level_index, layer_index, face_index, TF.TF_RGBA32)
+                assert trans_size_rgba > 0 and rgba_buf_pixels > 0
                 rgba_ofs = bt.alloc(trans_size_rgba)
                 print(f"  RGBA buf ofs=0x{rgba_ofs:x}, size={trans_size_rgba}")
-
-                # The transcoder wants the output buffer size in blocks (GPU formats) or pixels (uncompressed),
-                # NOT bytes -- it's used as a buffer-overrun guard. For RGBA32 that's the pixel count.
-                rgba_buf_pixels = trans_size_rgba // bt.basis_get_bytes_per_block_or_pixel(TF.TF_RGBA32)
 
                 decode_flags = 0
                 ok = bt.ktx2_transcode_image_level(
@@ -347,13 +346,12 @@ def transcode_ktx2_file(ktx2_data: bytes) -> int:
                 target_tf = bt.basis_get_transcoder_texture_format_from_basis_tex_format(basis_tex_format)
                 print(f"  Target ASTC TF={target_tf}")
 
-                trans_size_astc = bt.basis_compute_transcoded_image_size_in_bytes(target_tf, ow, oh)
-                assert trans_size_astc > 0
+                # Buffer size in bytes, and in blocks (not bytes) for ktx2_transcode_image_level().
+                trans_size_astc = bt.ktx2_get_level_transcoded_size_in_bytes(ktx2_handle, level_index, layer_index, face_index, target_tf)
+                astc_buf_blocks = bt.ktx2_get_level_transcoded_size_in_blocks_or_pixels(ktx2_handle, level_index, layer_index, face_index, target_tf)
+                assert trans_size_astc > 0 and astc_buf_blocks > 0
                 astc_ofs = bt.alloc(trans_size_astc)
                 print(f"  ASTC buf ofs=0x{astc_ofs:x}, size={trans_size_astc}")
-
-                # Buffer size in blocks (not bytes) -- ASTC is 16 bytes/block.
-                astc_buf_blocks = trans_size_astc // bt.basis_get_bytes_per_block_or_pixel(target_tf)
 
                 ok = bt.ktx2_transcode_image_level(
                     ktx2_handle,
@@ -389,12 +387,13 @@ def transcode_ktx2_file(ktx2_data: bytes) -> int:
 def main():
     print("example_capi_python:")
 
-    # Init encoder (which initializes transcoder)
+    # Init the encoder module. bu and bt are separate binaries with separate transcoder state, so
+    # the transcoder module must be initialized too (True = OK to use SIMD if available).
     print("Calling bu.init() ...")
     bu.init()
 
     print("Calling bt.init() ...")
-    bt.init()
+    bt.init(True)
 
     # Optional debug control if bound
     if hasattr(bu, "enable_debug_printf"):

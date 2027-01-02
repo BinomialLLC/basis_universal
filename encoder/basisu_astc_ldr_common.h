@@ -232,8 +232,15 @@ namespace astc_ldr
 			uint32_t m_mapping_index;
 			float m_dist;
 
-			bool operator< (const result& rhs) const { return m_dist < rhs.m_dist; }
-			bool operator> (const result& rhs) const { return m_dist > rhs.m_dist; }
+			bool operator< (const result& rhs) const
+			{
+				if (m_dist != rhs.m_dist)
+					return m_dist < rhs.m_dist;
+				if (m_pat_index != rhs.m_pat_index)
+					return m_pat_index < rhs.m_pat_index;
+				return m_mapping_index < rhs.m_mapping_index;
+			}
+			bool operator> (const result& rhs) const { return rhs < *this; }
 		};
 
 		class result_queue
@@ -437,6 +444,215 @@ namespace astc_ldr
 		const pixel_stats_t& pixel_stats, const cem_encode_params& enc_params,
 		uint32_t endpoint_ise_range, uint32_t weight_ise_range,
 		vec4F& low_endpoint, vec4F& high_endpoint, float& s, float* pWeights0, float* pWeights1, uint32_t flags = 0);
+
+	// ---- First-class stratified random valid ASTC / XUASTC logical block generator ------------------------------------------
+	// Requires basisu_encoder_init() to have been called.
+	// Hard invariant: generate() / generate_packed() / generate_random_log_astc_block() / generate_random_astc_block()
+	// unconditionally pack and unpack-verify every emitted block and can ONLY return true if the block is 100% spec-valid
+	// and packable (plus strictly XUASTC trial-mode valid in cRandomASTCModeXUASTCLDR).
+
+	enum random_log_astc_block_mode : uint32_t
+	{
+		cRandomASTCModeFullLDR   = 0, // Full 2D ASTC LDR (all 10 LDR CEMs, 1-4 subsets, 1-3 subset dual-plane, optimal + suboptimal + heterogeneous 2-class CEMs, LDR void-extent)
+		cRandomASTCModeXUASTCLDR = 1, // Strict XUASTC LDR (draws directly from basist::astc_ldr_t::g_encoder_trial_modes[bs_idx] + LDR void-extent; canonical unique partition seeds)
+		cRandomASTCModeFullHDR   = 2, // Full 2D ASTC HDR (all 6 HDR CEMs {2,3,7,11,14,15}, 1-4 subsets, 1-3 subset dual-plane, optimal + suboptimal + heterogeneous 2-class HDR CEMs, HDR void-extent)
+		cRandomASTCModeFullMixed = 3  // Full 2D ASTC LDR+HDR mixture (all 16 CEMs including mixed LDR+HDR 2-class multi-partition blocks + LDR & HDR void-extent)
+	};
+
+	struct random_log_astc_block_params
+	{
+		random_log_astc_block_mode m_mode = cRandomASTCModeFullLDR;
+
+		// Partition count constraints (intersected with legal [1..4] in ASTC, [1..3] in XUASTC)
+		uint32_t m_min_partitions = 1;
+		uint32_t m_max_partitions = 4;
+
+		// Plane & dual-plane CCS constraints
+		bool     m_allow_single_plane = true;
+		bool     m_allow_dual_plane   = true;
+		uint32_t m_allowed_ccs_mask   = 0xFu;   // bits 0..3 for CCS 0..3
+
+		// Void-extent constraints
+		bool     m_allow_void_extent  = true;
+		bool     m_only_void_extent   = false;  // when true, ONLY emit void-extent solid blocks
+
+		// CEM & multi-partition encoding constraints
+		uint32_t m_allowed_cem_mask          = 0xFFFFu; // bits 0..15 for CEM 0..15
+		bool     m_allow_homogeneous_optimal = true;    // 2..4 subsets, all CEMs equal, optimal 6-bit CEM encoding
+		bool     m_allow_suboptimal_cem      = true;    // 2..4 subsets, all CEMs equal, m_uses_suboptimal_cem_encoding = true
+		bool     m_allow_heterogeneous_cems  = true;    // 2..4 subsets, >=2 distinct CEMs within 2 adjacent classes
+
+		// Weight grid & weight BISE range constraints
+		uint32_t m_min_grid_width          = 2;
+		uint32_t m_max_grid_width          = 12;
+		uint32_t m_min_grid_height         = 2;
+		uint32_t m_max_grid_height         = 12;
+		uint32_t m_allowed_weight_ise_mask = 0xFFFu;    // bits 0..11 for BISE_2_LEVELS..BISE_32_LEVELS
+
+		// Target HDR block percentage in cRandomASTCModeFullMixed (0..100, default 35; 0 => LDR only, 100 => HDR/mixed-HDR only)
+		uint32_t m_hdr_pct = 35;
+
+		// FP16 HDR void-extent control:
+		// true (default): forbids NaN, +/-Inf, and negative FP16 values (all HDR void-extent channels are non-negative finite [0x0000..0x7BFF]).
+		// false: allows negative finite FP16, -0.0, +/-Inf, and NaNs in HDR void-extent (unpack hard-gate uses reject_void_extent_nan_infs=false).
+		bool     m_forbid_hdr_nan_inf_neg = true;
+
+		// Testing helper: when true, poisons unused m_weights[] / m_endpoints[] / m_color_endpoint_modes[] / m_user_mode
+		// (respecting the m_weights/m_solid_color union on solid blocks) to catch SIMD lane leaks in decoders.
+		bool     m_poison_unused_slots = false;
+
+		bool operator==(const random_log_astc_block_params& rhs) const
+		{
+			return (m_mode == rhs.m_mode) &&
+				(m_min_partitions == rhs.m_min_partitions) &&
+				(m_max_partitions == rhs.m_max_partitions) &&
+				(m_allow_single_plane == rhs.m_allow_single_plane) &&
+				(m_allow_dual_plane == rhs.m_allow_dual_plane) &&
+				(m_allowed_ccs_mask == rhs.m_allowed_ccs_mask) &&
+				(m_allow_void_extent == rhs.m_allow_void_extent) &&
+				(m_only_void_extent == rhs.m_only_void_extent) &&
+				(m_allowed_cem_mask == rhs.m_allowed_cem_mask) &&
+				(m_allow_homogeneous_optimal == rhs.m_allow_homogeneous_optimal) &&
+				(m_allow_suboptimal_cem == rhs.m_allow_suboptimal_cem) &&
+				(m_allow_heterogeneous_cems == rhs.m_allow_heterogeneous_cems) &&
+				(m_min_grid_width == rhs.m_min_grid_width) &&
+				(m_max_grid_width == rhs.m_max_grid_width) &&
+				(m_min_grid_height == rhs.m_min_grid_height) &&
+				(m_max_grid_height == rhs.m_max_grid_height) &&
+				(m_allowed_weight_ise_mask == rhs.m_allowed_weight_ise_mask) &&
+				(m_hdr_pct == rhs.m_hdr_pct) &&
+				(m_forbid_hdr_nan_inf_neg == rhs.m_forbid_hdr_nan_inf_neg) &&
+				(m_poison_unused_slots == rhs.m_poison_unused_slots);
+		}
+
+		bool operator!=(const random_log_astc_block_params& rhs) const { return !(*this == rhs); }
+	};
+
+	// Pre-built stratified sampler for fast, zero-allocation, thread-safe random ASTC/XUASTC block generation.
+	class random_astc_block_sampler
+	{
+	public:
+		random_astc_block_sampler() = default;
+
+		// Builds filtered, stratified legal config tables for (block_width, block_height, params).
+		// Requires basisu_encoder_init() (and BASISD_SUPPORT_XUASTC != 0 for cRandomASTCModeXUASTCLDR).
+		// Returns false if args/constraints are invalid or leave zero legal packable configs.
+		bool init(uint32_t block_width, uint32_t block_height, const random_log_astc_block_params& params = random_log_astc_block_params());
+
+		void clear();
+
+		bool is_valid() const { return !m_ldr_strata.empty() || !m_hdr_strata.empty(); }
+		uint32_t get_block_width() const { return m_block_width; }
+		uint32_t get_block_height() const { return m_block_height; }
+		uint32_t get_num_ldr_strata() const { return m_ldr_strata.size_u32(); }
+		uint32_t get_num_hdr_strata() const { return m_hdr_strata.size_u32(); }
+		const random_log_astc_block_params& get_params() const { return m_params; }
+
+		// Stateless, thread-safe, O(1) per sample.
+		// Unconditionally packs & unpack-verifies the block; returns true ONLY if 100% valid & packable.
+		bool generate(
+			uint64_t sample_index,
+			uint64_t seed,
+			astc_helpers::log_astc_block& out_blk,
+			int* pOut_xuastc_tm_index = nullptr) const;
+
+		bool generate_packed(
+			uint64_t sample_index,
+			uint64_t seed,
+			astc_helpers::log_astc_block& out_log_blk,
+			astc_helpers::astc_block& out_phys_blk,
+			int* pOut_xuastc_tm_index = nullptr) const;
+
+	private:
+		enum stratum_kind : uint8_t
+		{
+			cStratumVoidExtentLDR = 0,
+			cStratumVoidExtentHDR = 1,
+			cStratumASTCConfig    = 2,
+			cStratumXUASTCTrial   = 3
+		};
+
+		struct astc_config_entry
+		{
+			uint8_t m_gw;
+			uint8_t m_gh;
+			uint8_t m_w_ise;
+			uint8_t m_e_ise;
+			uint8_t m_num_parts;
+			uint8_t m_dual_plane;
+			uint8_t m_suboptimal;
+			uint8_t m_total_cem_vals;
+			uint32_t m_tuple_start; // index into m_cem_tuples
+			uint32_t m_tuple_count;
+		};
+
+		struct cem_tuple
+		{
+			uint8_t m_cems[4];
+		};
+
+		struct xuastc_entry
+		{
+			uint32_t m_tm_index;
+			uint8_t  m_cem; // actual CEM (incl. 9 and 13 expanded from 8 and 12)
+		};
+
+		struct sub_bucket
+		{
+			basisu::vector<astc_config_entry> m_astc_entries;
+			basisu::vector<xuastc_entry>      m_xuastc_entries;
+		};
+
+		struct stratum
+		{
+			stratum_kind m_kind = cStratumASTCConfig;
+			basisu::vector<sub_bucket> m_sub_buckets; // 1 for simple strata; up to 4 for multi-part optimal/suboptimal/hetero/mixed
+		};
+
+		uint32_t m_block_width = 0;
+		uint32_t m_block_height = 0;
+		int      m_block_size_index = -1;
+		random_log_astc_block_params m_params;
+		uint8_t  m_active_ccs[4] = { 0, 1, 2, 3 };
+		uint32_t m_num_active_ccs = 0;
+
+		basisu::vector<cem_tuple> m_cem_tuples;
+		basisu::vector<stratum>   m_ldr_strata;
+		basisu::vector<stratum>   m_hdr_strata;
+
+		bool generate_from_stratum(
+			const stratum& st,
+			uint64_t local_idx,
+			uint64_t seed,
+			astc_helpers::log_astc_block& out_blk,
+			int& out_tm_index) const;
+
+		bool verify_hard_gate(
+			const astc_helpers::log_astc_block& blk,
+			astc_helpers::astc_block& out_phys_blk,
+			int expected_tm_index) const;
+	};
+
+	// One-shot stateless convenience wrappers (default params hit a thread-safe cached sampler per (block_size, mode)).
+	// Unconditionally packs & unpack-verifies the block; returns true ONLY if 100% valid & packable.
+	bool generate_random_log_astc_block(
+		uint32_t block_width,
+		uint32_t block_height,
+		uint64_t sample_index,
+		uint64_t seed,
+		astc_helpers::log_astc_block& out_blk,
+		const random_log_astc_block_params& params = random_log_astc_block_params(),
+		int* pOut_xuastc_tm_index = nullptr);
+
+	bool generate_random_astc_block(
+		uint32_t block_width,
+		uint32_t block_height,
+		uint64_t sample_index,
+		uint64_t seed,
+		astc_helpers::log_astc_block& out_log_blk,
+		astc_helpers::astc_block& out_phys_blk,
+		const random_log_astc_block_params& params = random_log_astc_block_params(),
+		int* pOut_xuastc_tm_index = nullptr);
 
 } //  namespace astc_ldr
 

@@ -1,0 +1,25 @@
+[package]
+name = "rt-pack-cli"
+description = "rt-pack: images (.png .jpg .webp .tga .bmp .qoi) to BC7 or ASTC LDR 4x4 .ktx2/.dds/.astc with the real-time encoders, using basisu_pack's options"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "../README.md"
+
+[[bin]]
+name = "rt-pack"
+path = "src/main.rs"
+doc = false
+
+# image: pinned (=0.25.9: 0.25.10 needs Rust 1.88, above the workspace MSRV 1.87), only the six formats the tool reads.
+# Every crate it pulls in, with its license, is listed in ../README.md.
+[dependencies]
+rt-encode = { path = "../rt-encode", version = "0.1.0" }
+tex-files = { path = "../tex-files", version = "0.1.0" }
+image = { version = "=0.25.9", default-features = false, features = ["png", "jpeg", "webp", "tga", "bmp", "qoi"] }
+
+[lints]
+workspace = true

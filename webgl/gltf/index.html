@@ -1,131 +1,476 @@
 <!DOCTYPE html>
-
+<html lang="en">
 <head>
-  <!-- <script src="https://cdn.jsdelivr.net/npm/three@v0.108.0"></script> -->
-  <script src="three.min.js"></script>
-  <script src="GLTFLoader.js"></script>
-  <script src="BasisTextureLoader.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/three@v0.104.0/examples/js/controls/OrbitControls.js"></script>
-  <style>
-    html, body { width:100%; height:100%; margin:0; padding:0; }
-    canvas { display:block; }
-    #panel { position: absolute; top: 10px; left: 10px; color: white; background-color:rgba(0.3, 0.3, 0.3, 0.3); padding: 0.5em; max-width: 400px;}
-  </style>
+   <meta charset="utf-8">
+   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+   <title>Basis Universal v3.0 — glTF 2.0 (KTX2 &amp; ImageFile) LDR &amp; HDR Viewer</title>
+   <link rel="icon" href="../favicon.ico">
+   <link rel="stylesheet" href="style.css">
+   <script async src="https://cdn.jsdelivr.net/npm/es-module-shims@1.10.1/dist/es-module-shims.js" crossorigin="anonymous"></script>
+   <script type="importmap">
+   {
+      "imports": {
+         "three": "https://cdn.jsdelivr.net/npm/three@0.174.0/build/three.module.min.js",
+         "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.174.0/examples/jsm/"
+      }
+   }
+   </script>
 </head>
-
 <body>
-    <div id="panel">
-      <strong>Basis Texture Transcoder glTF Demo</strong>
-      <div id="log"></div>
+<header class="topbar">
+   <div class="title">
+      <div class="title-row">
+         <h1>Basis Universal — glTF 2.0 (KTX2 &amp; ImageFile)</h1>
+         <button type="button" id="btn-help" class="sm">Help / About</button>
+         <button type="button" id="btn-licenses" class="sm" aria-haspopup="dialog" aria-controls="licenses-dialog">Licenses</button>
+         <a class="back-link" href="../">&larr; WebGL Demos</a>
+      </div>
+      <div id="build-info" class="build-info">basis_universal v3.0 transcoder (loading&hellip;)</div>
+   </div>
+   <div class="badges">
+      <span id="badge-runtime" class="badge">Loading WASM&hellip;</span>
+      <span id="badge-gpu" class="badge"></span>
+   </div>
+</header>
 
-    </div>
-  <script>
-    const renderer = new THREE.WebGLRenderer( { antialias: true } );
-    renderer.setSize( window.innerWidth, window.innerHeight );
-    renderer.gammaOutput = true;
-    renderer.gammaFactor = 2.2;
+<div id="banner" class="banner" hidden></div>
 
-    const scene = new THREE.Scene();
-    scene.background = new THREE.Color( 0xf0f0f0 );
+<div id="drop-overlay" class="drop-overlay" hidden>
+   <div class="drop-box">
+      Drop a self-contained .glb / embedded .gltf model or .ktx2 / .basis environment map
+      <span>Transcoded live with BasisV3KTX2Loader &amp; BasisV3ImageLoader (WASM v3.0)</span>
+   </div>
+</div>
 
-    const light = new THREE.AmbientLight();
-    scene.add( light );
+<dialog id="help-dialog">
+   <h2>About Basis Universal v3.0 — glTF 2.0 Showcase</h2>
+   <p>
+      This reference sample demonstrates clean, reusable integration of the <b>Basis Universal v3.0 WASM transcoder</b>
+      (<code>../transcoder/build/basis_transcoder*.js</code>, zero encoder footprint) with modern <b>Three.js WebGL2</b>
+      for both Khronos <b><code>KHR_texture_basisu</code></b> (<code>.ktx2</code> / <code>.basis</code>) and standard image textures
+      (JPEG, RGB-JPEG, PNG, WebP / <code>EXT_texture_webp</code>, QOI, TGA, BMP, GIF via Wuffs <code>Module.ImageFile</code>).
+   </p>
+   <h3>Reusable Loaders (<code>basis_v3_ktx2_loader.js</code> &amp; <code>basis_v3_image_loader.js</code>)</h3>
+   <pre class="code-snippet">import { BasisV3KTX2Loader } from './basis_v3_ktx2_loader.js';
+import { BasisV3ImageLoader } from './basis_v3_image_loader.js';
+const ktx2 = new BasisV3KTX2Loader()
+   .setTranscoderPath('../transcoder/build/')
+   .detectSupport(renderer);
+const img = new BasisV3ImageLoader().shareFrom(ktx2);
+gltfLoader.setKTX2Loader(ktx2);
+img.registerWithGLTF(gltfLoader);</pre>
+   <p>
+      Drop <code>basis_v3_ktx2_loader.js</code> (and optionally <code>basis_v3_image_loader.js</code>) into any Three.js project to transcode
+      <b>XUASTC LDR (4&times;4..12&times;12)</b>, <b>XUBC7</b>, <b>ASTC LDR/HDR</b>, <b>UASTC LDR/HDR</b>, <b>ETC1S</b>, and Wuffs-decoded
+      image files to GPU-native compressed mipmap chains (defaulting to <b>WASM32 + threads + SIMD</b> with opt-in
+      <code>wasm64: true</code> / <code>?wasm64</code>, Safari <code>pagehide</code> thread cleanup, CPU deblocking, and uncompressed fallbacks).
+   </p>
+   <h3>9 Included Samples (5 LDR + 4 HDR IBL, All CC0)</h3>
+   <ul>
+      <li><b>Sample 1 (LDR): BoomBox</b> — 2048&times;2048 multi-map PBR (XUASTC LDR 8&times;8 albedo, XUBC7 q100 normal, XUBC7 q80 ORM, ETC1S emissive).</li>
+      <li><b>Sample 2 (LDR): Avocado</b> — 2048&times;2048 organic PBR (XUASTC LDR 8&times;8 q70 lrdo=30 albedo, XUBC7 q65 lrdo=30 normal, ETC1S metallicRoughness).</li>
+      <li><b>Sample 3 (LDR): Lantern</b> — 2048&times;2048 weathered PBR (XUASTC LDR 8&times;8 arith albedo, XUBC7 q100 normal, XUASTC LDR 6&times;6 ORM, ETC1S emissive).</li>
+      <li><b>Sample 4 (LDR): BarramundiFish</b> — 2048&times;2048 organic PBR (XUASTC LDR 6&times;6 arith albedo &amp; ORM, XUBC7 q100 normal).</li>
+      <li><b>Sample 5 (LDR): Corset</b> — 2048&times;2048 fine-detail fabric PBR (XUBC7 q80 albedo, XUBC7 q100 normal, XUASTC LDR 6&times;6 ORM).</li>
+      <li><b>Sample 6 (HDR): WaterBottle + Studio Small 09 HDR 4&times;4</b> — <b>UASTC HDR 4&times;4</b> <code>.ktx2</code> env via <code>PMREMGenerator</code> + 2048&times;2048 XUASTC 8&times;8 albedo, XUBC7 q100 normal, XUASTC 6&times;6 ORM &amp; ETC1S emissive.</li>
+      <li><b>Sample 7 (HDR): ToyCar + Royal Esplanade HDR 6&times;6i</b> — <b>UASTC HDR 6&times;6i</b> (q100) env lighting a clearcoat, glass transmission, and sheen model (XUBC7 albedo, velvet normal &amp; clearcoat, XUASTC 4&times;4 car normal/emissive/ORM, XUASTC 6&times;6 velvet albedo, ETC1S AO).</li>
+      <li><b>Sample 8 (HDR): SciFiHelmet + Studio Small 09 HDR 4&times;4</b> — <b>UASTC HDR 4&times;4</b> env + 4&times; 2048&times;2048 CC0 PBR (XUASTC 8&times;8 lrdo=25 albedo/ORM/normal, XUASTC 10&times;10 AO).</li>
+      <li><b>Sample 9 (HDR): FlightHelmet + Studio Small 09 HDR 4&times;4</b> — <b>UASTC HDR 4&times;4</b> env + 15-map CC0 leather/metal/wood/glass PBR (<code>KHR_materials_transmission</code> lenses; 12&times; 2K + 3&times; 1K XUASTC 8&times;8).</li>
+   </ul>
+   <p><b>URL flags:</b> append <code>?sample=boombox|avocado|lantern|barramundifish|corset|waterbottle_hdr|toycar_hdr|scifihelmet_hdr|flighthelmet_hdr</code> to pick a sample, <code>?source=ktx2|jpeg</code> to pick the texture source (Basis Universal v3 KTX2 vs. Wuffs <code>ImageFile</code> companion MozJPEG / Lossless &amp; Near-Lossless WebP assets), or <code>?wasm64</code> to opt in to WASM64 (defaults to WASM32 + threads + SIMD).</p>
+   <div id="help-url-options"></div>
+   <div style="text-align: right; margin-top: 14px;">
+      <button type="button" id="btn-help-close">Close</button>
+   </div>
+</dialog>
 
-    const light2 = new THREE.PointLight();
-    scene.add( light2 );
+<dialog id="licenses-dialog" class="licenses-dialog" aria-labelledby="licenses-dialog-title" aria-describedby="licenses-dialog-desc">
+   <div class="dialog-header">
+      <h2 id="licenses-dialog-title">Asset Licenses &amp; Attributions</h2>
+      <button type="button" id="btn-licenses-close-x" class="dialog-close-x" aria-label="Close licenses dialog">&times;</button>
+   </div>
+   <div id="licenses-dialog-body" class="dialog-body">
+      <section class="license-section" aria-labelledby="lic-sec-software">
+         <h3 id="lic-sec-software">Software vs. Sample Assets</h3>
+         <div id="licenses-dialog-desc" class="license-callout">
+            <p><b>Basis Universal software:</b> Basis Universal v3.0, <code>basis_v3_ktx2_loader.js/.d.ts</code>, <code>basis_v3_image_loader.js/.d.ts</code>, <code>app.js</code>, <code>index.html</code>, <code>style.css</code>, <code>rebuild_assets.py</code>, <code>preview.png</code>, <code>url_options_help.js</code>, and the WASM transcoder builds (Binomial LLC, <a href="https://github.com/BinomialLLC/basis_universal" target="_blank" rel="noopener noreferrer">GitHub</a>) are licensed under the <a href="https://www.apache.org/licenses/LICENSE-2.0" target="_blank" rel="noopener noreferrer">Apache License 2.0</a>.</p>
+            <p><b>Sample 3D &amp; HDRI assets:</b> The built-in sample models and environment maps in <code>webgl/gltf/assets/</code> are <b>not required</b> to build or use Basis Universal and are distributed independently under their own respective CC0 1.0 licenses listed below.</p>
+         </div>
+      </section>
 
-    const camera = new THREE.PerspectiveCamera( 60, window.innerWidth / window.innerHeight, 0.1, 100 );
-    camera.position.set( 8, 6, 5 );
-    camera.lookAt( new THREE.Vector3( 0, -2, 0 ) );
+      <section class="license-section" aria-labelledby="lic-sec-models">
+         <h3 id="lic-sec-models">CC0 3D Models (Khronos glTF-Sample-Assets)</h3>
+         <p class="license-note">All 9 built-in sample models are derived from <a href="https://github.com/KhronosGroup/glTF-Sample-Assets" target="_blank" rel="noopener noreferrer">Khronos glTF-Sample-Assets</a> (CC0 1.0 Universal), with textures re-encoded to Basis Universal v3 <code>.ktx2</code> (<code>*_v3.glb</code>) and companion MozJPEG / WebP (<code>*_jpeg.glb</code>) assets.</p>
+         <div class="license-list">
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title">1. BoomBox (LDR) &mdash; <code>boombox_v3.glb</code> / <code>boombox_jpeg.glb</code></span>
+                  <span class="license-tag pd">CC0 1.0</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Creator / credit</dt><dd>Microsoft (2017)</dd>
+                  <dt>Source</dt><dd><a href="https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/BoomBox" target="_blank" rel="noopener noreferrer">Khronos glTF-Sample-Assets &mdash; BoomBox</a></dd>
+                  <dt>License</dt><dd><a href="https://creativecommons.org/publicdomain/zero/1.0/legalcode" target="_blank" rel="noopener noreferrer">CC0 1.0 Universal (Public Domain Dedication)</a></dd>
+               </dl>
+            </article>
 
-    const controls = new THREE.OrbitControls( camera, renderer.domElement );
-    controls.autoRotate = true;
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title">2. Avocado (LDR) &mdash; <code>avocado_v3.glb</code> / <code>avocado_jpeg.glb</code></span>
+                  <span class="license-tag pd">CC0 1.0</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Creator / credit</dt><dd>Microsoft (2017)</dd>
+                  <dt>Source</dt><dd><a href="https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/Avocado" target="_blank" rel="noopener noreferrer">Khronos glTF-Sample-Assets &mdash; Avocado</a></dd>
+                  <dt>License</dt><dd><a href="https://creativecommons.org/publicdomain/zero/1.0/legalcode" target="_blank" rel="noopener noreferrer">CC0 1.0 Universal (Public Domain Dedication)</a></dd>
+               </dl>
+            </article>
 
-    // Create BasisTextureLoader and detect supported target formats.
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title">3. Lantern (LDR) &mdash; <code>lantern_v3.glb</code> / <code>lantern_jpeg.glb</code></span>
+                  <span class="license-tag pd">CC0 1.0</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Creator / credit</dt><dd>Microsoft (2017)</dd>
+                  <dt>Source</dt><dd><a href="https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/Lantern" target="_blank" rel="noopener noreferrer">Khronos glTF-Sample-Assets &mdash; Lantern</a></dd>
+                  <dt>License</dt><dd><a href="https://creativecommons.org/publicdomain/zero/1.0/legalcode" target="_blank" rel="noopener noreferrer">CC0 1.0 Universal (Public Domain Dedication)</a></dd>
+               </dl>
+            </article>
 
-    const basisLoader = new THREE.BasisTextureLoader();
-    basisLoader.setTranscoderPath( '../transcoder/build/' );
-    basisLoader.useAlpha = false;
-    basisLoader.detectSupport( renderer );
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title">4. BarramundiFish (LDR) &mdash; <code>barramundifish_v3.glb</code> / <code>barramundifish_jpeg.glb</code></span>
+                  <span class="license-tag pd">CC0 1.0</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Creator / credit</dt><dd>Microsoft (2017)</dd>
+                  <dt>Source</dt><dd><a href="https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/BarramundiFish" target="_blank" rel="noopener noreferrer">Khronos glTF-Sample-Assets &mdash; BarramundiFish</a></dd>
+                  <dt>License</dt><dd><a href="https://creativecommons.org/publicdomain/zero/1.0/legalcode" target="_blank" rel="noopener noreferrer">CC0 1.0 Universal (Public Domain Dedication)</a></dd>
+               </dl>
+            </article>
 
-    let formatName = 'Unknown format';
-    switch(basisLoader.workerConfig.format)
-    {
-      case THREE.BasisTextureLoader.BASIS_FORMAT.cTFASTC_4x4:
-        formatName = 'ASTC';
-        break;
-      case THREE.BasisTextureLoader.BASIS_FORMAT.cTFBC1:
-        formatName = 'BC1';
-        break;
-      case THREE.BasisTextureLoader.BASIS_FORMAT.cTFBC3:
-        formatName = 'BC3';
-        break;
-      case THREE.BasisTextureLoader.BASIS_FORMAT.cTFBC7_M6_OPAQUE_ONLY:
-        formatName = 'BC7';
-        break;
-      case THREE.BasisTextureLoader.BASIS_FORMAT.cTFPVRTC1_4_RGB:
-      case THREE.BasisTextureLoader.BASIS_FORMAT.cTFPVRTC1_4_RGBA:
-        formatName = 'PVRTC';
-        break;
-      case THREE.BasisTextureLoader.BASIS_FORMAT.cTFETC1:
-        formatName = 'ETC1';
-        break;
-      default:
-        break;
-    }
-    log(`Transcode to: <strong>${formatName}</strong>`);
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title">5. Corset (LDR) &mdash; <code>corset_v3.glb</code> / <code>corset_jpeg.glb</code></span>
+                  <span class="license-tag pd">CC0 1.0</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Creator / credit</dt><dd>Microsoft / UX3D (2017)</dd>
+                  <dt>Source</dt><dd><a href="https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/Corset" target="_blank" rel="noopener noreferrer">Khronos glTF-Sample-Assets &mdash; Corset</a></dd>
+                  <dt>License</dt><dd><a href="https://creativecommons.org/publicdomain/zero/1.0/legalcode" target="_blank" rel="noopener noreferrer">CC0 1.0 Universal (Public Domain Dedication)</a></dd>
+               </dl>
+            </article>
 
-    // Register BasisTextureLoader for .basis extension.
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title">6. WaterBottle (HDR Sample 6) &mdash; <code>waterbottle_v3.glb</code> / <code>waterbottle_jpeg.glb</code></span>
+                  <span class="license-tag pd">CC0 1.0</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Creator / credit</dt><dd>Microsoft (2017)</dd>
+                  <dt>Source</dt><dd><a href="https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/WaterBottle" target="_blank" rel="noopener noreferrer">Khronos glTF-Sample-Assets &mdash; WaterBottle</a></dd>
+                  <dt>License</dt><dd><a href="https://creativecommons.org/publicdomain/zero/1.0/legalcode" target="_blank" rel="noopener noreferrer">CC0 1.0 Universal (Public Domain Dedication)</a></dd>
+               </dl>
+            </article>
 
-    let loadingManager = new THREE.LoadingManager();
-    loadingManager.addHandler( /\.basis$/, basisLoader );
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title">7. ToyCar (HDR Sample 7) &mdash; <code>toycar_v3.glb</code> / <code>toycar_jpeg.glb</code></span>
+                  <span class="license-tag pd">CC0 1.0</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Creator / credit</dt><dd>Guido Odendahl &amp; Eric Chadwick (2020)</dd>
+                  <dt>Source</dt><dd><a href="https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/ToyCar" target="_blank" rel="noopener noreferrer">Khronos glTF-Sample-Assets &mdash; ToyCar</a></dd>
+                  <dt>License</dt><dd><a href="https://creativecommons.org/publicdomain/zero/1.0/legalcode" target="_blank" rel="noopener noreferrer">CC0 1.0 Universal (Public Domain Dedication)</a></dd>
+               </dl>
+            </article>
 
-    // Create GLTFLoader, load model, and render.
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title">8. SciFiHelmet (HDR Sample 8) &mdash; <code>scifihelmet_v3.glb</code> / <code>scifihelmet_jpeg.glb</code></span>
+                  <span class="license-tag pd">CC0 1.0</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Creator / credit</dt><dd>Michael Pavlovic &amp; Norbert Nopper (2017)</dd>
+                  <dt>Source</dt><dd><a href="https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/SciFiHelmet" target="_blank" rel="noopener noreferrer">Khronos glTF-Sample-Assets &mdash; SciFiHelmet</a></dd>
+                  <dt>License</dt><dd><a href="https://creativecommons.org/publicdomain/zero/1.0/legalcode" target="_blank" rel="noopener noreferrer">CC0 1.0 Universal (Public Domain Dedication)</a></dd>
+               </dl>
+            </article>
 
-    const loader = new THREE.GLTFLoader(loadingManager);
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title">9. FlightHelmet (HDR Sample 9) &mdash; <code>flighthelmet_v3.glb</code> / <code>flighthelmet_jpeg.glb</code></span>
+                  <span class="license-tag pd">CC0 1.0</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Creator / credit</dt><dd>Gary Hsu (2018)</dd>
+                  <dt>Source</dt><dd><a href="https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/FlightHelmet" target="_blank" rel="noopener noreferrer">Khronos glTF-Sample-Assets &mdash; FlightHelmet</a></dd>
+                  <dt>License</dt><dd><a href="https://creativecommons.org/publicdomain/zero/1.0/legalcode" target="_blank" rel="noopener noreferrer">CC0 1.0 Universal (Public Domain Dedication)</a></dd>
+               </dl>
+            </article>
+         </div>
+      </section>
 
-    loader.load( 'assets/AgiHqSmall.gltf', ( gltf ) => {
+      <section class="license-section" aria-labelledby="lic-sec-hdri">
+         <h3 id="lic-sec-hdri">CC0 HDRI Environment Maps (Poly Haven)</h3>
+         <div class="license-list">
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title">Studio Small 09 (Samples 6, 8 &amp; 9) &mdash; <code>studio_small_09_hdr.ktx2</code></span>
+                  <span class="license-tag pd">CC0 1.0</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Creator / credit</dt><dd>Sergej Majboroda</dd>
+                  <dt>Source</dt><dd><a href="https://polyhaven.com/a/studio_small_09" target="_blank" rel="noopener noreferrer">Poly Haven &mdash; Studio Small 09</a> &middot; <a href="https://dl.polyhaven.org/file/ph-assets/HDRIs/exr/1k/studio_small_09_1k.exr" target="_blank" rel="noopener noreferrer">1K EXR source</a></dd>
+                  <dt>License</dt><dd><a href="https://creativecommons.org/publicdomain/zero/1.0/legalcode" target="_blank" rel="noopener noreferrer">CC0 1.0 Universal (Public Domain Dedication)</a> &middot; <a href="https://polyhaven.com/license" target="_blank" rel="noopener noreferrer">Poly Haven License</a></dd>
+                  <dt>Changes</dt><dd>Encoded as UASTC HDR 4&times;4 <code>.ktx2</code> for WebGL2 IBL.</dd>
+               </dl>
+            </article>
 
-      const model = gltf.scene;
-      model.scale.set( 0.01, 0.01, 0.01 );
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title">Royal Esplanade (Sample 7) &mdash; <code>royal_esplanade_hdr_6x6i.ktx2</code></span>
+                  <span class="license-tag pd">CC0 1.0</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Creator / credit</dt><dd>Greg Zaal</dd>
+                  <dt>Source</dt><dd><a href="https://polyhaven.com/a/royal_esplanade" target="_blank" rel="noopener noreferrer">Poly Haven &mdash; Royal Esplanade</a> &middot; <a href="https://dl.polyhaven.org/file/ph-assets/HDRIs/exr/1k/royal_esplanade_1k.exr" target="_blank" rel="noopener noreferrer">1K EXR source</a></dd>
+                  <dt>License</dt><dd><a href="https://creativecommons.org/publicdomain/zero/1.0/legalcode" target="_blank" rel="noopener noreferrer">CC0 1.0 Universal (Public Domain Dedication)</a> &middot; <a href="https://polyhaven.com/license" target="_blank" rel="noopener noreferrer">Poly Haven License</a></dd>
+                  <dt>Changes</dt><dd>Encoded as UASTC HDR 6&times;6i <code>.ktx2</code> for WebGL2 IBL.</dd>
+               </dl>
+            </article>
+         </div>
+      </section>
 
-      scene.add( model );
+      <section class="license-section" aria-labelledby="lic-sec-thirdparty">
+         <h3 id="lic-sec-thirdparty">Third-Party Libraries &amp; Offline Tools</h3>
+         <div class="license-list">
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title">Three.js r174</span>
+                  <span class="license-tag">MIT</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Authors</dt><dd>Three.js authors (<a href="https://threejs.org/" target="_blank" rel="noopener noreferrer">threejs.org</a>, loaded via jsDelivr ES importmap)</dd>
+                  <dt>License</dt><dd><a href="https://github.com/mrdoob/three.js/blob/dev/LICENSE" target="_blank" rel="noopener noreferrer">MIT License</a></dd>
+               </dl>
+            </article>
 
-      document.body.appendChild( renderer.domElement );
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title">es-module-shims 1.10.1 (Import Map Polyfill)</span>
+                  <span class="license-tag">MIT</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Author</dt><dd>Guy Bedford (<a href="https://github.com/guybedford/es-module-shims" target="_blank" rel="noopener noreferrer">GitHub</a>, loaded via jsDelivr for browsers without native <code>importmap</code> support such as Safari 15.x)</dd>
+                  <dt>License</dt><dd><a href="https://github.com/guybedford/es-module-shims/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">MIT License</a></dd>
+               </dl>
+            </article>
 
-      animate();
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title">MozJPEG &amp; libwebp (Offline Companion Asset Tools)</span>
+                  <span class="license-tag">BSD-3-Clause / IJG / zlib</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Usage</dt><dd>Companion <code>*_jpeg.glb</code> assets were encoded offline from the Khronos models above using <a href="https://github.com/mozilla/mozjpeg" target="_blank" rel="noopener noreferrer">MozJPEG</a> (<code>cjpeg</code>) and <a href="https://github.com/webmproject/libwebp" target="_blank" rel="noopener noreferrer">libwebp</a> (<code>cwebp</code> Lossless &amp; Near-Lossless WebP / <code>EXT_texture_webp</code>).</dd>
+                  <dt>Licenses</dt><dd><a href="https://github.com/mozilla/mozjpeg/blob/master/LICENSE.md" target="_blank" rel="noopener noreferrer">MozJPEG (BSD-3-Clause / IJG / zlib)</a> &middot; <a href="https://github.com/webmproject/libwebp/blob/main/COPYING" target="_blank" rel="noopener noreferrer">libwebp (BSD-3-Clause)</a></dd>
+               </dl>
+            </article>
 
-    }, undefined, ( e ) => console.error( e ) );
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title">Wuffs (Runtime Image Decoder)</span>
+                  <span class="license-tag">Apache-2.0 / MIT</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Authors</dt><dd>The Wuffs Authors (<code>3rdparty/wuffs</code>, <a href="https://github.com/google/wuffs" target="_blank" rel="noopener noreferrer">GitHub</a>), used inside the Basis Universal WASM transcoder for <code>Module.ImageFile</code>.</dd>
+                  <dt>License</dt><dd><a href="https://github.com/google/wuffs/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">Apache License 2.0 / MIT License</a></dd>
+               </dl>
+            </article>
+         </div>
+      </section>
+   </div>
+   <div class="dialog-footer">
+      <button type="button" id="btn-licenses-close">Close</button>
+   </div>
+</dialog>
 
-    // Main render loop.
+<main class="layout">
+   <aside class="sidebar" id="sidebar">
+      <div class="sheet-toggle-wrap">
+         <button class="sheet-toggle" id="sheet-toggle" type="button" aria-expanded="true">Hide Samples &amp; Inspector &#9662;</button>
+      </div>
+      <div class="sidebar-body">
 
-    function animate() {
+         <section class="card">
+            <details class="card-details" open>
+               <summary>glTF 2.0 Samples (5 LDR + 4 HDR)</summary>
+               <div class="sample-btns" id="sample-btns">
+                  <button type="button" class="sample-btn active" data-sample="boombox">
+                     <strong>1. BoomBox (LDR)</strong>
+                     <span>XUASTC 8&times;8 + XUBC7 q100 Normal + XUBC7 ORM &middot; 3.66 MiB glb</span>
+                  </button>
+                  <button type="button" class="sample-btn" data-sample="avocado">
+                     <strong>2. Avocado (LDR)</strong>
+                     <span>XUASTC 8&times;8 + XUBC7 q65 Normal + ETC1S &middot; 1.41 MiB glb</span>
+                  </button>
+                  <button type="button" class="sample-btn" data-sample="lantern">
+                     <strong>3. Lantern (LDR)</strong>
+                     <span>XUASTC 8&times;8 arith + XUBC7 q100 Normal + XUASTC 6&times;6 ORM &middot; 3.62 MiB glb</span>
+                  </button>
+                  <button type="button" class="sample-btn" data-sample="barramundifish">
+                     <strong>4. BarramundiFish (LDR)</strong>
+                     <span>XUASTC 6&times;6 + XUBC7 q100 Normal &middot; 4.07 MiB glb</span>
+                  </button>
+                  <button type="button" class="sample-btn" data-sample="corset">
+                     <strong>5. Corset (LDR)</strong>
+                     <span>XUBC7 q80 + XUBC7 q100 Normal + XUASTC 6&times;6 ORM &middot; 6.48 MiB glb</span>
+                  </button>
+                  <button type="button" class="sample-btn" data-sample="waterbottle_hdr">
+                     <strong>6. WaterBottle + Studio HDR 4&times;4</strong>
+                     <span>UASTC HDR 4&times;4 env + XUASTC 8&times;8 / XUBC7 PBR &middot; 2.88 MiB glb</span>
+                  </button>
+                  <button type="button" class="sample-btn" data-sample="toycar_hdr">
+                     <strong>7. ToyCar + Royal Esplanade HDR 6&times;6i</strong>
+                     <span>UASTC HDR 6&times;6i env + Clearcoat/Glass/Sheen &middot; 4.82 MiB glb</span>
+                  </button>
+                  <button type="button" class="sample-btn" data-sample="scifihelmet_hdr">
+                     <strong>8. SciFiHelmet + Studio HDR 4&times;4</strong>
+                     <span>UASTC HDR 4&times;4 env + XUASTC 8&times;8 / 10&times;10 PBR &middot; 6.30 MiB glb</span>
+                  </button>
+                  <button type="button" class="sample-btn" data-sample="flighthelmet_hdr">
+                     <strong>9. FlightHelmet + Studio HDR 4&times;4</strong>
+                     <span>UASTC HDR 4&times;4 env + 15&times; XUASTC 8&times;8 PBR/Glass &middot; 11.51 MiB glb</span>
+                  </button>
+               </div>
+               <div class="row" style="margin-top: 8px;">
+                  <button type="button" id="btn-open" class="primary">Open .glb / .ktx2&hellip;</button>
+                  <input type="file" id="file-input" accept=".glb,.gltf,.ktx2,.basis" hidden>
+                  <span class="hint" style="margin: 0;">or drag &amp; drop</span>
+               </div>
+               <div id="sample-note" class="status-pill muted"></div>
+            </details>
+         </section>
 
-      requestAnimationFrame( animate );
-      controls.update();
-      renderer.render( scene, camera );
+         <section class="card">
+            <details class="card-details" open>
+               <summary>Transcoder &amp; Display Options</summary>
+               <label title="Switch built-in samples between Basis Universal v3 .ktx2 (KHR_texture_basisu) and MozJPEG / Lossless &amp; Near-Lossless WebP (EXT_texture_webp) companion textures decoded by Wuffs (Module.ImageFile) into GPU-compressed mipmaps in real time.">Texture source (built-in samples)
+                  <select id="sel-tex-source" autocomplete="off">
+                     <option value="ktx2" selected>Basis Universal v3 (KTX2)</option>
+                     <option value="jpeg">JPEG / WebP &rarr; WASM GPU (ImageFile)</option>
+                  </select>
+               </label>
+               <label title="GPU compressed format for LDR model textures. Auto picks native passthrough first (ASTC W×H for XUASTC/ASTC, BC7 for XUBC7), or steps down to ASTC 4×4 when Force CPU deblocking is active on non-4×4 XUASTC/ASTC.">LDR GPU target
+                  <select id="sel-ldr-target" autocomplete="off">
+                     <option value="auto" selected>Auto (Best native GPU format)</option>
+                     <option value="bc7">BC7 RGBA (BPTC)</option>
+                     <option value="astc4x4">ASTC LDR 4&times;4</option>
+                     <option value="etc2">ETC2 / EAC</option>
+                     <option value="bc1_3">BC1 / BC3 (S3TC)</option>
+                     <option value="rgba32">RGBA32 (Uncompressed)</option>
+                  </select>
+               </label>
+               <label id="lbl-hdr-target" hidden title="GPU compressed format for HDR environment maps (UASTC HDR 4×4 / 6×6i → BC6H, ASTC HDR, or RGBA16F half-float).">HDR GPU target
+                  <select id="sel-hdr-target" autocomplete="off">
+                     <option value="auto" selected>Auto (BC6H / ASTC HDR / RGBA16F)</option>
+                     <option value="bc6h">BC6H RGB HDR (BPTC)</option>
+                     <option value="astc_hdr">ASTC HDR (4&times;4 / 6&times;6)</option>
+                     <option value="rgba16f">RGBA16F Half-Float</option>
+                  </select>
+               </label>
+               <label id="lbl-deblock" title="CPU deblocking for XUASTC / ASTC LDR KTX2 textures (unused in JPEG ImageFile mode). Auto deblocks non-passthrough targets when DeblockFilterID > 0 while preserving native ASTC W×H passthrough. Force runs CPU deblocking even if DeblockFilterID is 0, and on ASTC GPUs in Auto target mode automatically steps non-4×4 XUASTC/ASTC down to ASTC 4×4 so CPU deblocking runs.">CPU deblocking (XUASTC / ASTC LDR)
+                  <select id="sel-deblock" autocomplete="off">
+                     <option value="auto" selected>Auto (DeblockFilterID &gt; 0; non-passthrough)</option>
+                     <option value="force">Force CPU deblocking (BC7 / ASTC 4&times;4)</option>
+                     <option value="off">Off (disable CPU deblocking)</option>
+                  </select>
+               </label>
+               <label id="lbl-etc1s-hq" class="check" title="cDecodeFlagsETC1SHighQualityChromaFiltering — higher-quality chroma filtering for ETC1S KTX2/Basis textures (unused in JPEG ImageFile mode).">
+                  <input type="checkbox" id="chk-etc1s-hq" checked autocomplete="off"><span>ETC1S HQ chroma filtering</span>
+               </label>
+               <label class="check" title="cDecodeFlagsHighQuality — higher-quality transcoding for BC1/BC7/ETC2/EAC (no-op on ASTC 4×4 in ImageFile mode or ETC1S in KTX2 mode).">
+                  <input type="checkbox" id="chk-hq" checked autocomplete="off"><span>Higher quality transcode</span>
+               </label>
+               <div class="row" style="margin-top: 8px;">
+                  <button type="button" id="btn-reload" class="sm" title="Re-transcode the active scene with current options (preserving camera position).">Re-transcode scene</button>
+               </div>
+            </details>
+         </section>
 
-    }
+         <section class="card">
+            <details class="card-details" open>
+               <summary>Transcoded Textures</summary>
+               <div id="tex-list" class="tex-list"><span class="hint">(loading&hellip;)</span></div>
+            </details>
+         </section>
 
-    // Support viewport resizing.
+      </div>
+   </aside>
 
-    window.addEventListener( 'resize', () => {
+   <section class="viewer-wrap">
+      <div class="toolbar">
+         <label class="check" title="Slowly orbit the camera around the active model."><input type="checkbox" id="chk-autorotate" checked autocomplete="off"><span>Auto-rotate</span></label>
+         <label class="check" title="Toggle wireframe overlay on the model's triangle mesh."><input type="checkbox" id="chk-wireframe" autocomplete="off"><span>Wireframe</span></label>
 
-      camera.aspect = window.innerWidth / window.innerHeight;
-      camera.updateProjectionMatrix();
-      renderer.setSize( window.innerWidth, window.innerHeight );
+         <span class="toolbar-group" id="hdr-controls" hidden>
+            <label class="check" title="Show or hide the transcoded equirectangular environment map as the background skybox."><input type="checkbox" id="chk-skybox" checked autocomplete="off"><span id="lbl-skybox">HDR Skybox</span></label>
+            <label title="Adjust ACES Filmic tone-mapping exposure (in EV stops).">Exposure
+               <input type="range" id="rng-exposure" min="-4" max="4" step="0.25" value="0" style="width: 112px;" autocomplete="off">
+               <span id="exposure-value">1x (0 EV)</span>
+            </label>
+         </span>
 
-    }, false );
+         <button type="button" id="btn-reset-cam" class="sm" title="Reset camera to default framed view of the current model (Space / R / Home).">Reset Camera</button>
+         <button type="button" id="btn-toggle-log" class="sm" title="Show or hide the WASM transcoder and WebGL2 event log.">Log</button>
+      </div>
 
-    function log(s) {
+      <div class="viewer" id="viewer">
+         <div class="overlay" id="overlay" hidden></div>
+         <canvas id="canvas"></canvas>
+         <div class="stage-hud" id="stage-hud">Drag: Orbit &middot; Right-Drag/2-Finger: Pan &middot; Wheel/Pinch: Zoom&#10;Keys: Q/E or &uarr;/&darr;/PgUp/PgDn: Up/Down &middot; A/D or &larr;/&rarr;: Strafe &middot; W/S: Zoom &middot; Shift/Alt: Fast/Slow &middot; Space/R/Home: Reset</div>
+      </div>
 
-      const div = document.createElement('div');
-      div.innerHTML = s;
-      document.getElementById('log').appendChild(div);
+      <div class="error-line" id="error-line" role="alert"></div>
+      <div class="results" id="results"></div>
 
-    }
-  </script>
+      <div class="log-wrap" id="log-wrap" hidden>
+         <div class="log-header">
+            <span><strong>Transcoder &amp; WebGL2 Log</strong> <span id="log-count">(0)</span></span>
+            <div class="row" style="gap: 6px;">
+               <button type="button" id="btn-log-clear" class="sm">Clear</button>
+               <button type="button" id="btn-log-hide" class="sm">Hide</button>
+            </div>
+         </div>
+         <div class="log" id="log-panel"></div>
+      </div>
+   </section>
+</main>
 
+<script src="../url_options_help.js"></script>
+<script type="module" src="app.js"></script>
+<script>
+window.__gltfBootErr = '';
+window.addEventListener('error', function (e) {
+   if (!window.__gltfViewerBooted && e && e.message && !window.__gltfBootErr) {
+      window.__gltfBootErr = e.message;
+   }
+});
+window.addEventListener('load', function () {
+   setTimeout(function () {
+      if (!window.__gltfViewerBooted) {
+         var b = document.getElementById('banner');
+         if (b) {
+            var extra = window.__gltfBootErr ? (' [' + window.__gltfBootErr + ']') : '';
+            b.textContent = 'Failed to load Three.js r174 ES modules from jsDelivr CDN (offline or blocked). Check network access or point the importmap to a local copy of Three.js.' + extra;
+            b.className = 'banner error';
+            b.hidden = false;
+         }
+      }
+   }, 10000);
+});
+</script>
 </body>
-
 </html>

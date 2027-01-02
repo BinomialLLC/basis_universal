@@ -1,4 +1,18 @@
 // basisu_astc_ldr_fencode.cpp
+// Copyright (C) 2019-2026 Binomial LLC. All Rights Reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 #include "basisu_astc_ldr_fencode.h"
 #include "../transcoder/basisu_astc_helpers.h"
 #include "basisu_astc_ldr_encode.h"
@@ -254,7 +268,7 @@ static void pixelbuf_swap_comp_with_alpha(pixelbuf &pbuf, uint32_t comp)
 	const uint32_t width = pbuf.m_width, height = pbuf.m_height;
 	float* pDst_pixel_buf = pbuf.m_pBuf;
 
-	assert((comp >= 0) && (comp <= 3));
+	assert(comp <= 3);
 
 	if (comp == cR)
 	{
@@ -705,7 +719,7 @@ static void compute_principle_axis(float pAxis[4], const float pCovar[cTotalCova
 	get_initial_axis_from_largest_diag(pAxis, pCovar, num_comps);
 
 	//vec_normalize(pAxis, num_comps);
-	float s = maximum(fabs(pAxis[0]), fabs(pAxis[1]), fabs(pAxis[2]), fabs(pAxis[3]));
+	float s = maximum(fabsf(pAxis[0]), fabsf(pAxis[1]), fabsf(pAxis[2]), fabsf(pAxis[3]));
 	if (s > TINY_EPS)
 		vec4_scale(pAxis, 1.0f / s);
 
@@ -1077,9 +1091,9 @@ static bool should_include_dual_plane(const single_subset_shortlist_state& short
 			return true;
 	}
 
-	const float rg_corr = fabs(stats.m_corr[cCorrRG]);
-	const float rb_corr = fabs(stats.m_corr[cCorrRB]);
-	const float gb_corr = fabs(stats.m_corr[cCorrGB]);
+	const float rg_corr = fabsf(stats.m_corr[cCorrRG]);
+	const float rb_corr = fabsf(stats.m_corr[cCorrRB]);
+	const float gb_corr = fabsf(stats.m_corr[cCorrGB]);
 
 	float min_p = basisu::minimum(rg_corr, rb_corr, gb_corr);
 
@@ -1217,8 +1231,8 @@ static void compute_block_metrics(single_subset_shortlist_state&state, uint32_t 
 	state.m_sp_slam_to_line_error[cCEM6] += a_slam_to_255_sse;
 	state.m_sp_slam_to_line_error[cCEM8] += a_slam_to_255_sse;
 
-	assert(dct.cols() == (int)state.m_block_width);
-	assert(dct.rows() == (int)state.m_block_height);
+	assert(dct.cols() == state.m_block_width);
+	assert(dct.rows() == state.m_block_height);
 
 	// Apply Parseval's theorem to rapidly estimate SSE due to weight grid downsampling.
 	float dct_temp[12 * 12];
@@ -1364,10 +1378,10 @@ static inline float analytical_quant_est_sse(uint32_t astc_cem, uint32_t e_level
 	const float ab_sum = g_ab_sum_tab[w_levels];
 
 	// sanity checks
-	assert(fabs(Dep - (1.0f / (float)(e_levels - 1))) < .000125f);
-	//assert(fabs(Dw - (1.0f / (float)(w_levels - 1))) < .000125f);
-	assert(fabs(Dw - (1.0f / (float)(w_levels))) < .000125f);
-	assert(fabs(ab_sum - (2.0f * float(w_levels) - 1.0f) / (3.0f * (float(w_levels) - 1.0f))) < .000125f);
+	assert(fabsf(Dep - (1.0f / (float)(e_levels - 1))) < .000125f);
+	//assert(fabsf(Dw - (1.0f / (float)(w_levels - 1))) < .000125f);
+	assert(fabsf(Dw - (1.0f / (float)(w_levels))) < .000125f);
+	assert(fabsf(ab_sum - (2.0f * float(w_levels) - 1.0f) / (3.0f * (float(w_levels) - 1.0f))) < .000125f);
 
 	//const int num_chans = ((astc_cem == 6) || (astc_cem == 8)) ? 3 : 4;
 	//const int num_chans = (astc_cem <= 8) ? 3 : 4;
@@ -1403,7 +1417,7 @@ static inline float analytical_quant_est_sse(uint32_t astc_cem, uint32_t e_level
 	//const float Dw = 1.0f / (float)(w_levels - 1); // weight quant step
 	const float Dw = 1.0f / (float)(w_levels); // weight quant step, adjusted to approximately factor in endpoint LS fit (especially less pessimestic for 2-3 level configs)
 
-	assert(fabs(g_intervals_recip[w_levels + 1] - Dw) < TINY_EPS);
+	assert(fabsf(g_intervals_recip[w_levels + 1] - Dw) < TINY_EPS);
 
 	// TODO: precompute
 	const float N = float(w_levels);
@@ -1507,7 +1521,7 @@ static inline void estimate_and_add_config(
 {
 	if (num_candidates < max_candidates)
 	{
-		assert((num_candidates >= 0) && (num_candidates < std::size(shortlist_state.m_best_configs)));
+		assert(num_candidates < std::size(shortlist_state.m_best_configs));
 
 		memcpy(&shortlist_state.m_best_configs[num_candidates], &cfg, sizeof(cfg));
 		shortlist_state.m_best_sse[num_candidates] = sse;
@@ -1568,7 +1582,7 @@ static void init_single_subset_shortlist_state(
 		
 	compute_block_metrics(shortlist_state, num_src_block_comps, context.m_dct, context);
 
-#if defined(DEBUG) || defined(_DEBUG)
+#if BASISU_DEBUG_CHECKS
 	{
 		float min_a = 255.0f;
 		for (uint32_t y = 0; y < pbuf.m_height; y++)
@@ -1687,8 +1701,16 @@ static uint32_t generate_single_subset_shortlist(
 					const float hw_sse = estimate_full_config_sse(shortlist_state, alt_cfg, base_sse, scale_weight);
 					estimate_and_add_config(shortlist_state, hw_sse, alt_cfg, max_candidate_sse, num_candidates, max_candidates);
 
-					assert(equal_abs_tol(wh_sse, estimate_full_config_sse(shortlist_state, cfg, scale_weight), TINY_EPS));
-					assert(equal_abs_tol(hw_sse, estimate_full_config_sse(shortlist_state, alt_cfg, scale_weight), TINY_EPS));
+#if BASISU_DEBUG_CHECKS
+					// Sanity check: the cached-base_sse estimate must match the full recompute. Use a relative tolerance:
+					// these SSE values reach ~2.4e6, and with x87 (-m32) extended precision base_sse may be rounded to
+					// float in one path but not the other, so they can differ by ~1 float ulp (measured max relative
+					// diff 1.19e-7 = 2^-23, max abs diff 0.25, in -m32 Debug example_capi). The old absolute
+					// TINY_EPS (1e-5) tolerance failed there. 1e-5 relative (floored at abs 1e-5 below 1.0) is ~84x
+					// that. SSE2/x64 FP math gives bit-identical results.
+					assert(equal_rel_tol(wh_sse, estimate_full_config_sse(shortlist_state, cfg, scale_weight), 1e-5f));
+					assert(equal_rel_tol(hw_sse, estimate_full_config_sse(shortlist_state, alt_cfg, scale_weight), 1e-5f));
+#endif
 				}
 			}
 			else
@@ -1709,12 +1731,17 @@ static uint32_t generate_single_subset_shortlist(
 				const float base_sse = estimate_base_config_sse(shortlist_state, cfg);
 				
 				const float wh_sse = estimate_full_config_sse(shortlist_state, cfg, base_sse, scale_weight);
-				assert(equal_abs_tol(wh_sse, estimate_full_config_sse(shortlist_state, cfg, scale_weight), TINY_EPS));
+#if BASISU_DEBUG_CHECKS
+				// Relative tolerance: x87 extended precision can make these differ by ~1 float ulp (see the comment above).
+				assert(equal_rel_tol(wh_sse, estimate_full_config_sse(shortlist_state, cfg, scale_weight), 1e-5f));
+#endif
 				estimate_and_add_config(shortlist_state, wh_sse, cfg, max_candidate_sse, num_candidates, max_candidates);
 
 				std::swap(cfg.m_grid_width, cfg.m_grid_height);
 				const float hw_sse = estimate_full_config_sse(shortlist_state, cfg, base_sse, scale_weight);
-				assert(equal_abs_tol(hw_sse, estimate_full_config_sse(shortlist_state, cfg, scale_weight), TINY_EPS));
+#if BASISU_DEBUG_CHECKS
+				assert(equal_rel_tol(hw_sse, estimate_full_config_sse(shortlist_state, cfg, scale_weight), 1e-5f));
+#endif
 				estimate_and_add_config(shortlist_state, hw_sse, cfg, max_candidate_sse, num_candidates, max_candidates);
 			}
 			else
@@ -1929,7 +1956,7 @@ static void cem_decode(uint32_t cem, const uint8_t pCEM_vals_quantized[8], uint3
 
 	const uint8_t* pCEM_vals = pCEM_vals_quantized;
 
-	uint8_t dequantized_cem_vals[8]; // ISE 20
+	uint8_t dequantized_cem_vals[8] = { }; // ISE 20; zeroed: v0..v3 below are always read, but CEM 0 fills only 2 values
 
 	if (endpoint_range < astc_helpers::BISE_256_LEVELS)
 	{
@@ -2062,7 +2089,7 @@ static void cem_decode(uint32_t cem, const uint8_t pCEM_vals_quantized[8], uint3
 	}
 	}
 
-#if defined(DEBUG) || defined(_DEBUG)
+#if BASISU_DEBUG_CHECKS
 	{
 		// sanity check
 		int dec_endpoints[4][2]; // [c][l/h]
@@ -2113,10 +2140,10 @@ static inline int quant_endpoint_val_to_rank(float value, uint32_t range, uint32
 		const auto& endpoint_tab = astc_helpers::g_dequant_tables.get_endpoint_tab(range);
 		
 		int r0 = endpoint_tab.get_val_to_rank(v);
-		float v0 = fabs((float)endpoint_tab.get_rank_to_val(r0) - value);
+		float v0 = fabsf((float)endpoint_tab.get_rank_to_val(r0) - value);
 
 		int rp = minimum<int>(r0 + 1, num_levels - 1);
-		float vp = fabs((float)endpoint_tab.get_rank_to_val(rp) - value);
+		float vp = fabsf((float)endpoint_tab.get_rank_to_val(rp) - value);
 
 		return (v0 < vp) ? r0 : rp;
 	}
@@ -2199,7 +2226,7 @@ static inline void cem_bc_encode(uint32_t cem_index, uint32_t endpoint_ise_index
 			std::swap(pCEM_values[2 * i + 0], pCEM_values[2 * i + 1]);
 	}
 
-#if defined(DEBUG) || defined(_DEBUG)
+#if BASISU_DEBUG_CHECKS
 	{
 		uint8_t cem_ise_vals[8];
 		for (uint32_t i = 0; i < astc_helpers::get_num_cem_values(cem_index); i++)
@@ -3754,7 +3781,7 @@ static bool weight_polish(
 	const pixelbuf& src_block,
 	astc_helpers::log_astc_block& lblock_to_refine,
 	const single_subset_enc_context& enc_state,
-	const basist::astc_ldr_t::astc_block_grid_data* pGrid_data,
+	const astc_ldr::astc_block_grid_data* pGrid_data,
 	double& best_lblock_error, astc_helpers::log_astc_block& best_lblock,
 	astc_lblock_vec* pAll_candidates)
 {
@@ -3783,7 +3810,7 @@ static bool weight_polish(
 	astc_helpers::xuastc_ldr_block_decoder block_decoder;
 	block_decoder.init(refined_lblock_ise, block_width, block_height, enc_state.m_astc_decode_mode, pGrid_data->m_upsample_weights.get_ptr());
 
-#if defined(DEBUG) || defined(_DEBUG)
+#if BASISU_DEBUG_CHECKS
 	const double error1 = compute_block_error(refined_lblock_ise, src_block, enc_state);
 #endif
 
@@ -3859,7 +3886,7 @@ static bool weight_polish(
 		} // x
 	} //y
 
-#if defined(DEBUG) || defined(_DEBUG)
+#if BASISU_DEBUG_CHECKS
 	const double error2 = compute_block_error(refined_lblock_ise, src_block, enc_state);
 	assert(error2 <= error1);
 #endif
@@ -4036,7 +4063,7 @@ static double compress_single_subset_internal(
 
 	if (ctx.m_weight_polishing)
 	{
-		const basist::astc_ldr_t::astc_block_grid_data* pGrid_data = basist::astc_ldr_t::find_astc_block_grid_data(
+		const astc_ldr::astc_block_grid_data* pGrid_data = astc_ldr::find_astc_block_grid_data(
 			ctx.m_block_width, ctx.m_block_height, best_lblock.m_grid_width, best_lblock.m_grid_height);
 
 		weight_polish(shortlist_state.m_pbuf, best_lblock, ctx, pGrid_data, best_err, best_lblock, pAll_candidates);
@@ -4048,7 +4075,7 @@ static double compress_single_subset_internal(
 }
 
 double compress_single_subset(
-	single_subset_enc_context& ctx,
+	const single_subset_enc_context& ctx,
 	const uint8_t* pBlock_pixels,
 	astc_helpers::log_astc_block& best_lblock,
 	astc_lblock_vec* pAll_candidates,
@@ -4176,7 +4203,7 @@ static bool weight_gradient_descent(
 	const pixelbuf subset_pbuf[3], uint32_t subset_pixel_indices[3][256],
 	const astc_unpacked_config& best_config,
 	const subset_enc_context& enc_state,
-	const basist::astc_ldr_t::astc_block_grid_data* pGrid_data,
+	const astc_ldr::astc_block_grid_data* pGrid_data,
 	double& best_lblock_error, astc_helpers::log_astc_block& best_lblock,
 	astc_lblock_vec* pAll_candidates)
 {
@@ -4201,7 +4228,7 @@ static bool weight_gradient_descent(
 	// compute ideal [0,64] block weights given the current endpoints
 	uint8_t ideal_block_weight_vals[astc_helpers::MAX_BLOCK_PIXELS]; // at block res, ranks, [0,64] dequantized values
 
-#if defined(DEBUG) || defined(_DEBUG)            
+#if BASISU_DEBUG_CHECKS            
 	memset(ideal_block_weight_vals, 0xFF, astc_helpers::MAX_BLOCK_PIXELS);
 #endif
 
@@ -4224,7 +4251,7 @@ static bool weight_gradient_descent(
 
 	} // s
 
-#if defined(DEBUG) || defined(_DEBUG)
+#if BASISU_DEBUG_CHECKS
 	for (uint32_t i = 0; i < total_block_pixels; i++)
 	{
 		assert(ideal_block_weight_vals[i] != 0xFF);
@@ -4505,7 +4532,7 @@ static void compress_block_2subsets_internal(
 		const bool cem_has_a = does_cem_have_alpha(best_config.m_cem);
 		const uint32_t num_cem_comps = get_num_cem_chans(best_config.m_cem);
 
-		const basist::astc_ldr_t::astc_block_grid_data* pGrid_data = basist::astc_ldr_t::find_astc_block_grid_data(block_width, block_height, best_config.m_grid_width, best_config.m_grid_height);
+		const astc_ldr::astc_block_grid_data* pGrid_data = astc_ldr::find_astc_block_grid_data(block_width, block_height, best_config.m_grid_width, best_config.m_grid_height);
 
 		astc_helpers::log_astc_block carrier_lblock; // carrier block in rank space
 
@@ -4592,7 +4619,7 @@ static void compress_block_2subsets_internal(
 					best_diffs[i] = (minimum(diff, diff_inverted) << 16) + i;
 				}
 
-				std::sort(best_diffs, best_diffs + enc_context.m_num_unique_two_subset_pats);
+				basisu::sort(best_diffs, best_diffs + enc_context.m_num_unique_two_subset_pats);
 			}
 
 			for (uint32_t pat_cand_iter = 0; pat_cand_iter < enc_context.m_num_pattern_candidates; pat_cand_iter++)
@@ -4724,7 +4751,7 @@ static void compress_block_2subsets_internal(
 				{
 					uint8_t desired_block_weights[astc_helpers::MAX_BLOCK_PIXELS]; // at block res, ranks
 
-#if defined(DEBUG) || defined(_DEBUG)            
+#if BASISU_DEBUG_CHECKS            
 					memset(desired_block_weights, 0xFF, astc_helpers::MAX_BLOCK_PIXELS);
 #endif					
 					for (uint32_t s = 0; s < 2; s++)
@@ -4765,7 +4792,7 @@ static void compress_block_2subsets_internal(
 
 					} // s
 
-#if defined(DEBUG) || defined(_DEBUG)
+#if BASISU_DEBUG_CHECKS
 					for (uint32_t i = 0; i < total_block_pixels; i++)
 					{
 						assert(desired_block_weights[i] != 0xFF);
@@ -5080,7 +5107,7 @@ static void compress_block_3subsets_internal(
 		const bool cem_has_a = does_cem_have_alpha(best_config.m_cem);
 		const uint32_t num_cem_comps = get_num_cem_chans(best_config.m_cem);
 
-		const basist::astc_ldr_t::astc_block_grid_data* pGrid_data = basist::astc_ldr_t::find_astc_block_grid_data(block_width, block_height, best_config.m_grid_width, best_config.m_grid_height);
+		const astc_ldr::astc_block_grid_data* pGrid_data = astc_ldr::find_astc_block_grid_data(block_width, block_height, best_config.m_grid_width, best_config.m_grid_height);
 
 		astc_helpers::log_astc_block carrier_lblock; // carrier block in rank space
 
@@ -5223,7 +5250,7 @@ static void compress_block_3subsets_internal(
 			{
 				uint8_t desired_block_weights[astc_helpers::MAX_BLOCK_PIXELS]; // at block res, ranks
 
-#if defined(DEBUG) || defined(_DEBUG)            
+#if BASISU_DEBUG_CHECKS            
 				memset(desired_block_weights, 0xFF, astc_helpers::MAX_BLOCK_PIXELS);
 #endif					
 				for (uint32_t s = 0; s < 3; s++)
@@ -5264,7 +5291,7 @@ static void compress_block_3subsets_internal(
 
 				} // s
 
-#if defined(DEBUG) || defined(_DEBUG)
+#if BASISU_DEBUG_CHECKS
 				for (uint32_t i = 0; i < total_block_pixels; i++)
 				{
 					assert(desired_block_weights[i] != 0xFF);

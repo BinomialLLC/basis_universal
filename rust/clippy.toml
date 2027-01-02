@@ -1,0 +1,6 @@
+# Clippy configuration for the Rust workspace.
+# The library denies unwrap/expect/indexing/panic on untrusted data; unit tests may use them freely.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-panic-in-tests = true

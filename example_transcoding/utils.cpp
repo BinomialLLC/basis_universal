@@ -1,6 +1,19 @@
 // File: utils.cpp
+// Copyright (C) 2019-2026 Binomial LLC. All Rights Reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 #include "utils.h"
-//#include "lodepng.h"
 //#include "miniz.h"
 
 namespace utils
@@ -163,50 +176,6 @@ void image_u8::rasterize_line(int xs, int ys, int xe, int ye, int pred, int inc_
 		}
 	}
 }
-
-#if 0
-bool load_png(const char* pFilename, image_u8& img)
-{
-	img.clear();
-
-	std::vector<unsigned char> pixels;
-	unsigned int w = 0, h = 0;
-	unsigned int e = lodepng::decode(pixels, w, h, pFilename);
-	if (e != 0)
-	{
-		fprintf(stderr, "Failed loading PNG file %s\n", pFilename);
-		return false;
-	}
-
-	img.init(w, h);
-	memcpy(&img.get_pixels()[0], &pixels[0], w * h * sizeof(uint32_t));
-
-	return true;
-}
-
-bool save_png(const char* pFilename, const image_u8& img, bool save_alpha)
-{
-	const uint32_t w = img.width();
-	const uint32_t h = img.height();
-
-	std::vector<unsigned char> pixels;
-	if (save_alpha)
-	{
-		pixels.resize(w * h * sizeof(color_quad_u8));
-		memcpy(&pixels[0], &img.get_pixels()[0], w * h * sizeof(color_quad_u8));
-	}
-	else
-	{
-		pixels.resize(w * h * 3);
-		unsigned char* pDst = &pixels[0];
-		for (uint32_t y = 0; y < h; y++)
-			for (uint32_t x = 0; x < w; x++, pDst += 3)
-				pDst[0] = img(x, y)[0], pDst[1] = img(x, y)[1], pDst[2] = img(x, y)[2];
-	}
-
-	return lodepng::encode(pFilename, pixels, w, h, save_alpha ? LCT_RGBA : LCT_RGB) == 0;
-}
-#endif
 
 // Writes a basic uncompressed (BI_RGB, no RLE) Windows .BMP. 32-bpp BGRA when save_alpha, else 24-bpp BGR.
 // Rows are stored bottom-up (the classic BMP convention) and padded to a 4-byte boundary.
@@ -794,13 +763,16 @@ uint32_t hash_hsieh(const uint8_t* pBuf, size_t len)
 	const uint32_t bytes_left = len & 3;
 	len >>= 2;
 
+	// pBuf can point at any object type, so the 16-bit words are loaded with memcpy (no type punning, no unaligned loads).
 	while (len--)
 	{
-		const uint16_t* pWords = reinterpret_cast<const uint16_t*>(pBuf);
+		uint16_t w0, w1;
+		memcpy(&w0, pBuf, sizeof(w0));
+		memcpy(&w1, pBuf + sizeof(uint16_t), sizeof(w1));
 
-		h += pWords[0];
+		h += w0;
 
-		const uint32_t t = (pWords[1] << 11) ^ h;
+		const uint32_t t = (w1 << 11) ^ h;
 		h = (h << 16) ^ t;
 
 		pBuf += sizeof(uint32_t);
@@ -816,16 +788,24 @@ uint32_t hash_hsieh(const uint8_t* pBuf, size_t len)
 		h += h >> 1;
 		break;
 	case 2:
-		h += *reinterpret_cast<const uint16_t*>(pBuf);
+	{
+		uint16_t w0;
+		memcpy(&w0, pBuf, sizeof(w0));
+		h += w0;
 		h ^= h << 11;
 		h += h >> 17;
 		break;
+	}
 	case 3:
-		h += *reinterpret_cast<const uint16_t*>(pBuf);
+	{
+		uint16_t w0;
+		memcpy(&w0, pBuf, sizeof(w0));
+		h += w0;
 		h ^= h << 16;
 		h ^= (static_cast<signed char>(pBuf[sizeof(uint16_t)])) << 18;
 		h += h >> 11;
 		break;
+	}
 	default:
 		break;
 	}
@@ -942,16 +922,26 @@ bool load_astc_file(const char* pFilename, block16_vec& blocks, uint32_t& width,
 	height = hdr.m_height[0] + (hdr.m_height[1] << 8) + (hdr.m_height[2] << 16);
 	uint32_t depth = hdr.m_depth[0] + (hdr.m_depth[1] << 8) + (hdr.m_depth[2] << 16);
 
+	// The fclose()s on these 3 error returns were added 2026-11-30 (clang static analysis: FILE leak).
 	if ((width < 1) || (width > 32768) || (height < 1) || (height > 32768))
+	{
+		fclose(pFile);
 		return false;
+	}
 	if ((hdr.m_block_z != 1) || (depth != 1))
+	{
+		fclose(pFile);
 		return false;
+	}
 
 	block_width = hdr.m_block_x;
 	block_height = hdr.m_block_y;
 
 	if ((block_width < 4) || (block_width > 12) || (block_height < 4) || (block_height > 12))
+	{
+		fclose(pFile);
 		return false;
+	}
 
 	uint32_t blocks_x = (width + block_width - 1) / block_width;
 	uint32_t blocks_y = (height + block_height - 1) / block_height;

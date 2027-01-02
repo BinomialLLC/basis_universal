@@ -157,8 +157,13 @@ def ktx2_format_name(t, h):
     if t.is_xuastc_ldr(h):     return f"XUASTC LDR {bw}x{bh}"
     if t.is_astc_ldr(h):       return f"ASTC LDR {bw}x{bh}"
     if t.is_xubc7(h):          return "XUBC7"
-    if t.is_hdr_4x4(h):        return "UASTC HDR 4x4"
+    if hasattr(t, "is_bc") and t.is_bc(h):
+        return t.get_ktx2_info(h).format_name    # standard BC1-5/BC7/BC6H KTX2 files
+    if t.is_hdr_4x4(h):        # 41 = BasisTexFormat.cASTC_HDR_4x4 (standard ASTC HDR 4x4 KTX2 files), else UASTC HDR 4x4
+        return "ASTC HDR 4x4" if t.get_basis_tex_format(h) == 41 else "UASTC HDR 4x4"
     if t.is_hdr_6x6(h):        return f"HDR 6x6 {bw}x{bh}"
+    if 42 <= t.get_basis_tex_format(h) <= 53:     # BasisTexFormat.cASTC_HDR_5x4-cASTC_HDR_12x12 (standard ASTC HDR KTX2 files)
+        return f"ASTC HDR {bw}x{bh}"
     if t.is_hdr(h):            return "HDR"
     return f"basis_fmt {t.get_basis_tex_format(h)}"
 

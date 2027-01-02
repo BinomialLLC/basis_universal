@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFrameworks>netstandard2.1;net8.0</TargetFrameworks>
+    <RootNamespace>BasisUniversal.TexFiles</RootNamespace>
+    <AssemblyName>BasisUniversal.TexFiles</AssemblyName>
+    <Description>Pure managed, zero-unsafe, zero-dependency writers and readers for .astc, .dds, .ktx2, and stored-DEFLATE .png texture files.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\BasisUniversal.AstcHelpers\BasisUniversal.AstcHelpers.csproj" />
+  </ItemGroup>
+</Project>

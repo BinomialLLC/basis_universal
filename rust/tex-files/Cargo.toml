@@ -1,0 +1,19 @@
+[package]
+name = "tex-files"
+description = "GPU texture file writers shared by the xuastc-dec and rt-pack tools: .astc, .dds (BC7) and uncompressed .ktx2"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "../README.md"
+
+[lib]
+name = "tex_files"
+
+# No dependencies.
+[dependencies]
+
+[lints]
+workspace = true

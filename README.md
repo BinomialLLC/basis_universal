@@ -1,568 +1,285 @@
 <!-- Copyright 2016-2026 Binomial LLC -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# basis_universal v2.5
-An LDR/HDR portable GPU supercompressed texture transcoding system. 
+# Basis Universal v3.0
 
 [![Build status](https://img.shields.io/appveyor/build/BinomialLLC/basis-universal/master.svg)](https://ci.appveyor.com/project/BinomialLLC/basis-universal)
 
-----
+Basis Universal™ v3.0 is an open-source [supercompressed](http://gamma.cs.unc.edu/GST/gst.pdf) LDR and HDR GPU compressed texture interchange and transcoding system from Binomial LLC targeting the [Khronos `.KTX2`](https://registry.khronos.org/KTX/specs/2.0/ktxspec.v2.html), `.basis`, and [Microsoft `.DDS`](https://learn.microsoft.com/en-us/windows/win32/direct3ddds/dx-graphics-dds-pguide) container formats.
 
-Intro
------
+**GPU Textures as Infrastructure:** Our goal is to simplify the encoding and efficient distribution of *portable* LDR and HDR GPU textures, images, and short [animated texture videos](https://github.com/BinomialLLC/basis_universal/wiki/Encoding-ETC1S-and-XUASTC-LDR-Texture-Video) across any GPU, graphics API, or platform — including native desktop/mobile and plain WebAssembly — with rapid transcoding to virtually any GPU texture format released over the past quarter century.
 
-Basis Universal™ v2.5 is an open source [supercompressed](http://gamma.cs.unc.edu/GST/gst.pdf) LDR/HDR GPU compressed texture interchange system from Binomial LLC that supports two intermediate file formats: the [.KTX2 open standard from the Khronos Group](https://registry.khronos.org/KTX/specs/2.0/ktxspec.v2.html), our own ".basis" file format, and Microsoft's [.DDS file format](https://learn.microsoft.com/en-us/windows/win32/direct3ddds/dx-graphics-dds-pguide). These file formats support rapid transcoding to virtually any compressed [GPU texture format](https://grokipedia.com/page/texture_compression) released over the past quarter century. 
+**Supercompression is optional:** Basis Universal v3.0 has expanded into a general-purpose GPU texture processing system. You do not need to adopt `.basis` or Basis Universal supercompression to use the standalone transcoder — it can decode conventional images (JPEG, PNG, WebP, QOI, TGA, BMP, GIF, optional LDR JXL), read standard `.DDS` and `.KTX2` GPU textures, or accept raw LDR/HDR pixels and convert them directly into GPU-ready texture formats at runtime. Separately, the offline tools (`basisu` and `basisu_pack`) handle supercompressed universal distribution as well as direct offline production of standard native `.DDS`/`.KTX2`/`.astc` GPU textures. See the wiki's **[Architecture at a Glance](https://github.com/BinomialLLC/basis_universal/wiki#architecture-at-a-glance)** and **[Format Selection and Deployment Guide](https://github.com/BinomialLLC/basis_universal/wiki/Format-Selection-and-Deployment-Guide)** for a workflow summary.
 
-## GPU Textures as Infrastructure
+The C++17 encoder and transcoder libraries compile natively or to WebAssembly (browser WASM with optional SIMD, pthreads, and WASM64, plus WASI CLI and pure C API library modules). The repository also includes independent **safe-Rust** (`rust/`) and **pure-managed zero-`unsafe` C#** (`csharp/`) XUASTC LDR transcoders and real-time BC7/ASTC LDR 4x4 encoders, along with **Python** bindings (`python/`).
 
-Our overall goal is to simplify the encoding and efficient distribution of *portable* LDR and HDR GPU texture, image, and short [animated texture](https://github.com/BinomialLLC/basis_universal/wiki/Encoding-ETC1S-and-XUASTC-LDR-Texture-Video) content in a way that is compatible with any GPU, rendering/graphics API, or platform including plain WASM.
+For developers and AI agents building independent clean-room XUASTC LDR decoders, see our standalone **[XUASTC LDR Specification & Conformance Kit (`BinomialLLC/xuastc_spec`)](https://github.com/BinomialLLC/xuastc_spec)**, which bundles the complete normative bitstream specifications, reference test vectors, machine-checked Lean 4 proofs, and an automated bit-exact verification suite.
 
-The system supports eight modes/codecs. In the order they were implemented:
-1. [**ETC1S**](https://github.com/BinomialLLC/basis_universal/wiki/.basis-File-Format-and-ETC1S-Texture-Video-Specification): A supercompressed subset of ETC1 designed for very fast transcoding to other LDR texture formats, low/medium quality but high compression, slightly faster transcoding to other LDR texture formats vs. libjpeg.
-2. [**UASTC LDR 4x4**](https://github.com/BinomialLLC/basis_universal/wiki/UASTC-LDR-4x4-Texture-Specification) (with or without RDO): Custom ASTC 4x4-like format designed for very fast transcoding to other LDR texture formats, high quality
-3. [**UASTC HDR 4x4**](https://github.com/BinomialLLC/basis_universal/wiki/UASTC-HDR-4x4-Texture-Specification): Standard ASTC HDR 4x4 texture data, but constrained for very fast transcoding to BC6H
-4. **ASTC HDR 6x6 (with or without RDO)**: Standard ASTC HDR 6x6
-5. [**UASTC HDR 6x6 Intermediate**](https://github.com/BinomialLLC/basis_universal/wiki/UASTC-HDR-6x6-Intermediate-File-Format-(Basis-GPU-Photo-6x6)) ("GPU Photo HDR"): Supercompressed ASTC HDR 6x6
-6. **ASTC LDR 4x4-12x12** (all 14 standard ASTC block sizes, with or without basic windowed RDO): Standard ASTC LDR 4x4-12x12
-7. [**XUASTC LDR 4x4-12x12**](https://github.com/BinomialLLC/basis_universal/wiki/XUASTC-LDR) (all 14 standard ASTC block sizes, "GPU Photo LDR/SDR"): A latent-space GPU texture codec supporting ASTC LDR supercompression with Weight Grid DCT ([Discrete Cosine Transform](https://grokipedia.com/page/Discrete_cosine_transform)) for very high quality, extreme bitrate scalability, optional adaptive deblocking (CPU or using a [simple GPU pixel shader](https://github.com/BinomialLLC/basis_universal/tree/master/shader_deblocking_glfw) compatible with mipmapping and filtering), three entropy coding profiles (Zstd, arithmetic or hybrid). See [JPEG for ASTC](https://github.com/BinomialLLC/basis_universal/wiki/JPEG-for-ASTC), and the [ASTC and XUASTC LDR Usage Guide](https://github.com/BinomialLLC/basis_universal/wiki/ASTC-and-XUASTC-LDR-Usage-Guide). As of v2.50 the XUASTC/ASTC encoders now support in-loop deblocking via a global optimization step (using Stochastic Coordinate Descent/SCD). An optional deblocking pixel shader can be used to reduce block artifacts on the largest ASTC/XUASTC block sizes (10x8 or larger by default). The encoder can now optimize the output taking into account the deblocking filter.
-8. [**XUBC7**](https://github.com/BinomialLLC/basis_universal/wiki/XUBC7-File-Format): A latent-space GPU texture codec supporting lossless or lossy supercompressed standard BC7 (all modes, all mode features, all 2/3 subset partition patterns). Supports near-loss transcoding to ASTC LDR 4x4 and real-time encoding to numerous other LDR texture formats: ETC1/2, PVRTC1, etc. Uses residual weight grid DPCM and (in lossy mode) absolute+residual Weight Grid DCT. Also supports optional RDO (rate-distortion optimization). Lossless bitrate is ~3.5-5.6 bpp, lossy is ~0.8-3.5 bpp, with the lossy sweet spot being around 1.15-2.5 bpp. XUBC7 decompression is fully fixed-point, and the low-level format supports multithreaded transcoding (up to 8 threads). Always uses Zstd.
+Try the v3.0 encoder, transcoder, glTF 2.0 PBR/IBL showcase, Texture Viewer, and image-input demos live in your browser at **[Live WebGL Demos](https://binomial.biz/)**. Prebuilt zero-dependency **Portable Static Linux (`x86_64` & `aarch64`) `.tar.gz` archives and Debian/Ubuntu `.deb` packages** (`basisu`, `basisu_pack`, `basisu_unpack`, `basisu_image`) are available on **[GitHub Releases](https://github.com/BinomialLLC/basis_universal/releases/latest)**; see **[`BUILDING.md`](BUILDING.md)** for building from source across all platforms and targets.
 
-Each codec supports on the fly transcoding to other GPU texture formats, either by directly converting from one GPU texture latent to another, or by using analytical real-time encoders. For example, XUBC7 can be transcoded to ASTC LDR 4x4, ETC1/2, PVRTC1, etc. XUASTC LDR (any block size) can be transcoded to BC1-7, ETC1/2, etc. Our HDR formats can be transcoded to BC6H (unsigned).
-
-The C/C++ encoder and transcoder libraries can be compiled to native code or WebAssembly (web or WASI), and all encoder/transcoder features can be accessed from JavaScript via a C++ wrapper library which optionally supports [WASM multithreading](https://web.dev/articles/webassembly-threads) for fast encoding in the browser. [WASM WASI](https://wasi.dev/) builds, for the command line tool and the encoder/transcoder as a WASI module using a pure C API, are also supported.
-
-Full Python support for encoding/transcoding is now available, supporting native or WASM modules, but is still in the early stages of development.
-
-License/Legal
--------------
-
-The reference encoder library, transcoder, and most specification documents in this repo (unless otherwise explictly indicated) are Copyright © 2016–2026 Binomial LLC. All rights reserved except as granted under the [Apache 2.0 LICENSE](https://github.com/BinomialLLC/basis_universal/blob/master/LICENSE). Basis Universal™ is a trademark of Binomial LLC. KTX™ is a trademark of [The Khronos Group Inc.](https://www.khronos.org/ktx/) See our Apache 2.0 [NOTICE file](https://github.com/BinomialLLC/basis_universal/wiki/NOTICE). If you modify the Basis Universal reference source code, specifications, or wiki documents and redistribute the files, you must cause any modified files to carry prominent notices stating that you changed the files (see Apache 2.0 §4(b)).
-
-See our [DEP5 file](https://github.com/BinomialLLC/basis_universal/blob/master/.reuse/dep5) for the complete list of software and their licenses in this repo. The encoder library is Apache 2.0, but it utilizes some open source 3rd party modules (in 'encoder/3rdparty' and in the 'Zstd' directory) to load [.PNG/.TGA/.JPG/.QOI](https://github.com/google/wuffs), [.DDS](https://github.com/DeanoC/tiny_dds), [.EXR](https://github.com/syoyo/tinyexr) images, to write [.QOI](https://qoiformat.org/) images, to handle [Zstd](https://github.com/facebook/zstd) compression, and to unpack ASTC texture blocks. See the [LICENSES](https://github.com/BinomialLLC/basis_universal/tree/master/LICENSES) folder. The transcoder utilizes no 3rd party libraries or dependencies, other than Zstd (which is optional but limits the transcoder to non-Zstd utilizing codecs).
-
-Links
------
-
-- [Wiki/Specifications](https://github.com/BinomialLLC/basis_universal/wiki)
-- [Release Notes](https://github.com/BinomialLLC/basis_universal/wiki/Release-Notes)
-- [Live Compression/Transcoding Tool: .KTX2/.DDS Studio v2.50](https://binomial.biz/ktx2_studio/) - A WASM64 compatible browser is recommended (such as Chrome/Edge/Firefox), especially for XUASTC LDR compression, but it works under plain WASM too (with resolution limits due to less available memory).
-- [Live WebGL Examples](https://binomial.biz/). Note the previous v2.1 examples are [here](https://subquantumtech.com/xu/).
-- [JavaScript API/WASM/WebGL info](https://github.com/BinomialLLC/basis_universal/tree/master/webgl)
-
-### Codec Specific Links
-
-- [UASTC HDR 4x4 Example Images](https://github.com/BinomialLLC/basis_universal/wiki/UASTC-HDR-Examples)
-- [UASTC HDR 6x6 Example Images](https://github.com/BinomialLLC/basis_universal/wiki/ASTC-HDR-6x6-Example-Images)
-- [UASTC HDR 6x6 Support Notes](https://github.com/BinomialLLC/basis_universal/wiki/UASTC-HDR-6x6-Support-Notes)
-- [Quick comparison of ARM's astcenc HDR 6x6 encoder vs. ours](https://github.com/richgel999/junkdrawer/wiki/ASTC-HDR-6x6-Encoder-Comparisons)
-
-----
-
-Supported LDR GPU Texture Formats
----------------------------------
-
-ETC1S, UASTC LDR 4x4, XUASTC LDR 4x4-12x12 and ASTC LDR 4x4-12x12 files can be transcoded to:
-- ASTC LDR 4x4 L/LA/RGB/RGBA 8bpp
-- ASTC LDR 4x4-12x12 (XUASTC/ASTC), 0.89-8bpp
-- BC1-5 RGB/RGBA/X/XY
-- BC7 RGB/RGBA
-- ETC1 RGB, ETC2 RGBA, and ETC2 EAC R11/RG11
-- PVRTC1 4bpp RGB/RGBA and PVRTC2 RGB/RGBA
-- ATC RGB/RGBA and FXT1 RGB
-- Uncompressed LDR raster image formats: 8888/565/4444
-
-Supported HDR GPU Texture Formats
----------------------------------
-
-UASTC HDR 4x4, ASTC HDR 6x6, and UASTC HDR 6x6 files can be transcoded to:
-- ASTC HDR 4x4 (8bpp, UASTC HDR 4x4 only)
-- ASTC HDR 6x6 RGB (3.56bpp, ASTC HDR 6x6 or UASTC HDR 6x6 intermediate only)
-- BC6H RGB (8bpp, unsigned, either UASTC HDR 4x4 or UASTC HDR 6x6)
-- Uncompressed HDR raster image formats: RGB_16F/RGBA_16F (half float/FP16 RGB, 48 or 64bpp), or 32-bit/pixel shared exponent [RGB_9E5](https://registry.khronos.org/OpenGL/extensions/EXT/EXT_texture_shared_exponent.txt)
-
-----
-
-## DDS File Format Transcoding Support
-
-The transcoder module (in v2.5) now fully supports reading and transcoding LDR .DDS files in a variety of formats (BC1-7 and numerous 1/2/3/4 channel uncompressed formats). It supports DX9 and DX10 format files, cubemaps, texture arrays, mipmaps, etc. The .DDS transcoder supports near-lossless transcoding to ASTC LDR 4x4, and real-time encoding to ETC1/2, PVRTC1, etc. This new feature for v2.5 permits standard .DDS files to be easily deployed to any GPU device/API/etc. The encoder library, command line tool, and UI tool can also create .DDS files in a variety of formats, and for development/testing .KTX2 files can be exported to .DDS files.
-
-Supported Texture Compression/Supercompression Modes
-----------------------------------------------------
-
-1. **[ETC1S](https://github.com/BinomialLLC/basis_universal/wiki/.basis-File-Format-and-ETC1S-Texture-Video-Specification)**: A roughly .3-3bpp low to medium quality supercompressed mode based on a subset of [ETC1](https://en.wikipedia.org/wiki/Ericsson_Texture_Compression) called "ETC1S". This mode supports variable quality vs. file size levels (like JPEG), alpha channels, built-in compression, and texture arrays optionally compressed as a video sequence using skip blocks ([Conditional Replenishment](https://en.wikipedia.org/wiki/MPEG-1)). This mode can be rapidly transcoded to all of the supported LDR texture formats.
-
-2. **[UASTC LDR 4x4](https://github.com/BinomialLLC/basis_universal/wiki/UASTC-LDR-4x4-Texture-Specification)**: An 8 bits/pixel LDR high quality mode. UASTC LDR is a 19 mode subset of the standard [ASTC LDR](https://en.wikipedia.org/wiki/Adaptive_scalable_texture_compression) 4x4 (8bpp) texture format, but with a custom block format containing transcoding hints. Transcoding UASTC LDR to ASTC LDR and BC7 is particularly fast and simple, because UASTC LDR is a common subset of both BC7 and ASTC. The transcoders for the other texture formats are accelerated by several format-specific hint bits present in each UASTC LDR block.
-
-This mode supports an optional [Rate-Distortion Optimized (RDO)](https://en.wikipedia.org/wiki/Rate%E2%80%93distortion_optimization) post-process stage that conditions the encoded UASTC LDR texture data in the .KTX2/.basis file so it can be more effectively LZ compressed. More details [here](https://github.com/BinomialLLC/basis_universal/wiki/UASTC-implementation-details).
-
-Here is the [UASTC LDR 4x4 specification document](https://github.com/BinomialLLC/basis_universal/wiki/UASTC-LDR-4x4-Texture-Specification).
-
-3. **[UASTC HDR 4x4](https://github.com/BinomialLLC/basis_universal/wiki/UASTC-HDR-4x4-Texture-Specification)**: An 8 bits/pixel HDR high quality mode. This is a 24 mode subset of the standard [ASTC HDR](https://en.wikipedia.org/wiki/Adaptive_scalable_texture_compression) 4x4 (8bpp) texture format. It's designed to be high quality, supporting the 27 partition patterns in common between BC6H and ASTC, and fast to transcode with very little loss (typically a fraction of a dB PSNR) to the BC6H HDR texture format. Notably, **UASTC HDR 4x4 data is 100% standard ASTC texture data**, so no transcoding at all is required on devices or APIs that support ASTC HDR. This mode can also be transcoded to various 32-64bpp uncompressed HDR texture/image formats.
-
-Here is the [UASTC HDR 4x4 specification document](https://github.com/BinomialLLC/basis_universal/wiki/UASTC-HDR-4x4-Texture-Specification-v1.0), and here are some compressed [example images](https://github.com/BinomialLLC/basis_universal/wiki/UASTC-HDR-Examples).
-
-4. **ASTC HDR 6x6 or RDO ASTC HDR 6x6**: A 3.56 bits/pixel (or less with RDO+Zstd) HDR high quality mode. Just like mode #3, **ASTC HDR 6x6 data is 100% standard ASTC texture data**. Here's a [page with details](https://github.com/BinomialLLC/basis_universal/wiki/UASTC-HDR-6x6-Support-Notes). The current encoder supports weight grid upsampling, 1-3 subsets, single or dual planes, CEM's 7 and 11, and all unique ASTC partition patterns.
-
-The ASTC HDR decoder, used in the transcoder module, supports the entire ASTC HDR format.
-
-5. **UASTC HDR 6x6 Intermediate ("GPU Photo HDR")**: A custom compressed intermediate format that can be rapidly transcoded to ASTC HDR 6x6, BC6H, and various uncompressed HDR formats. The custom compressed file format is [described here](https://github.com/BinomialLLC/basis_universal/wiki/UASTC-HDR-6x6-Intermediate-File-Format-(Basis-GPU-Photo-6x6)). The format supports 75 unique ASTC configurations, weight grid upsampling, 1-3 subsets, single or dual planes, CEM's 7 and 11, and all unique ASTC partition patterns. One of the first HDR GPU texture codecs supporting the [delta E ITP (ICtCp) colorspace metric](https://www.portrait.com/resource-center/about-deltae-e/) and perceptual saliency maps.
-
-6. **Standard ASTC LDR-4x4-12x12**. Supports all standard 14 ASTC block sizes. Transcodable from any ASTC block size to any other supported LDR texture format with adaptive deblocking, including BC7 using the [bc7f "one-shot" analytical BC7 encoder](https://github.com/BinomialLLC/basis_universal/wiki/Transcoder-Internals-Analytical-Real-Time-Encoders) (supporting all BC7 modes/features) and ETC1 (using etc1f, which also supports the entire ETC1 format).
-
-The ASTC LDR decoder, used in the transcoder module, supports the entire standard ASTC LDR format (i.e. not just ASTC texture blocks generated using our encoder). The ASTC LDR transcoder can transcode any block size ASTC (4x4 - 12x12) to the other LDR texture formats.
- 
-7. **XUASTC LDR 4x4-12x12 ("GPU Photo LDR/SDR")**: Supercompressed ASTC with **Weight Grid DCT**, supporting all 14 standard ASTC block sizes, with adaptive deblocking when transcoding to other texture/pixel formats. Bitrates range from approximately 0.3–5.7 bpp, depending on content, profile, block size, windowed RDO, and Weight Grid DCT quality settings. Typical XUASTC LDR 4×4 (**8 bpp in memory**) transmission/on-disk bitrate with Weight Grid DCT (where it is least effective) is **1.15–3.5 bpp (typical ≈2.25 bpp)**, with larger block sizes achieving even lower usable bitrates, down to approximately 0.3 bpp. Like ASTC LDR, the XUASTC LDR transcoder can transcode any block size ASTC (4x4 - 12x12) to the other LDR texture formats, but with additional block-size specific optimizations.
-
-Supports three profiles: context-based range/arithmetic coding (for higher compression ratios), Zstd (for faster and simpler transcoding), or a hybrid profile using both approaches. Transcodable to all other supported LDR texture formats, including fully featured (all 8 modes, all dual-plane channel configurations, all mode settings) BC7. Certain common block sizes (4×4, 6×6, and 8×6) have specializations for particularly fast transcoding directly to BC7, bypassing analytical BC7 encoding (using [bc7f](https://github.com/BinomialLLC/basis_universal/wiki/Transcoder-Internals-Analytical-Real-Time-Encoders)) entirely for the most common ASTC configurations (solid color and single-subset CEMs).
-
-Weight Grid DCT can be disabled; however, supercompression remains available with optional, configurable windowed RDO. Compatible with all major image and texture content types, including photographic images, lightmaps, albedo/specular textures, various types of normal maps, luminance-only maps, and geospatial mapping signals.
-
-Supports adaptive deblocking when transcoding from larger block sizes; this can be disabled using a transcoder flag.
-
-One interesting use of XUASTC LDR which works with any of the 14 block sizes: the efficient distribution of texture content compressed to very low bitrates vs. older systems, resulting in game-changing download time reductions. Using the larger XUASTC block sizes (beyond 6x6) with Weight Grid DCT and adaptive deblocking on either the CPU or [GPU using a simple shader](https://github.com/BinomialLLC/basis_universal/tree/master/shader_deblocking_glfw), **any developer can now distribute texture and image content destined for BC7 at .35-1.5 bpp**, and **cache the transcoded BC7 data on a modern Gen 4 or 5 (10+ GB/sec.) SSD**.
-
-XUASTC LDR supports the following ASTC configurations: L/LA/RGB/RGBA CEMs; base+scale or RGB/RGBA direct; base+offset CEMs; Blue Contraction encoding; 1–3 subsets; all partition patterns; and single- or dual-plane modes. Here is the [XUASTC LDR specification](https://github.com/BinomialLLC/basis_universal/wiki/XUASTC-LDR-Specification-v1.0). Also see the [ASTC and XUASTC LDR Usage Guide](https://github.com/BinomialLLC/basis_universal/wiki/ASTC-and-XUASTC-LDR-Usage-Guide).
-
-Here's a XUASTC LDR 4x4 (arithmetic vs. Zstd profile) bit rate vs. distortion graph across 151 test textures/images (the same test corpus we used to create [bc7e.ispc](https://github.com/richgel999/bc7enc_rdo)). Distortion was measured using [PSNR-HVS-M](https://pypi.org/project/psnr-hvsm/). Another R-D graph created at effort 9 for various block sizes is in our wiki [here](https://github.com/BinomialLLC/basis_universal/wiki/JPEG-for-ASTC#rate-vs-distortion-graph-at-various-block-sizes).
-<img width="1284" height="760" alt="image" src="https://github.com/user-attachments/assets/60f56279-3efd-4ec9-b866-a456e6fa9735" />
-
-8. **XUBC7**: Supercompressed BC7 with absolute and residual **Weight Grid DCT** and residual weight grid DPCM.
-
-Notes:  
-- Mode #1 (ETC1S) has special support and optimizations for basic temporal supercompression ([texture video](https://github.com/BinomialLLC/basis_universal/wiki/Encoding-ETC1S-and-XUASTC-LDR-Texture-Video)).
-- Modes #3 (UASTC HDR 4x4) and #4 (RDO ASTC HDR 6x6), and #6 (ASTC LDR 4x4-12x12) output 100% standard ASTC texture data (with or without RDO), like any other ASTC encoder. The .KTX2 files are just plain textures.
-- The other modes (#1, #2, #5, #7) output compressed data in various custom supercompressed formats, which our transcoder library can convert in real-time to various GPU texture or pixel formats.
-- Modes #4 (ASTC HDR 6x6) and #5 (UASTC HDR 6x6) internally use the same unified ASTC HDR 6x6 encoder.
-- Modes #6 (ASTC LDR 4x4-12x12) and #7 (XUASTC LDR 4x4-12x12) internally use the same unified ASTC LDR ASTC encoder.
-
-### Other Features
-
-Both .basis and .KTX2 files support mipmap levels, texture arrays, cubemaps, cubemap arrays, and texture video, in all modes. Additionally, .basis files support non-uniform texture arrays, where each image in the file can have a different resolution or number of mipmap levels.
-
-In ETC1S mode, the compressor is able to exploit color and pattern correlations across all the images in the entire file using global endpoint/selector codebooks, so multiple images with mipmaps can be stored efficiently in a single file. The ETC1S mode also supports skip blocks (Conditional Replenishment) for short video sequences, to prevent sending blocks which haven't changed relative to the previous frame.
-
-The LDR image formats supported for reading are .PNG, [.DDS with mipmaps](https://learn.microsoft.com/en-us/windows/win32/direct3ddds/dx-graphics-dds-pguide), .TGA, .QOI, and .JPG. The HDR image formats supported for reading are .EXR, .HDR, and .DDS with mipmaps. The library can write .basis, .KTX2, .DDS, .KTX (v1), .ASTC, .OUT, .EXR, and .PNG files.
-
-The system now supports loading basic 2D .DDS files with optional mipmaps, but the .DDS file must be in one of the supported uncompressed formats: 24bpp RGB, 32bpp RGBA/BGRA, half-float RGBA, or float RGBA. Using .DDS files allows the user to control exactly how the mipmaps are generated before compression.
-
-----
-
-Building (Native)
------------------
-
-The encoding library and command line tool have no required 3rd party dependencies that are not already in the repo itself. The transcoder is a single .cpp source file (in `transcoder/basisu_transcoder.cpp`) which has no 3rd party dependencies.
-
-We build and test under:
-- Windows x86/x64 using Visual Studio 2026, MSVC or clang
-- Windows ARM using Visual Studio 2022 ARM 17.13.0
-- Ubuntu Linux 24.04.3 LTS (noble) with gcc 13.3.0 or clang 18.1.3 
-- macOS (M1) with clang 16.0.0
-- Arch Linux ARM, on a [Pinebook Pro](https://pine64.org/devices/pinebook_pro/), with gcc 12.1.
-- Ubuntu Linux 24.04 on RISC-V (Orange PI RV2)
-- cmake: 3.28.3, emcc: 4.0.19
-
-Under Windows with Visual Studio you can use the included `basisu.sln` file. Alternatively, you can use cmake to create new VS solution/project files.
-
-To build, first [install cmake](https://cmake.org/), then:
-
-```
-mkdir build
-cd build
-cmake ..
-make
-```
-
-To build with SSE 4.1 support on x86/x64 systems (ETC1S encoding is roughly 15-30% faster), add `-DBASISU_SSE=TRUE` to the cmake command line. Add `-DBASISU_OPENCL=TRUE` to build with (optional) OpenCL support. Use `-DCMAKE_BUILD_TYPE=Debug` to build in debug. To build 32-bit executables, add `-DBASISU_BUILD_X64=FALSE`.
-
-XUASTC arithmetic packing and unpacking are enabled by default. Set `-DBASISU_XUASTC_PACK_ARITHMETIC=OFF` to omit both the arithmetic and hybrid profiles. The full Zstandard profile then writes Zstandard at every mip level. Files produced with arithmetic enabled can still require it for small mips, even when encoded with the full Zstandard profile.
-
-To build with only the uncompressed tag 3 reference packer for XUASTC, set `-DBASISU_XUASTC_PACK_ARITHMETIC=OFF`, `-DBASISU_ZSTD=OFF`, and `-DBASISU_XUASTC_PACK_NONE=ON`. For the WebGL CMake projects, use `-DKTX2_ZSTANDARD=OFF` to disable Zstandard.
-
-After building, the native command line tool used to create, validate, and transcode/unpack .KTX2/.basis files is `bin/basisu`.
-
-*Note we use C++17 for compiling the software. Anything later is too new for us. Compiling the software with a newer C++ version is not supported by us yet.*
-
-----
-
-Running the Precompiled WASM WASI Executables
----------------------------------------------
-
-For smaller images/textures (~4 megatexels or less), there are precompiled, secure, cross-platform 32-bit .WASM WASI executables checked into the `bin` directory: `basisu_mt.wasm` (multithreaded) and `basisu_st.wasm` (single threaded). Quick testing - ETC1S/UASTC LDR 4x4 (all platforms) - multithreaded and single threaded, using [wasmtime](https://wasmtime.dev/):
-
-Tested with wasmtime v39.0.0:
-
-```
-cd bin
-wasmtime run --dir=. --dir=../test_files --wasm threads=yes --wasi threads=yes ./basisu_mt.wasm -test
-wasmtime run --dir=. --dir=../test_files ./basisu_st.wasm -test
-```
-
-For newer versions of wasmtime such as v42.0.1 add `--wasm shared-memory=yes`:
-
-```
-wasmtime run --dir=. --dir=../test_files --wasm threads=yes --wasm shared-memory=yes --wasi threads=yes ./basisu_mt.wasm -test
-```
-
-See the `runwt.sh`, `runwt.bat`, `runw.sh`, or `runw.bat` scripts for examples on how to run the WASM executables using wasmtime. Windows example for XUASTC LDR 6x6 compression using the arithmetic profile, with Weight Grid DCT level 70:
-
-```
-cd bin
-runwt.bat ../test_files/tough.png -xuastc_ldr_6x6 -quality 70 -xuastc_arith
-runwt.bat tough.ktx2
-```
-
-Linux/macOS:
-
-```
-cd bin
-chmod +x runwt.sh
-./runwt.sh ../test_files/tough.png -xuastc_ldr_6x6 -quality 70 -xuastc_arith
-./runwt.sh tough.ktx2
-```
-
-Unfortunately, 32-bit WASM WASI executables have tradeoffs vs. native executables: Limited memory, and slower performance (somewhat mitigatable using WASM threading, which we support). **32-bit WASM WASI memory constraints limit the maximum image/texture size that can be compressed to ASTC LDR or XUASTC LDR to around 4 megapixels.** (The other codecs have lower memory requirements.) For Web, we support both WASM and WASM64 (with or without threading), which greatly improves the WASM memory situation. As far as we know as of 2/2026, wasmtime supports WASM64, but the WASI SDK still [doesn't officially support the wasm64-wasi target](https://github.com/WebAssembly/wasi-sdk/issues/212), but once it does we'll support it.
-
-Building (WASM WASI)
---------------------
-
-To build the WASM WASI executables, you will need the [WASM WASI SDK](https://github.com/WebAssembly/wasi-sdk) installed. The `WASI_SDK_PATH` environment variable must be set to the correct path where the SDK is installed. 
-
-Multithreaded:
-```
-mkdir build_wasm_mt
-cd build_wasm_mt
-cmake -DCMAKE_TOOLCHAIN_FILE=$WASI_SDK_PATH/share/cmake/wasi-sdk-pthread.cmake -DCMAKE_BUILD_TYPE=Release -DBASISU_WASM_THREADING=ON ..
-make
-```
-
-Single threaded:
-```
-mkdir build_wasm_st
-cd build_wasm_st
-cmake -DCMAKE_TOOLCHAIN_FILE=$WASI_SDK_PATH/share/cmake/wasi-sdk.cmake -DCMAKE_BUILD_TYPE=Release -DBASISU_WASM_THREADING=OFF ..
-make
-```
-
-The WASM WASI executables will be placed in the `bin` directory. These platform-independent executables are fully functional, and can be executed using a WASM WASI runtime such as [wasmtime](https://github.com/bytecodealliance/wasmtime).
-
-----
-
-### Testing the Codec
-
-The command line tool includes some automated LDR/HDR encoding/transcoding tests:
-
-```
-cd ../bin
-basisu -test
-basisu -test_hdr_4x4
-basisu -test_hdr_6x6
-basisu -test_hdr_6x6i
-basisu -test_xuastc_ldr
-basisu -test_codecs
-```
-
-To test the codec in OpenCL mode (must have OpenCL libs/headers/drivers installed and have compiled OpenCL support in by running cmake with `-DBASISU_OPENCL=TRUE`):
-
-```
-basisu -test -opencl
-```
-
-A new test mode, enabled via `-test_codecs`, was added in v2.5. This option tests all the codecs in various ways.
-
-----
-
-Compressing and Unpacking .KTX2/.basis Files
---------------------------------------------
-
-- To compress an LDR sRGB PNG/QOI/TGA/JPEG/DDS image to a supercompressed XUASTC LDR 6x6 .KTX2 file, at quality level 75 (**valid quality levels 1-100, where higher values=higher quality**), effort level 4 (**valid effort levels 0-10, higher values=slower compression, default effort is 3**):
-
-`basisu -xuastc_ldr_6x6 -quality 75 -effort 4 x.png`
-
-`-quality 100` disables Weight Grid DCT, leaving just lossless supercompression of ASTC. An alias for `-xuastc_ldr_6x6` is `-ldr_6x6i` (where 'i'="intermediate"). All **[14 standard ASTC block sizes](https://developer.nvidia.com/astc-texture-compression-for-game-assets) are supported, from 4x4-12x12**: 4x4, 5x4, 5x5, 6x5, 6x6, 8x5, 8x6, 10x5, 10x6, 8x8, 10x8, 10x10, 12x10 and 12x12. The **XUASTC LDR to BC7 transcoder has special optimizations for several common block sizes: 4x4, 6x6 and 8x6**. When transcoding XUASTC LDR at these particular block sizes, most XUASTC blocks are *directly* transcoded to BC7 (i.e. directly from the XUASTC latent to the BC7 latent), skipping the real-time analytical bc7f encoding step.
-
-More XUASTC LDR specific options (many of these also apply to standard ASTC - see our [ASTC/XUASTC Usage Guide](https://github.com/BinomialLLC/basis_universal/wiki/ASTC-and-XUASTC-LDR-Usage-Guide)):
-
-  - The options `-xuastc_arith`, `-xuastc_zstd` (the default), and `-xuastc_hybrid` control the **XUASTC LDR profile used**. The arithmetic profile trades off transcoding throughput for roughly 5-18% better compression vs. the Zstd profile, and the hybrid profile is a balance between the two. 
-
-  - `-ts` or `-srgb` enables the **sRGB profile (the default)**, and `-tl` or `-linear` **enables the linear profile**. Ideally this setting will match how the ASTC texture is sampled by the GPU. Use linear on normal maps.
-
-  - `-weights X Y Z W` sets the unsigned integer **channel error weights**, used to favor certain channels during compression.
-
-  - Another set of XUASTC specific options overrides the **windowed RDO behavior** (windowed or bounded RDO is a separate and optional perceptual optimization vs. Weight Grid DCT): `-xy` enables and `-xyd` disables windowed RDO. By default, if Weight Grid DCT is not enabled (i.e. `-quality` isn't specified, or is set to 100), windowed RDO is disabled. Windowed RDO is automatically enabled if the quality level is less than 100, unless `-xyd` is specified. Also see the tool's [help text](https://github.com/BinomialLLC/basis_universal/blob/master/cmd_help/cmd_help.txt) for additional windowed RDO options: `-ls_min_psnr`, `-ls_min_alpha_psnr`, `-ls_thresh_psnr`, `-ls_thresh_alpha_psnr`, etc.
-
-  - `-xs` disables 2-3 subset usage, and `-xp` disables dual plane usage (slightly higher compression, faster direct transcoding to BC7 will occur more often)
-  - `-higher_quality_transcoding`: Permits slower but higher quality transcoding
-  - `-no_deblocking`: Disables adaptive deblocking on ASTC block sizes > 8x6 (faster)
-  - `-force_deblocking`: Always use adaptive deblocking filter, even for block sizes <= 8x6 (slower)
-  - `-fast_xuastc_ldr_bc7_transcoding` and `-no_fast_xuastc_ldr_bc7_transcoding`: Controls faster direct XUASTC->BC7 transcoding (defaults to enabled, which is slightly lower quality)
-
-- To compress an LDR sRGB image to a standard ASTC LDR 6x6 .KTX2 file, using effort level 4 (valid effort levels 0-10):
-
-`basisu -astc_ldr_6x6 -effort 4 x.png`
-
-An alias for `-astc_ldr_6x6` is `-ldr_6x6`. 
-
-Just like XUASTC LDR, all 14 standard ASTC block sizes are supported, from 4x4-12x12. Internally the XUASTC LDR encoder is used, but standard ASTC block data is output, instead of supercompressed XUASTC LDR. Most XUASTC LDR options also work in ASTC LDR mode.
-
-- To compress an LDR sRGB image to an ETC1S .KTX2 file, at quality level 100 (the highest):
-
-`basisu -quality 100 x.png`
-
-- For a linear LDR image, in ETC1S mode, at default quality (`-quality 50`, or the older `-q 128`):
-
-`basisu -linear x.png`
-
-- To compress to UASTC LDR 4x4, which is much higher quality than ETC1S, but lower maximum quality vs. ASTC/XUASTC LDR 4x4:
-
-`basisu -uastc x.png`
-
-- To compress an [.EXR](https://en.wikipedia.org/wiki/OpenEXR), [Radiance .HDR](https://paulbourke.net/dataformats/pic/), or .DDS HDR image to a UASTC HDR 4x4 .KTX2 file:
-
-`basisu x.exr`
-
-- To compress a standard ASTC HDR 6x6 file (~3.56 bpp):
-
-```
-basisu -hdr_6x6 x.exr  
-basisu -hdr_6x6 -lambda 500 x.exr  
-basisu -hdr_6x6_level 5 -lambda 500 x.exr
-```
-
-- To compress a UASTC HDR 6x6i file (using the compressed intermediate format) for smaller files (~1.75-3.0 bpp):
-
-```
-basisu -hdr_6x6i x.exr  
-basisu -hdr_6x6i -lambda 500 x.exr  
-basisu -hdr_6x6i_level 5 -lambda 500 x.exr
-```
-
-Note the unified `-quality` and `-effort` options work in HDR, too. These examples use the older non-unified options, which allow more direct/precise control.
-
-Be aware that the .EXR reader we use is [TinyEXR's](https://github.com/syoyo/tinyexr), which doesn't support all possible .EXR compression modes. Tools like [ImageMagick](https://imagemagick.org/) can be used to create .EXR files that TinyEXR can read.
-
-Alternatively, LDR images (such as .PNG) can be compressed to an HDR format by specifying `-hdr`, `-hdr_6x6`, or `-hdr_6x6i`. By default LDR images, when compressed to an HDR format, are first upconverted to HDR by converting them from sRGB to linear light and scaled to 100 [nits - candela per sq. meter, cd/m²](https://grokipedia.com/page/Candela_per_square_metre). The sRGB conversion step can be disabled by specifying `-hdr_ldr_no_srgb_to_linear`, and the normalized RGB linear light to nit multiplier can be changed by specifying `-hdr_ldr_upconversion_nit_multiplier X`.
-
-Note: If you're compressing LDR/SDR image files to an HDR format, the codec's default behavior is to convert the 8-bit image data to linear light (by undoing the sRGB transfer function). It then multiplies the linear light RGB values by the LDR->HDR upconversion multiplier, which is in nits. In previous versions of the codec, this multiplier was effectively 1 nit, but it now defaults to 100 nits in all modes. (The typical luminance of LDR monitors is 80-100 nits.) To change this, use the "-hdr_ldr_upconversion_nit_multiplier X" command line option. (This is done because the HDR 6x6 codecs function internally in the [ICtCp HDR colorspace](https://en.wikipedia.org/wiki/ICtCp). LDR/SDR images must be upconverted to linear light HDR images scaled to a proper max. luminance based on how the image data will be displayed on actual SDR/HDR monitors.)
-
-### Some Useful Command Line Options
-
-- All codecs now support simple unified "quality" and "effort" settings. `-effort X` [0,10] controls how much of the search space (and how slowly) compression proceeds, and `-quality X` [1,100] controls the quality vs. bitrate tradeoff. Internally these settings will be mapped to each codec's specific configuration settings. Almost all the older settings still work, however. Previously, `-q X`, where X ranged from [1,255], controlled the ETC1S quality setting. This option is still available, but `-quality` is preferred now.
-
-- `-debug` causes the encoder to print internal and developer-oriented verbose debug information.
-
-- `-stats` to see various quality (PSNR) statistics. 
-
-- `-linear`: ETC1S defaults to sRGB colorspace metrics, UASTC LDR currently always uses linear metrics, and UASTC HDR defaults to weighted RGB metrics (with 2,3,1 weights). If the input is a normal map, or some other type of non-sRGB (non-photographic) texture content, be sure to use `-linear` to avoid extra unnecessary artifacts. (Angular normal map metrics for UASTC LDR/HDR are definitely doable and on our TODO list.)
-
-- Specifying `-opencl` enables OpenCL mode, which currently only accelerates ETC1S encoding if it's been enabled at compile time.
-
-- The compressor is multithreaded by default, which can be disabled using the `-no_multithreading` command line option. The transcoder is currently single threaded, although it is thread safe (i.e. it supports decompressing multiple texture slices in parallel).
-
-More Example Command Lines
---------------------------
-
-- To compress an sRGB PNG/QOI/TGA/JPEG/DDS image to an RDO (Rate-Distortion Optimization) UASTC LDR .KTX2 file with mipmaps:
-
-`basisu -uastc -uastc_rdo_l 1.0 -mipmap x.png`
-
-`-uastc_rdo_l X` controls the RDO ([Rate-Distortion Optimization](https://en.wikipedia.org/wiki/Rate%E2%80%93distortion_optimization)) quality setting. The lower this value, the higher the quality, but the larger the compressed file size. Good values to try are between .2-3.0. The default is 1.0.
-
-- To add automatically generated mipmaps to an ETC1S .KTX2 file:
-
-`basisu -mipmap -quality 75 x.png`
-
-There are several mipmap options to change the filter kernel, the filter colorspace for the RGB channels (linear vs. sRGB), the smallest mipmap dimension, etc. The tool also supports generating cubemap files, 2D/cubemap texture arrays, etc. To bypass the automatic mipmap generator, you can create LDR or HDR uncompressed [.DDS texture files](https://learn.microsoft.com/en-us/windows/win32/direct3ddds/dx-graphics-dds-pguide) and feed them to the compressor.
-
-- To create a slightly higher quality ETC1S .KTX2 file (one with higher quality endpoint/selector codebooks) at the default quality level (128) - note this is much slower to encode:
-
-`basisu -comp_level 2 x.png`
-
-On some rare images (ones with blue sky gradients come to mind), you may need to increase the ETC1S `-comp_level` setting, which ranges from 1 to 6. This controls the amount of overall effort the encoder uses to optimize the ETC1S codebooks and the compressed data stream. Higher -comp_level's are *significantly* slower. 
-
-- To manually set the ETC1S codebook sizes (instead of using -quality, or the older -q options), with a higher codebook generation level (this is useful with texture video):
-
-`basisu x.png -comp_level 2 -max_endpoints 16128 -max_selectors 16128`
-
-- To [tonemap](https://en.wikipedia.org/wiki/Tone_mapping) an HDR .EXR or .HDR image file to multiple LDR .PNG files at different exposures, using the Reinhard tonemap operator:
-
-`basisu -tonemap x.exr`
-
-- To compare two LDR images and print PSNR statistics:
-
-`basisu -compare a.png b.png`
-
-- To compare two HDR .EXR/.HDR images and print FP16 PSNR statistics:
-
-`basisu -compare_hdr a.exr b.exr`
-
-See the help text for a complete listing of the tool's command line options. The command line tool is just a thin wrapper on top of the encoder library.
-
-Unpacking .KTX2/.basis files to .PNG/.EXR/.KTX/.DDS files
----------------------------------------------------------
-
-You can either use the command line tool or [call the transcoder directly](https://github.com/BinomialLLC/basis_universal/wiki/How-to-Use-and-Configure-the-Transcoder) from JavaScript or C/C++ code to decompress .KTX2/.basis files to GPU texture data or uncompressed image data. To unpack a .KTX2 or .basis file to multiple .png/.exr/.ktx/.dds files:
-
-`basisu x.ktx2`
-
-Use the `-no_ktx` and `-etc1_only`/`-format_only` options to unpack to less files. 
-
-`-info` and `-validate` will just display file information and not output any files. 
-
-The written mipmapped, cubemap, or texture array .KTX/.DDS files will be in a wide variety of compressed GPU texture formats (PVRTC1 4bpp, ETC1-2, BC1-5, BC7, etc.), and to our knowledge there is unfortunately (as of 2024) still no single .KTX or .DDS viewer tool that correctly and reliably supports every GPU texture format that we support. BC1-5 and BC7 files are viewable using AMD's Compressonator, ETC1/2 using Mali's Texture Compression Tool, and PVRTC1 using Imagination Tech's PVRTexTool. [RenderDoc](https://renderdoc.org/) has a useful texture file viewer for many formats. The macOS *Finder* app supports previewing .EXR, .ASTC and .KTX files in various GPU formats, including ASTC LDR/ HDR. The Windows 11 Explorer can preview .DDS files. The [online OpenHDR Viewer](https://viewer.openhdr.org/) is useful for viewing .EXR/.HDR image files. 
-
-----
-
-Pixel Shader Deblocking Sample: CPU + GPU Deblocking Everywhere
----------------------------------------------------------------
-
-The [shader_deblocking sample](https://github.com/BinomialLLC/basis_universal/blob/master/shader_deblocking_glfw/README.md) in the repo demonstrates how to use a simple pixel shader to deblock sampled textures of any block size between 4x4-12x12, greatly reducing block artifacts. The sample shader is compatible with mipmapping and bilinear or trilinear filtering. Ultimately, shader deblocking enables the usage of larger ASTC block sizes, reducing bitrate and increasing transcoding speeds. Deblocking is a standard feature of modern image and video codecs, and there's no reason why it can't be used while sampling (or transcoding) GPU textures. Using larger ASTC block sizes can significantly reduce GPU memory bandwidth. If bandwidth is the bottleneck — as it often is — the modest ALU and texture sampling cost of deblocking can be effectively free.
-
-XUASTC LDR's transcoder supports adaptive deblocking when transcoding to other (non-ASTC) formats like BC7, and GPU shader deblocking can be used for ASTC, resulting in a complete deblocking system for ASTC.
-
-----
-
-Python Support
---------------
-
-All key encoder and all transcoder functionality is now available from Python, but this is still in the early stages of development. See the README files in the python directory for how to build the native SO's/PYD's. The Python support module supports both native and WASM modules, which is used as a fallback if native libraries can't be loaded. Python support has been tested under Ubuntu Linux and Windows 11 so far.
-
-Example:
-```
-cd python
-python3 -m tests.test_backend_loading
-========== BACKEND LOADING TEST ==========
-
-Testing native backend...
-[Encoder] Using native backend
-  [OK] Native backend loaded
-Hello from basisu_wasm_api.cpp version 200
-  Native get_version() ? 200
-  Native alloc() returned ptr = 190977024
-  Native free() OK
-  [OK] Native basic operations working.
-
-Testing WASM backend...
-[WASM Encoder] Loaded: /mnt/c/dev/xuastc4/python/basisu_py/wasm/basisu_module_st.wasm
-[Encoder] Using WASM backend
-  [OK] WASM backend loaded
-Hello from basisu_wasm_api.cpp version 200
-  WASM get_version() ? 200
-  WASM alloc() returned ptr = 26920160
-  WASM free() OK
-  [OK] WASM basic operations working.
-
-========== DONE ==========
-```
-
-----
-
-WebGL Examples
---------------
-
-The 'WebGL' directory contains several simple WebGL demos that use the transcoder and compressor compiled to [WASM](https://webassembly.org/) with [Emscripten](https://emscripten.org/). These demos are online [here](https://binomial.biz/). See more details in the readme file [here](webgl/README.md).
-
-![Screenshot of 'texture' example running in a browser.](webgl/texture_test/preview.png)
-![Screenshot of 'gltf' example running in a browser.](webgl/gltf/preview.png)
-![Screenshot of 'encode_test' example running in a browser.](webgl/ktx2_encode_test/preview.png)
-
-----
-
-Building the WASM Modules with [Emscripten](https://emscripten.org/) 
---------------------------------------------------------------------
-
-Both the transcoder and encoder may be compiled using Emscripten to WebAssembly and used on the web. A set of JavaScript wrappers to the codec, written in C++ with Emscripten extensions, is located in [`webgl/transcoding/basis_wrappers.cpp`](https://github.com/BinomialLLC/basis_universal/blob/master/webgl/transcoder/basis_wrappers.cpp). The JavaScript wrapper supports nearly all features and modes, including texture video. See the [README.md](https://github.com/BinomialLLC/basis_universal/tree/master/webgl) and CMakeLists.txt files in `webgl/transcoder` and `webgl/encoder`. 
-
-To build the WASM transcoder, after installing Emscripten:
-
-```
-cd webgl/transcoder/build
-emcmake cmake ..
-make
-```
-
-To build the WASM encoder:
-
-```
-cd webgl/encoder/build
-emcmake cmake ..
-make
-```
-
-There are several simple encoding/transcoding web demos, located in `webgl/ktx2_encode_test` and `webgl/texture_test`, that show how to use the encoder's and transcoder's JavaScript wrapper APIs. They are [live on the web here](https://binomial.biz/).
-
-----
-
-Low-level C++ Encoder/Transcoder API Examples
----------------------------------------------
-
-Some simple examples showing how to directly call the C++ encoder and transcoder library APIs are in [`example/example.cpp`](https://github.com/BinomialLLC/basis_universal/blob/master/example/example.cpp).
-
-----
-
-Installation using the vcpkg dependency manager
------------------------------------------------
-
-You can download and install Basis Universal using the [vcpkg](https://github.com/Microsoft/vcpkg/) dependency manager:
-
-    git clone https://github.com/Microsoft/vcpkg.git
-    cd vcpkg
-    ./bootstrap-vcpkg.sh
-    ./vcpkg integrate install
-    vcpkg install basisu
-
-The Basis Universal port in vcpkg is kept up to date by Microsoft team members and community contributors. If the version is out of date, please [create an issue or pull request](https://github.com/Microsoft/vcpkg) on the vcpkg repository. (9/10/2024: UASTC HDR support is not available here yet.)
+For **glTF 2.0** (`KHR_texture_basisu`) integration, see the **[Live glTF 2.0 Showcase](https://binomial.biz/gltf/)** and reusable Apache 2.0 ES modules in **[`webgl/gltf/`](webgl/gltf/README.md)** (`BasisV3KTX2Loader` & `BasisV3ImageLoader` + `.d.ts`, targeting **glTF 2.0** with **Three.js r155+**, `r163+` for `scene.environmentIntensity`, tested on **Three.js r174 / `0.174.0`**).
 
 ---
 
-Project Policies
-----------------
+## Compression Modes & Supported GPU Formats
 
-See our wiki page: [Project Policies: PRs, compiler warnings, release cadence etc.](https://github.com/BinomialLLC/basis_universal/wiki/Project-Policies:-PR's,-compiler-warnings,-release-cadence,-etc.).
+Basis Universal supports eight encoding modes, each supporting on-the-fly transcoding to other GPU formats via direct latent-to-latent conversion or analytical real-time encoders:
 
-----
+| Mode | Type | Overview | Spec / Guide |
+|---|---|---|---|
+| **ETC1S** | LDR | Supercompressed ETC1 subset (~0.3–3 bpp), global codebooks, skip-block texture video, very fast transcoding | [Spec](https://github.com/BinomialLLC/basis_universal/wiki/.basis-File-Format-and-ETC1S-Texture-Video-Specification) |
+| **UASTC LDR 4x4** | LDR | High-quality 8 bpp ASTC 4x4-like format with transcoding hints and optional RDO+Zstd | [Spec](https://github.com/BinomialLLC/basis_universal/wiki/UASTC-LDR-4x4-Texture-Specification) |
+| **UASTC HDR 4x4** | HDR | 100% standard ASTC HDR 4x4 (8 bpp), constrained for fast near-lossless BC6H transcoding | [Spec](https://github.com/BinomialLLC/basis_universal/wiki/UASTC-HDR-4x4-Texture-Specification) |
+| **ASTC HDR 6x6** | HDR | 100% standard ASTC HDR 6x6 (3.56 bpp), optional RDO, ICtCp / saliency | [Support Notes](https://github.com/BinomialLLC/basis_universal/wiki/UASTC-HDR-6x6-Support-Notes) |
+| **UASTC HDR 6x6i** | HDR | Supercompressed intermediate ASTC HDR 6x6 ("GPU Photo HDR", ~1.75–3.0 bpp), RDO, ICtCp / saliency | [Spec](https://github.com/BinomialLLC/basis_universal/wiki/UASTC-HDR-6x6-Intermediate-File-Format-(Basis-GPU-Photo-6x6)) |
+| **ASTC LDR 4x4–12x12** | LDR | 100% standard ASTC LDR across all 14 block sizes (`ASTCG` encoder), optional LZ-RDO (`-lrdo`), optional deblocking | [Usage Guide](https://github.com/BinomialLLC/basis_universal/wiki/ASTC-and-XUASTC-LDR-Usage-Guide) |
+| **XUASTC LDR 4x4–12x12** | LDR | Supercompressed ASTC LDR ("GPU Photo LDR/SDR") with Weight Grid DCT, Oklab LRDO, Zstd/arith/hybrid profiles, CPU/GPU deblocking, threaded decompression | [Spec](https://github.com/BinomialLLC/basis_universal/wiki/XUASTC-LDR) · [Guide](https://github.com/BinomialLLC/basis_universal/wiki/ASTC-and-XUASTC-LDR-Usage-Guide) |
+| **XUBC7** | LDR | Lossless (~3.5–5.6 bpp) or lossy (~0.8–3.5 bpp) supercompressed BC7 with Weight Grid DCT, DPCM, LRDO, Zstd, threaded decompression | [Spec](https://github.com/BinomialLLC/basis_universal/wiki/XUBC7-File-Format) · [Guide](https://github.com/BinomialLLC/basis_universal/wiki/XUBC7-Usage-Guide) |
 
-KTX2 Support Status
--------------------
+**Standard (Non-Basis) GPU Texture Inputs → Other GPU Formats:**
 
-Note as of March 2026 we are working with Khronos on the exact details of how we embed XUASTC LDR supercompressed texture data into the KTX2 file format. KTX2 texture files using our previous codecs (including the recently added UASTC HDR 4x4 and UASTC HDR 6x6i formats) can now be interchanged with other KTX2 tools. See our [KTX2 technical information document](https://github.com/BinomialLLC/basis_universal/wiki/KTX2-File-Format-Support-Technical-Details) for more info.
+| Container | Type | Standard Input | Transcodes To | Notes |
+|---|---|---|---|---|
+| **`.KTX2`** | LDR | **ASTC LDR** (all 14 sizes, `4x4–12x12`) | Native ASTC, **ASTC 4x4**, BC1/3/4/5/7, ETC1/2, EAC, PVRTC1, uncompressed | Optional Zstd |
+| **`.KTX2`** | LDR | **BC1–BC5, BC7** | **ASTC 4x4**, BC1/3/4/5/7, ETC1/2, EAC, PVRTC1, uncompressed | Optional Zstd |
+| **`.KTX2`** | HDR | **ASTC HDR** (all 14 sizes, `4x4–12x12`) | Native ASTC, **BC6H**, `RGB/RGBA_16F`, `RGB_9E5` | Optional Zstd |
+| **`.KTX2`** | HDR | **BC6H** (unsigned) | **ASTC HDR 4x4**, **BC6H**, `RGB/RGBA_16F`, `RGB_9E5` | Optional Zstd |
+| **`.DDS`** | LDR | **BC1–BC5, BC7**, uncompressed 1–4 ch | **ASTC 4x4**, BC1/3/4/5/7, ETC1/2, EAC, PVRTC1, uncompressed | DX9/10, mips/arrays/cubes · [Guide](https://github.com/BinomialLLC/basis_universal/wiki/DDS-Transcoder) |
+| **`.DDS`** | HDR | **BC6H** (unsigned) | **ASTC HDR 4x4**, **BC6H**, `RGB/RGBA_16F`, `RGB_9E5` | DX10, mips/arrays/cubes · [Guide](https://github.com/BinomialLLC/basis_universal/wiki/DDS-Transcoder) |
 
-Whenever possible, we keep full introspection/transcode compatibility with all of our previously written KTX2 files, even if during standardization a file format change is made. We don't expect how we embed XUASTC LDR into KTX2 in basisu v2.1/v2.5 to change.
+**Supported Transcode Target Formats:**
 
-----
+| Type | Target Format | BPP | Source Containers | Source Formats | Real-Time Encode? |
+|---|---|---|---|---|---|
+| **LDR** | **ASTC LDR 4x4** | `8.0` | `.ktx2`, `.basis`, `.dds`, Images/Raw | All LDR modes, std ASTC/BC, raw LDR | **Yes** |
+| **LDR** | **ASTC LDR 5x4–12x12** | `0.89–6.4` | `.ktx2`, `.basis` | Matching ASTC / XUASTC LDR block size | No |
+| **LDR** | **BC1 / BC3 / BC7** | `4` / `8` / `8` | `.ktx2`, `.basis`, `.dds`, Images/Raw | All LDR modes, std ASTC/BC, raw LDR | **Yes** |
+| **LDR** | **BC4 / BC5** | `4` / `8` | `.ktx2`, `.basis`, `.dds`, Images/Raw | All LDR modes, std ASTC/BC, raw LDR | **Yes** |
+| **LDR** | **BC2** | `8.0` | Images/Raw | LDR images & raw 8-bit rasters only | **Yes** |
+| **LDR** | **ETC1 / ETC2 RGB / RGBA** | `4` / `4` / `8` | `.ktx2`, `.basis`, `.dds`, Images/Raw | All LDR modes, std ASTC/BC, raw LDR | **Yes** |
+| **LDR** | **ETC2 EAC R11 / RG11** | `4` / `8` | `.ktx2`, `.basis`, `.dds`, Images/Raw | All LDR modes, std ASTC/BC, raw LDR | **Yes** |
+| **LDR** | **PVRTC1 4bpp** *(POT)* | `4.0` | `.ktx2`, `.basis`, `.dds`, Images/Raw | All LDR modes, std ASTC/BC, raw LDR | **Yes** |
+| **LDR** | **PVRTC2 / ATC / FXT1** | `4–8` | `.ktx2`, `.basis` | **ETC1S** only | No |
+| **LDR** | **RGBA8888 / RGB565 / BGR565 / RGBA4444** | `32` / `16` | `.ktx2`, `.basis`, `.dds`, Images/Raw | All LDR modes, std ASTC/BC, raw LDR | — *(uncompressed)* |
+| **HDR** | **ASTC HDR 4x4** | `8.0` | `.ktx2`, `.basis`, `.dds`, Raw HDR | UASTC/ASTC HDR 4x4, BC6H, raw HDR | **Yes** |
+| **HDR** | **ASTC HDR 6x6** | `3.56` | `.ktx2`, `.basis` | ASTC HDR 6x6, UASTC HDR 6x6i | No |
+| **HDR** | **ASTC HDR 5x4–12x12** *(other)* | `0.89–6.4` | `.ktx2` | Matching std ASTC HDR (passthrough) | No |
+| **HDR** | **BC6H** *(unsigned)* | `8.0` | `.ktx2`, `.basis`, `.dds`, Raw HDR | All HDR modes, std ASTC HDR/BC6H, raw HDR | **Yes** |
+| **HDR** | **[`RGB_9E5`](https://registry.khronos.org/OpenGL/extensions/EXT/EXT_texture_shared_exponent.txt)** | `32` | `.ktx2`, `.basis`, `.dds`, Raw HDR | All HDR modes, std ASTC HDR/BC6H, raw HDR | — *(shared-exp)* |
+| **HDR** | **`RGB_16F` / `RGBA_16F`** | `48` / `64` | `.ktx2`, `.basis`, `.dds`, Raw HDR | All HDR modes, std ASTC HDR/BC6H, raw HDR | — *(uncompressed)* |
 
-Repository Licensing with REUSE
--------------------------------
+**Containers & I/O:** `.ktx2`, `.basis`, and `.dds` (DX9 & DX10) all support mipmaps, 2D texture arrays, cubemaps, and cubemap arrays (`.ktx2` and `.basis` also support texture video, and `.basis` supports non-uniform arrays). Encoder inputs include `.png`, `.jpg`, `.webp`, `.tga`, `.qoi`, `.exr`, `.hdr`, and uncompressed `.dds` (8-bit/half/float, with optional pre-generated mipmaps); tool outputs across `basisu`/`basisu_pack`/`basisu_unpack`/`basisu_image` include `.ktx2`, `.basis`, `.dds`, `.ktx` (v1), `.astc`, `.png`, `.exr`, and `.qoi`.
 
-The repository has been updated to be compliant with the REUSE license
-checking tool (https://reuse.software/). See the [.reuse](https://github.com/BinomialLLC/basis_universal/tree/master/.reuse) subdirectory.
+---
 
-External Links
---------------
+## Real-Time LDR & HDR Block & Image Encoders (Built into the Transcoder)
 
-- [btx - KTX2 Command Line Tool](https://github.com/BinomialLLC/KTX-Software-Binomial-Fork) - Our fork of KTX-Software with bug fixes, working HDR quality/effort controls, new options, and new codec integrations. This tool can validate, extract, and compress KTX2 files compatible with our project.
-- [ARM's astcenc](https://github.com/ARM-software/astc-encoder) - Crucial official tool from ARM which can unpack ASTC format LDR/HDR .astc and .ktx files to .png or .exr for testing and verification purposes.
-- [Online .EXR and .HDR Image File Viewer](https://viewer.openhdr.org/) - OpenHDR Viewer. Has a very well implemented tone mapper, auto-exposure, and HDR histogram.
-- [RenderDoc](https://renderdoc.org/) - Reliable viewer for LDR/HDR .DDS files in BC1-7 formats. Open the .PNG/.EXR/.DDS file, then select Window->Texture Viewer. Supports mipmaps, texture arrays, cubemaps, basic exposure controls.
-- [Paint.NET](https://www.getpaint.net/) - Windows app: built-in [.DDS file loading](https://github.com/0xC0000054/pdn-ddsfiletype-plus), supports BC1-7 and [cubemaps](https://github.com/0xC0000054/pdn-ddsfiletype-plus/wiki/Cube-Maps)
-- [dds-ktx](https://github.com/septag/dds-ktx): Simple .DDS/.KTX viewer with mipmap support. (Note: Crashes on compressed textures not divisible by 4 texels on each dimension, which is a [Direct3D specific limitation](https://learn.microsoft.com/en-us/windows/win32/direct3d10/d3d10-graphics-programming-guide-resources-block-compression).)
-- [AMD Compressonator](https://gpuopen.com/compressonator/) - .DDS viewer, can view .KTX files in some formats.
-- [PVRTexTool](https://www.imgtec.com/developers/powervr-sdk-tools/pvrtextool/) - Can view .ASTC and .KTX files in some formats that AMD Compressonator won't view. (Note: .DDS viewer seems busted for BC1, doesn't support BC7 at all.)
-- [Microsoft's DirectXTex](https://github.com/microsoft/DirectXTex) - Samples contain a basic .DDS viewer. (Note: May still have issues loading .DDS files with texture dimensions that aren't divisible by 4 texels.)
-- [Windows HDR + WCG Image Viewer](https://13thsymphony.github.io/hdrimageviewer/) - A true HDR image viewer for Windows which works on HDR monitors. Also see [the github repo](https://github.com/13thsymphony/HDRImageViewer).
-- [Mali Texture Compression Tool](https://community.arm.com/support-forums/f/graphics-gaming-and-vr-forum/52390/announcement-mali-texture-compression-tool-end-of-life) - Now deprecated.
-- [Our GitHub wiki content statically mirrored as HTML](https://subquantumtech.com/basisu_wiki/Home.html), which lags behind the [live GitHub wiki](https://github.com/BinomialLLC/basis_universal/wiki)
- 
-For more useful links, papers, and tools/libraries, see the end of the [UASTC HDR 4x4 texture specification](https://github.com/BinomialLLC/basis_universal/wiki/UASTC-HDR-4x4-Texture-Specification#papersfurther-reading).
+Beyond supercompressed `.ktx2`/`.basis`/`.dds` transcoding, the lightweight **standalone transcoder** (zero encoder-library dependency) includes a complete suite of fast, deterministic, real-time GPU block and whole-image encoders for runtime content — decoded web images, avatars, procedural textures, render-target readbacks, and HDR buffers:
 
-----
+- **LDR image files & raw RGBA32 → GPU textures:** Decode **JPEG, PNG, WebP, QOI, TGA, BMP, and GIF** (built-in via [Wuffs](https://github.com/google/wuffs), plus optional `libjpeg-turbo` & LDR **JPEG XL**) or pass raw RGBA32 pixels directly to **BC1–BC5, BC7, ASTC LDR 4x4, ETC1, full-mode ETC2 RGB/RGBA, EAC R11/RG11, PVRTC1 4bpp**, or uncompressed targets — with on-the-fly mipmap generation, channel swizzle, Y-flip, and divisible-by-4 alignment. Available in C++, C API, Python, WebGL, and the `basisu_image` CLI.
+- **Raw 8-bit LDR rasters → GPU blocks:** Direct 1–4 channel encoding to **BC1–BC5, BC7** (with optional exact opaque alpha), **ASTC LDR 4x4**, **ETC1** (or dual-plane RGB+A), **ETC2 RGB/RGBA**, and **EAC R11/RG11**, plus independent safe-Rust and pure-managed C# ports for BC7 & ASTC LDR 4x4.
+- **Raw linear HDR rasters → GPU blocks:** Encode unsigned linear **Float32 / Half-float** RGB pixels directly to **ASTC HDR 4x4**, unsigned **BC6H**, `RGB_16F`/`RGBA_16F`, or `RGB_9E5` with optional mipmap generation, NaN/Inf sanitization, Y-flip, and divisible-by-4 alignment (C++ and WebGL).
+- **Fast & deterministic:** Bit-exact **SSE 4.1**, **ARM64 NEON**, and **WASM SIMD128** acceleration plus opt-in job-pool multithreading (byte-identical to single-threaded).
 
-Security Note
--------------
+See the wiki guides for high-level and low-level per-block encoder APIs: [Real-Time Raster Encoding](https://github.com/BinomialLLC/basis_universal/wiki/Real-Time-Raster-Encoding) · [Image Input (`image_transcoder` / `basisu_image`)](https://github.com/BinomialLLC/basis_universal/wiki/JPEG-PNG-and-WebP-Image-Input) · [Low Level Block Encoders and Transcoders](https://github.com/BinomialLLC/basis_universal/wiki/Low-Level-Block-Encoders-and-Transcoders).
 
-The Basis Universal codecs integrated into this repo fall under Binomial's responsibility for security reports and fixes. See the GitHub Security tab above, or the file [SECURITY.md](SECURITY.md) for reporting information.
+---
 
-----
+## What's New in v3.0
 
-E-mail: info @ binomial dot info, or contact us on [Twitter](https://twitter.com/_binomial)
+For the complete changelog, benchmarks, and migration guide, see **[Wiki: What's New in v3.0](https://github.com/BinomialLLC/basis_universal/wiki/Whats-New-in-v3.0)** and **[Release Notes](https://github.com/BinomialLLC/basis_universal/wiki/Release-Notes)**.
 
-Here's the [Sponsors](https://github.com/BinomialLLC/basis_universal/wiki/Sponsors-and-Supporters) wiki page.
+- **Perceptual LRDO & new default ASTC LDR encoder (`ASTCG`):** Unified `-lrdo` across XUASTC LDR (new perceptual Oklab LRDO delivering major bitrate reductions) and XUBC7, plus parallel-decodable XUASTC LDR horizontal block-row bands ("stripes") and `-xuastc_25_compatible` for v2.5 transcoders.
+- **Rate-distortion optimized standard ASTC encoding ([ASTC LZ RDO](https://github.com/BinomialLLC/basis_universal/wiki/ASTC-and-XUASTC-LDR-Usage-Guide#astc-lz-rdo)):** Optimizes standard ASTC LDR blocks across all 14 block sizes (`4x4–12x12`) for significantly smaller Zstd-compressed downloads and storage, with a configurable quality/size tradeoff. The resulting blocks remain 100% standard ASTC, with unchanged GPU memory requirements and no Basis Universal runtime dependency.
+- **Broad multi-ISA SIMD, multithreading & cross-platform determinism:** Bit-exact SSE 4.1, ARM64 NEON, and WASM SIMD128 (plus AVX2 on BC7, fast metrics, and `fpng2`) across encoder, transcoder, and offline/real-time mipmapping, opt-in job-pool multithreaded transcoding, and cross-OS / cross-ISA / core-count-independent bit-exact determinism (`basisu -test_determinism`). *Breaking:* `basisu_transcoder_init(bool)` / `bt_init(bool)` now require an explicit SIMD flag.
+- **Faster transcoding, real-time encoders & quality gains:** Much faster single-threaded XUASTC LDR transcoding and startup; built-in real-time LDR/HDR image & block encoders (see above); full-mode **ETC2 RGB** and real-time **ASTC HDR 4x4** encoders; and major quality upgrades across BC1, BC3–BC5, BC7, ETC1/ETC2, and EAC.
+- **Expanded standard `.ktx2` & `.dds` transcoding:** Direct transcoding of standard (non-Basis) `.ktx2` (BC1–BC5, BC7, BC6H, ASTC LDR/HDR all 14 sizes) and BC6H `.dds`, plus universal `ASTC LDR 4x4` output from every LDR mode.
+- **New command-line tools:** **`basisu_pack`** (direct `.ktx2`/`.ktx`/`.dds`/`.astc` packer), **`basisu_unpack`** (universal texture decoder/inspector), and **`basisu_image`** (direct image-to-GPU transcoder CLI).
+- **Multi-language & WASI ecosystem:** Independent bit-exact **safe-Rust** (`rust/`) and **pure-managed zero-`unsafe` C#** (`csharp/`) XUASTC LDR decoders and real-time BC7/ASTC 4x4 encoders, **Python** native + WASI wheels (`python/`), and expanded 64-bit **C API & WASI** modules (`readme_wasi.md`).
+- **WebGL & glTF 2.0:** Rebuilt **[Live WebGL Demos](https://binomial.biz/)** ([KTX2 Studio](https://binomial.biz/ktx2_studio/), [glTF 2.0 Showcase](https://binomial.biz/gltf/), [Texture Viewer](https://binomial.biz/texture_test/), [Image Input](https://binomial.biz/basisu_image/), [Texture Video](https://binomial.biz/video_test/), [Shader Deblocking](https://binomial.biz/shader_deblocking/)), reusable Apache 2.0 Three.js glTF 2.0 loader modules (`webgl/gltf/`), and Emscripten 6.0.10 SIMD/pthreads/WASM64 builds with optional [Ultra HDR](https://en.wikipedia.org/wiki/Ultra_HDR) support.
+- **Clean-room XUASTC LDR specification:** Updated [XUASTC LDR Specification](https://github.com/BinomialLLC/basis_universal/wiki/XUASTC-LDR) paired with the standalone [`BinomialLLC/xuastc_spec`](https://github.com/BinomialLLC/xuastc_spec) conformance kit and Lean 4 proofs.
+
+---
+
+## Repository Directories
+
+| Directory / File | Contents |
+|---|---|
+| `transcoder/` | Standalone C++17 transcoder library (also supports direct image/HDR input & real-time encoding). |
+| `encoder/` | C++17 encoder library, GPU texture unpacker, fast LDR metrics, and pure C API (`bu_*` / `bt_*`). |
+| `encoder_lib/` | Static encoder library Visual Studio project. |
+| `bin/` | Build output directory for native and WASI command-line tools. |
+| `rust/` | Safe-Rust workspace (`xuastc-dec`, `rt-encode`, `rt-pack`). See [`rust/README.md`](rust/README.md). |
+| `csharp/` | Pure-managed C# solution (`netstandard2.1` + `.NET 8` CLIs). See [`csharp/README.md`](csharp/README.md). |
+| `python/` | Python bindings (`basisu_py`) with native and WASI backends. See [`python/README.md`](python/README.md). |
+| `webgl/` | Emscripten JavaScript/WebAssembly encoder, transcoder, `basisu_image`, `basisu_exr`, and WebGL2 demos. See [`webgl/README.md`](webgl/README.md). |
+| `contrib/single_file_transcoder/` | Pre-amalgamated single-file `basisu_transcoder.cpp` and `combine.py`. See [`contrib/single_file_transcoder/README.md`](contrib/single_file_transcoder/README.md). |
+| `example/`, `example_capi/`, `example_transcoding/` | Minimal C++ and pure C API usage examples. |
+| `api_test/` | C/C++ API regression test suite (`basisu_api_test`). |
+| `shader_deblocking_glfw/`, `shader_deblocking_d3d11/` | OpenGL (GLFW) and Direct3D 11 GPU deblocking shader demos. See [`shader_deblocking_glfw/README.md`](shader_deblocking_glfw/README.md) and [`shader_deblocking_d3d11/README.md`](shader_deblocking_d3d11/README.md). |
+| `zstd/`, `3rdparty/`, `OpenCL/` | Vendored Zstd (`zstd.c` / `zstddeclib.c`), Wuffs image decoders, and OpenCL headers/libs. |
+| `test_files/` | Sample LDR/HDR input images used by self-tests and examples. |
+| `readme_wasi.md` | Building and running WASI CLI and pure C API library `.wasm` modules. See [`readme_wasi.md`](readme_wasi.md). |
+
+---
+
+## Building & Testing
+
+For full, single-page build instructions covering C++, C API, WebGL/Emscripten, WASI, Rust, C#, Python, and companion GPU demos, see **[`BUILDING.md`](BUILDING.md)** (and [Wiki: How to Build](https://github.com/BinomialLLC/basis_universal/wiki/How-to-Build) for deep compiler flags).
+
+Requires a **C++17** compiler (`-std=c++17` / `/std:c++17`) and **CMake 3.20+**. No external dependencies are required for the core C++ tools.
+
+### C++ Tools (CMake & Visual Studio)
+
+**CMake (Linux / macOS):**
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+```
+
+**CMake (Windows — works with Visual Studio 2022 and 2026):**
+
+```sh
+cmake -S . -B build
+cmake --build build --config Release --parallel
+```
+
+**Windows Visual Studio:** Open [`basisu.sln`](basisu.sln) (targets **VS 2026 / `v145`** — retarget if using VS 2022, or use CMake above) and build **Release** or **Debug** for `x64`, `x86`, `ARM64`, or `ARM64EC`.
+
+Binaries are written to `bin/` (Debug CMake builds append `D`, e.g. `bin/basisuD`). CMake enables SSE 4.1 / AVX2 / ARM64 NEON by default on matching targets (pass `-DBASISU_SSE=OFF` for pre-SSE4.1 Linux/macOS x86/x64). Run the C++ self-tests from `bin/` (omit `./` in Windows `cmd.exe`):
+
+```sh
+cd bin
+./basisu -test_determinism            # zero-external-file cross-OS/ISA bit-exact SHA-256 self-test
+./basisu -test_all                    # all 7 built-in suites (metrics, ETC1S/UASTC, XUASTC, HDR, codecs; multi-minute)
+./basisu -test_codecs                 # 1,170-case codec round-trip & transcode regression table
+./basisu_unpack -test                 # in-memory unpacker/reader/writer/CLI self-test
+./basisu_test -rand                   # basisu::rand PRNG determinism test (also -miniz, -huffman, -pack_random, -arith_random)
+./basisu_api_test                     # C/C++ API regression suite (add --full or --extended for deeper runs)
+```
+
+*Standalone transcoder note:* When compiling `transcoder/basisu_transcoder.cpp` directly, use `-O2 -DNDEBUG -std=c++17 -fno-strict-aliasing -ffp-contract=off` (plus `-msse4.1` on GCC/Clang x86/x64 for SSE 4.1; see [`BUILDING.md`](BUILDING.md) for ARM64/MSVC/Wuffs flags), never enable `-ffast-math` / `/fp:fast`, compile `zstd/zstddeclib.c` as C (unless building with `-DBASISD_SUPPORT_KTX2_ZSTD=0`), and call `basist::basisu_transcoder_init(true)` at startup.
+
+### Custom XUASTC mip packing
+
+The C++ encoder calls `basis_compressor_params::m_xuastc_pack` once per 2D slice at each mip level after fitting the blocks. A packer calls `write_mip` once to emit a native slice and can wrap it in an application-specific payload beginning with `basist::astc_ldr_t::XUASTC_LDR_CUSTOM_SYNTAX`. Register the matching reader with `basist::astc_ldr_t::set_xuastc_custom_unpacker` before decoding. See [the round-trip example](example/example.cpp).
+
+To store the streams verbatim for compression by an asset archive, enable `-DBASISU_XUASTC_PACK_NONE=ON` on both sides (default OFF) and select the reference packer.
+
+```cpp
+basisu::basis_compressor_params params;
+params.set_format_mode_and_quality_effort(basist::basis_tex_format::cXUASTC_LDR_4x4, 100, 1);
+params.m_xuastc_pack = basisu::astc_ldr::pack_uncompressed_mip;
+```
+
+Profile ID `cCustom = 3` fits the existing two-bit encoder option. The custom slice starts with byte `7`. Bytes `3`–`5` keep their striped meanings. Stock readers cannot decode custom slices. The reference layout uses one unstriped stream table, including for small mips.
+
+`-DBASISU_XUASTC_PACK_ARITHMETIC=OFF` omits arithmetic and hybrid coding (default ON). Full Zstd then uses Zstd even on small mips. The encoder still requires Zstd. A standalone transcoder can omit both entropy coders with `BASISD_SUPPORT_XUASTC_ARITH=0`, `BASISD_SUPPORT_KTX2_ZSTD=0` and `BASISD_SUPPORT_XUASTC_PACK_NONE=1`. Set `BASISD_SUPPORT_UASTC=0` to also omit UASTC LDR and HDR decoding.
+
+### Rust (`rust/`, Rust 1.87+)
+
+```sh
+cd rust
+cargo build --release --locked   # or ./build.sh (Linux/macOS) / build.bat (Windows) to also copy CLIs into ../bin
+cargo test --locked
+```
+
+### C# (`csharp/`, .NET SDK 8+)
+
+```sh
+cd csharp
+dotnet build BasisUniversal.sln -c Release
+dotnet test BasisUniversal.sln -c Release
+```
+
+### WebGL, WASI, Python & Single-File Transcoder
+
+- **WebGL / Emscripten** (prebuilt `.wasm`/`.js` already in `webgl/*/build/` for local demos; rebuilding tested with Emscripten 6.0.10 on Linux/macOS/WSL 2): `cd webgl && ./build.sh && ./test_node.sh` (or `./test_node.sh --st-only` for a fast 4-module check; see [`BUILDING.md`](BUILDING.md#3-webgl--emscripten-wasm--local-demos) and [`webgl/README.md`](webgl/README.md)).
+- **WASM / WASI** (WASI SDK 29.0 / 33.0): see [`BUILDING.md`](BUILDING.md#4-wasm-wasi) and [`readme_wasi.md`](readme_wasi.md).
+- **Python** (Python 3.11+): build from source or build/install a local wheel with `python/build_wheel.py` (not yet published on PyPI) — see [`BUILDING.md`](BUILDING.md#5-rust-c-python--companion-demos) and [`python/README.md`](python/README.md).
+- **Single-file transcoder**: see [`contrib/single_file_transcoder/README.md`](contrib/single_file_transcoder/README.md).
+
+---
+
+## Command-Line Tools & Quick Start
+
+Run C++ tools from `bin/` (use `./basisu -help <topic>` or `./basisu -help_all`, or see the full [Command-Line Options & Recipes Wiki](https://github.com/BinomialLLC/basis_universal/wiki/basisu.exe-Command-Line-Tool-Options) for `-lrdo`, `-linear`/normal maps, HDR caveats, `-tonemap`, `-compare`, and unpack filters):
+
+### C++ Tools (`bin/`)
+
+```sh
+# Compress to XUASTC LDR 6x6 (.ktx2, with or without LRDO), plain ASTC LDR 6x6 (with optional LZ-RDO), XUBC7, UASTC, ETC1S, or HDR
+./basisu -xuastc_ldr_6x6 -quality 75 -effort 4 ../test_files/kodim01.png
+./basisu -xuastc_ldr_6x6 -quality 75 -lrdo 40 -effort 4 ../test_files/kodim01.png -output_file kodim01_xuastc6x6_lrdo.ktx2   # XUASTC LDR with perceptual LRDO (new for v3.0)
+./basisu -astc_ldr_6x6 -lrdo 40 -effort 4 ../test_files/kodim01.png -output_file kodim01_astc6x6.ktx2
+./basisu -xubc7 -quality 75 -lrdo 40 -effort 4 ../test_files/kodim01.png -output_file kodim01_xubc7.ktx2
+./basisu -uastc -quality 75 -effort 4 -mipmap ../test_files/kodim01.png -output_file kodim01_uastc.ktx2
+./basisu -quality 75 ../test_files/kodim01.png -output_file kodim01_etc1s.ktx2   # ETC1S (default LDR mode)
+./basisu -effort 4 ../test_files/Desk.exr            # UASTC HDR 4x4 (default for HDR)
+./basisu -hdr_6x6 -effort 4 ../test_files/Desk.exr -output_file Desk_hdr6x6.ktx2
+./basisu -hdr_6x6i -quality 95 -effort 4 ../test_files/Desk.exr -output_file Desk_hdr6x6i.ktx2
+
+# Inspect, validate, or unpack .ktx2 / .basis files
+./basisu -info kodim01.ktx2
+./basisu -validate kodim01.ktx2
+./basisu kodim01.ktx2
+
+# Direct GPU texture packing, universal unpacking, and direct image-to-GPU transcoding
+./basisu_pack -format BC7 -mipmap ../test_files/kodim01.png -output_file kodim01_bc7.dds
+./basisu_unpack kodim01_bc7.dds
+./basisu_image -format BC7 -mipmap ../test_files/kodim01.png -output_file kodim01_bc7.ktx2
+```
+
+### Rust CLIs (`bin/` after `./build.sh` / `build.bat`, or `rust/target/release/`)
+
+```sh
+# Run from bin/ (omit ./ in Windows cmd.exe; or from rust/ invoke ./target/release/xuastc-dec & ./target/release/rt-pack)
+# Inspect, validate, and unpack an XUASTC LDR .ktx2 file to .astc, .png, and BC7 .dds
+./xuastc-dec info ../test_files/lake_xuastc_zstd.ktx2
+./xuastc-dec validate ../test_files/lake_xuastc_zstd.ktx2
+./xuastc-dec unpack ../test_files/lake_xuastc_zstd.ktx2 --out-dir out
+
+# Real-time encode a raster image to BC7 (.dds/.ktx2) or ASTC LDR 4x4 (.astc/.ktx2)
+./rt-pack -format BC7 ../test_files/kodim01.png -output_file kodim01.dds
+./rt-pack -format ASTC_4x4 -astc_rt ../test_files/kodim01.png -output_file kodim01.astc
+```
+
+### C# CLIs (`csharp/cli/*/bin/Release/net8.0/`)
+
+```sh
+# Run from csharp/ after `dotnet build BasisUniversal.sln -c Release` (creates native xuastc-dec / rt-pack executables)
+# Inspect, validate, and unpack an XUASTC LDR .ktx2 file
+./cli/XuastcDecCli/bin/Release/net8.0/xuastc-dec info ../test_files/lake_xuastc_zstd.ktx2
+./cli/XuastcDecCli/bin/Release/net8.0/xuastc-dec validate ../test_files/lake_xuastc_zstd.ktx2
+./cli/XuastcDecCli/bin/Release/net8.0/xuastc-dec unpack ../test_files/lake_xuastc_zstd.ktx2 --out-dir out
+
+# Real-time encode a raster image to BC7 or ASTC LDR 4x4
+./cli/RtPackCli/bin/Release/net8.0/rt-pack -format BC7 ../test_files/kodim01.png -output_file kodim01.dds
+./cli/RtPackCli/bin/Release/net8.0/rt-pack -format ASTC_4x4 -astc_rt ../test_files/kodim01.png -output_file kodim01.astc
+```
+
+---
+
+## Tested Platforms & Compilers
+
+- **Windows 11 (x86 / x64)** — Visual Studio 2026 18.12–18.13 (MSVC 19.44 / 19.52 or ClangCL 22.1.3) and Visual Studio 2022 17.14 (MSVC 19.44 or ClangCL 19.1.5)
+- **Windows 11 (ARM64 / ARM64EC)** — Visual Studio 2026 18.13 (MSVC 19.44 / 19.52 or ClangCL 22.1.3, Snapdragon X Elite)
+- **Ubuntu Linux (x86_64)** — 24.04.5 LTS (`noble`, incl. WSL2: GCC 13.3.0, Clang 18.1.3–20.1.2), 26.04.1 LTS (`resolute`, incl. WSL2: GCC 15.2.0, Clang 21.1.8), and 26.10 (`stonking`: GCC 15.3.0, Clang 22.1.8)
+- **macOS 27.2.1 (arm64, Apple Silicon)** — Apple Clang 21.0.0, Homebrew GCC 16.2.0, Homebrew Clang 23.1.5
+- **Debian Linux 12 (`bookworm`, arm64, Raspberry Pi 5)** — GCC 12.2.0, Clang 14.0.6
+- **Ubuntu Linux 24.04.5 LTS (RISC-V `riscv64`, Orange Pi RV2)** — GCC 13.3.0, Clang 18.1.3
+- **FreeBSD 15.1 / GhostBSD 26.3 (`amd64`)** — Clang 19.1.7
+- **Android (Termux, arm64)** — Clang 21.1.8
+- **Arch Linux ARM ([Pinebook Pro](https://pine64.org/devices/pinebook_pro/))** — GCC 12.1
+- **Toolchains & runtimes** — CMake 3.20+ (tested 3.25–4.5), Emscripten 6.0.10 (WebGL modules built/measured on 6.0.10; previously 4.0.19), Node.js 24.19.0 (full WASM64 suite; 22.22.1 for `--st-only`), WASI SDK 29.0 / 33.0, Wasmtime 39.0.0, Rust 1.87–1.100, .NET SDK 8 / 9, Python 3.11–3.15
+
+---
+
+## Documentation, License, Security & Contact
+
+- **Docs & Wiki:** [`BUILDING.md`](BUILDING.md) · [Basis Universal Wiki](https://github.com/BinomialLLC/basis_universal/wiki) · [How to Build](https://github.com/BinomialLLC/basis_universal/wiki/How-to-Build) · [How to Use the Transcoder](https://github.com/BinomialLLC/basis_universal/wiki/How-to-Use-and-Configure-the-Transcoder) · [What's New in v3.0](https://github.com/BinomialLLC/basis_universal/wiki/Whats-New-in-v3.0) · [Release Notes](https://github.com/BinomialLLC/basis_universal/wiki/Release-Notes) · [KTX2 Technical Details](https://github.com/BinomialLLC/basis_universal/wiki/KTX2-File-Format-Support-Technical-Details) · [Texture Viewing Tools](https://github.com/BinomialLLC/basis_universal/wiki/Texture-Viewing-Tools)
+- **Contributing & AI Agents:** Both human and AI-assisted contributions are welcome — see [`CONTRIBUTING.md`](CONTRIBUTING.md), [`AGENTS.md`](AGENTS.md) ([`CLAUDE.md`](CLAUDE.md)), and [`llms.txt`](llms.txt).
+- **License & Legal:** Copyright © 2016–2026 Binomial LLC. Licensed under the [Apache License 2.0](LICENSE) — see [`NOTICE`](NOTICE) (modified redistributed files must carry prominent change notices per Apache 2.0 §4(b)). Basis Universal™ is a trademark of Binomial LLC; KTX™ is a trademark of [The Khronos Group Inc.](https://www.khronos.org/ktx/) The repository is [REUSE](https://reuse.software/)-compliant — see [`.reuse/dep5`](.reuse/dep5), [`LICENSES/`](LICENSES/), and [Legal / IP / Third-Party Licenses](https://github.com/BinomialLLC/basis_universal/wiki/Legal-IP-License-Information) (the standalone transcoder has no required third-party dependencies beyond optional Zstd).
+- **Security:** Binomial LLC handles security reports and fixes for the Basis Universal codecs in this repository — see the GitHub Security tab or [`SECURITY.md`](SECURITY.md).
+- **Contact & Sponsors:** E-mail `info @ binomial dot info` · Twitter/X [`@_binomial`](https://twitter.com/_binomial) · [Sponsors and Supporters](https://github.com/BinomialLLC/basis_universal/wiki/Sponsors-and-Supporters)

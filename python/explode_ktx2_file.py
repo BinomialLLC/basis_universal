@@ -6,6 +6,11 @@ FULL LDR/HDR KTX2 EXPLODER + FULL API INTROSPECTION + ASTC + BC7/BC6H OUTPUT
 Usage:
     python3 explode_ktx2_file.py input.ktx2
     python3 explode_ktx2_file.py input.ktx2 --info-only
+    python3 explode_ktx2_file.py input.ktx2 --exact-opaque-alpha
+
+--exact-opaque-alpha: the BC7 .dds outputs use TranscodeDecodeFlags.BC7_EXACT_OPAQUE_ALPHA (opaque blocks decode alpha
+255 exactly; UASTC/XUASTC/ASTC LDR and re-encoded BC1-5 sources; automatically disables XUASTC LDR fast direct BC7 paths;
+XUBC7 sets it at encode time).
 """
 
 # Python Dependencies (beyond basisu_py):
@@ -28,6 +33,7 @@ Usage:
 
 import sys
 import os
+import shutil
 import numpy as np
 import subprocess
 import tempfile
@@ -35,7 +41,7 @@ import imageio.v3 as iio
 from PIL import Image
 
 from basisu_py import Transcoder
-from basisu_py.constants import TranscoderTextureFormat as TF
+from basisu_py.constants import TranscoderTextureFormat as TF, TranscodeDecodeFlags
 
 # Writers located in same directory as this script
 from astc_writer import write_astc_file
@@ -75,8 +81,9 @@ def save_exr(path, rgba32f):
         if os.path.exists(fallback_path):
             os.remove(fallback_path)
 
-        # os.replace() always overwrites
-        os.replace(temp_path, fallback_path)
+        # shutil.move(): the temp file is in the system temp folder, which can be on another drive (os.replace() fails across drives:
+        # WinError 17); the old fallback file was removed above.
+        shutil.move(temp_path, fallback_path)
 
         print("  [Fallback] Wrote TIFF instead:", fallback_path)
 
@@ -116,6 +123,11 @@ def dump_all_top_level(t, h):
 
     fmt = t.get_basis_tex_format(h)
     print("\nBasisTexFormat           :", fmt)
+    print("Format name              :", t.get_ktx2_info(h).format_name)
+    if hasattr(t, "is_bc"):
+        # Standard BC1-5/BC7/BC6H KTX2 files (not a Basis supercompressed format): the header's vkFormat says which.
+        print("is_bc                    :", t.is_bc(h))
+        print("vkFormat                 :", t.get_vk_format(h))
 
     print("\nKTX2 Format Flags:")
     print("  is_etc1s               :", t.is_etc1s(h))
@@ -198,6 +210,8 @@ def dump_per_level_info(t, h):
 # ASTC Selection
 # ============================================================================
 def choose_astc_format(t, h):
+    # The file's own ASTC target (standard ASTC HDR 5x4-12x12 KTX2 files: their own block size's TF_ASTC_HDR_WxH_RGBA, a copy of the blocks);
+    # the .astc header's block dims come from that target.
     fmt = t.get_basis_tex_format(h)
     tfmt = t.basis_get_transcoder_texture_format_from_basis_tex_format(fmt)
     bw = t.basis_get_block_width(tfmt)
@@ -224,7 +238,7 @@ def choose_bc_format(t, h):
 # ============================================================================
 # Full explode transcoding (using handle API + per-level dims)
 # ============================================================================
-def explode_transcode(t, h):
+def explode_transcode(t, h, bc_decode_flags=0):
     levels = t.get_levels(h)
     faces  = t.get_faces(h)
     layers = t.get_layers(h)
@@ -257,11 +271,11 @@ def explode_transcode(t, h):
                 write_astc_file(astc_name, astc_blocks, astc_bw, astc_bh, ow, oh)
                 print("  ASTC saved:", astc_name)
 
-                # BC6H / BC7
+                # BC6H / BC7 (bc_decode_flags: --exact-opaque-alpha, BC7 only)
                 bc_blocks = t.transcode_tfmt_handle(
                     h, bc_tfmt,
                     level=level, layer=layer, face=face,
-                    decode_flags=0, channel0=-1, channel1=-1
+                    decode_flags=0 if t.is_hdr(h) else bc_decode_flags, channel0=-1, channel1=-1
                 )
                 if t.is_hdr(h):
                     dds_name = f"bc6h_L{level}_Y{layer}_F{face}.dds"
@@ -325,7 +339,7 @@ def dump_transcoder_texture_format_helpers(t):
         TF.TF_RGBA4444, TF.TF_RGB_HALF, TF.TF_RGBA_HALF, TF.TF_RGB_9E5,
 
         # basic compressed
-        TF.TF_ETC1_RGB, TF.TF_ETC2_RGBA,
+        TF.TF_ETC1_RGB, TF.TF_ETC2_RGBA, TF.TF_ETC2_RGB,
         TF.TF_BC1_RGB, TF.TF_BC3_RGBA,
         TF.TF_BC4_R, TF.TF_BC5_RG,
         TF.TF_BC7_RGBA, TF.TF_BC6H,
@@ -337,7 +351,13 @@ def dump_transcoder_texture_format_helpers(t):
 
         # HDR ASTC
         TF.TF_ASTC_HDR_4X4_RGBA,
-        TF.TF_ASTC_HDR_6X6_RGBA,
+        TF.TF_ASTC_HDR_5X4_RGBA, TF.TF_ASTC_HDR_5X5_RGBA,
+        TF.TF_ASTC_HDR_6X5_RGBA, TF.TF_ASTC_HDR_6X6_RGBA,
+        TF.TF_ASTC_HDR_8X5_RGBA, TF.TF_ASTC_HDR_8X6_RGBA,
+        TF.TF_ASTC_HDR_10X5_RGBA, TF.TF_ASTC_HDR_10X6_RGBA,
+        TF.TF_ASTC_HDR_8X8_RGBA, TF.TF_ASTC_HDR_10X8_RGBA,
+        TF.TF_ASTC_HDR_10X10_RGBA, TF.TF_ASTC_HDR_12X10_RGBA,
+        TF.TF_ASTC_HDR_12X12_RGBA,
 
         # LDR ASTC
         TF.TF_ASTC_LDR_4X4_RGBA,
@@ -364,12 +384,13 @@ def dump_transcoder_texture_format_helpers(t):
 
 def main():
     if len(sys.argv) < 2:
-        print("Usage: python explode_ktx2_file.py input.ktx2 [--info-only] [--print-tf]")
+        print("Usage: python explode_ktx2_file.py input.ktx2 [--info-only] [--print-tf] [--exact-opaque-alpha]")
         return 1
 
     args = sys.argv[1:]
     info_only = "--info-only" in args
     print_tf   = "--print-tf" in args or "--transcoder-formats" in args
+    exact_opaque_alpha = "--exact-opaque-alpha" in args
 
     # Determine input filename
     input_file = None
@@ -403,7 +424,7 @@ def main():
         return 0
 
     # Full output
-    explode_transcode(t, h)
+    explode_transcode(t, h, TranscodeDecodeFlags.BC7_EXACT_OPAQUE_ALPHA if exact_opaque_alpha else 0)
     explode_decode_images(t, h)
 
     t.close(h)

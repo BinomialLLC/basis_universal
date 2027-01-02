@@ -24,6 +24,15 @@
 
 #define BASISU_USE_GOOGLE_ASTC_DECODER (1)
 
+// The ASTC decoder unpack_block() / unpack_block_hdr() / get_astc_block_kind() actually use: Google's when it's selected and compiled in.
+// With BASISU_DISABLE_ANDROID_ASTC_DECOMP=1, basisu_astc::astc::* are astc_helpers' own wrappers (transcoder/basisu_astc_helpers.h), so the
+// astc_helpers lane is used directly (it applies basisu's LDR-profile HDR block rule, which those wrappers don't).
+#if BASISU_USE_GOOGLE_ASTC_DECODER && !(defined(BASISU_DISABLE_ANDROID_ASTC_DECOMP) && BASISU_DISABLE_ANDROID_ASTC_DECOMP)
+#define BASISU_ASTC_UNPACK_GOOGLE (1)
+#else
+#define BASISU_ASTC_UNPACK_GOOGLE (0)
+#endif
+
 namespace basisu
 {
 	const char* get_dds_format_string(basist::dds_format fmt)
@@ -52,6 +61,7 @@ namespace basisu
 		case basist::dds_format::cA8:		return "A8 (8bpp)";
 		case basist::dds_format::cL8:		return "L8 (8bpp luminance)";
 		case basist::dds_format::cA8L8:		return "A8L8 (16bpp luminance+alpha)";
+		case basist::dds_format::cBC6H:		return "BC6H (BC6H_UF16)";
 		case basist::dds_format::cInvalid:
 		default:							return "Invalid";
 		}
@@ -68,6 +78,7 @@ namespace basisu
 		case texture_format::cETC2_RGBA: return "ETC2_RGBA";
 		case texture_format::cETC2_ALPHA: return "ETC2_ALPHA";
 		case texture_format::cBC1: return "BC1";
+		case texture_format::cBC2: return "BC2";
 		case texture_format::cBC3: return "BC3";
 		case texture_format::cBC4: return "BC4";
 		case texture_format::cBC5: return "BC5";
@@ -110,6 +121,18 @@ namespace basisu
 		case texture_format::cASTC_LDR_10x10: return "ASTC_LDR_10x10";
 		case texture_format::cASTC_LDR_12x10: return "ASTC_LDR_12x10";
 		case texture_format::cASTC_LDR_12x12: return "ASTC_LDR_12x12";
+		case texture_format::cASTC_HDR_5x4: return "ASTC_HDR_5x4";
+		case texture_format::cASTC_HDR_5x5: return "ASTC_HDR_5x5";
+		case texture_format::cASTC_HDR_6x5: return "ASTC_HDR_6x5";
+		case texture_format::cASTC_HDR_8x5: return "ASTC_HDR_8x5";
+		case texture_format::cASTC_HDR_8x6: return "ASTC_HDR_8x6";
+		case texture_format::cASTC_HDR_10x5: return "ASTC_HDR_10x5";
+		case texture_format::cASTC_HDR_10x6: return "ASTC_HDR_10x6";
+		case texture_format::cASTC_HDR_8x8: return "ASTC_HDR_8x8";
+		case texture_format::cASTC_HDR_10x8: return "ASTC_HDR_10x8";
+		case texture_format::cASTC_HDR_10x10: return "ASTC_HDR_10x10";
+		case texture_format::cASTC_HDR_12x10: return "ASTC_HDR_12x10";
+		case texture_format::cASTC_HDR_12x12: return "ASTC_HDR_12x12";
 		default: break;
 		}
 		return "?";
@@ -360,6 +383,10 @@ namespace basisu
 			c[2].r = (c[0].r * 3 + c[3].r * 5) >> 3;
 			c[2].g = (c[0].g * 3 + c[3].g * 5) >> 3;
 			c[2].b = (c[0].b * 3 + c[3].b * 5) >> 3;
+
+			// ATC RGB is opaque: the interpolated colors must be too (c[] isn't initialized, so without this their alpha was whatever was on the stack).
+			c[1].a = 255;
+			c[2].a = 255;
 		}
 
 		for (uint32_t i = 0; i < 16; i++)
@@ -372,252 +399,6 @@ namespace basisu
 		}
 	}
 
-	static inline int bc6h_sign_extend(int val, int bits)
-	{
-		assert((bits >= 1) && (bits < 32));
-		assert((val >= 0) && (val < (1 << bits)));
-		return (val << (32 - bits)) >> (32 - bits);
-	}
-
-	static inline int bc6h_apply_delta(int base, int delta, int num_bits, int is_signed)
-	{
-		int bitmask = ((1 << num_bits) - 1);
-		int v = (base + delta) & bitmask;
-		return is_signed ? bc6h_sign_extend(v, num_bits) : v;
-	}
-
-	static int bc6h_dequantize(int val, int bits, int is_signed)
-	{
-		int result;
-		if (is_signed)
-		{
-			if (bits >= 16)
-				result = val;
-			else
-			{
-				int s_flag = 0;
-				if (val < 0)
-				{
-					s_flag = 1;
-					val = -val;
-				}
-
-				if (val == 0)
-					result = 0;
-				else if (val >= ((1 << (bits - 1)) - 1))
-					result = 0x7FFF;
-				else
-					result = ((val << 15) + 0x4000) >> (bits - 1);
-
-				if (s_flag)
-					result = -result;
-			}
-		}
-		else
-		{
-			if (bits >= 15)
-				result = val;
-			else if (!val)
-				result = 0;
-			else if (val == ((1 << bits) - 1))
-				result = 0xFFFF;
-			else
-				result = ((val << 16) + 0x8000) >> bits;
-		}
-		return result;
-	}
-
-	static inline int bc6h_interpolate(int a, int b, const uint8_t* pWeights, int index)
-	{
-		return (a * (64 - (int)pWeights[index]) + b * (int)pWeights[index] + 32) >> 6;
-	}
-
-	static inline basist::half_float bc6h_convert_to_half(int val, int is_signed)
-	{
-		if (!is_signed)
-		{
-			// scale by 31/64
-			return (basist::half_float)((val * 31) >> 6);
-		}
-
-		// scale by 31/32
-		val = (val < 0) ? -(((-val) * 31) >> 5) : (val * 31) >> 5;
-
-		int s = 0;
-		if (val < 0)
-		{
-			s = 0x8000;
-			val = -val;
-		}
-
-		return (basist::half_float)(s | val);
-	}
-
-	static inline uint32_t bc6h_get_bits(uint32_t num_bits, uint64_t& l, uint64_t& h, uint32_t& total_bits)
-	{
-		assert((num_bits) && (num_bits <= 63));
-
-		uint32_t v = (uint32_t)(l & ((1U << num_bits) - 1U));
-
-		l >>= num_bits;
-		l |= (h << (64U - num_bits));
-		h >>= num_bits;
-
-		total_bits += num_bits;
-		assert(total_bits <= 128);
-
-		return v;
-	}
-
-	static inline uint32_t bc6h_reverse_bits(uint32_t v, uint32_t num_bits)
-	{
-		uint32_t res = 0;
-		for (uint32_t i = 0; i < num_bits; i++)
-		{
-			uint32_t bit = (v & (1u << i)) != 0u;
-			res |= (bit << (num_bits - 1u - i));
-		}
-		return res;
-	}
-
-	static inline uint64_t bc6h_read_le_qword(const void* p)
-	{
-		const uint8_t* pSrc = static_cast<const uint8_t*>(p);
-		return ((uint64_t)read_le_dword(pSrc)) | (((uint64_t)read_le_dword(pSrc + sizeof(uint32_t))) << 32U);
-	}
-
-	bool unpack_bc6h(const void* pSrc_block, void* pDst_block, bool is_signed, uint32_t dest_pitch_in_halfs)
-	{
-		assert(dest_pitch_in_halfs >= 4 * 3);
-
-		const uint32_t MAX_SUBSETS = 2, MAX_COMPS = 3;
-
-		const uint8_t* pSrc = static_cast<const uint8_t*>(pSrc_block);
-		basist::half_float* pDst = static_cast<basist::half_float*>(pDst_block);
-
-		uint64_t blo = bc6h_read_le_qword(pSrc), bhi = bc6h_read_le_qword(pSrc + sizeof(uint64_t));
-
-		// Unpack mode
-		const int mode = basist::g_bc6h_mode_lookup[blo & 31];
-		if (mode < 0)
-		{
-			for (int y = 0; y < 4; y++)
-			{
-				memset(pDst, 0, sizeof(basist::half_float) * 4);
-				pDst += dest_pitch_in_halfs;
-			}
-			return false;
-		}
-
-		// Skip mode bits
-		uint32_t total_bits_read = 0;
-		bc6h_get_bits((mode < 2) ? 2 : 5, blo, bhi, total_bits_read);
-
-		assert(mode < (int)basist::NUM_BC6H_MODES);
-
-		const uint32_t num_subsets = (mode >= 10) ? 1 : 2;
-		const bool is_mode_9_or_10 = (mode == 9) || (mode == 10);
-
-		// Unpack endpoint components
-		int comps[MAX_SUBSETS][MAX_COMPS][2] = { { { 0 } } };		// [subset][comp][l/h]
-		int part_index = 0;
-
-		uint32_t layout_index = 0;
-		while (layout_index < basist::MAX_BC6H_LAYOUT_INDEX)
-		{
-			const basist::bc6h_bit_layout& layout = basist::g_bc6h_bit_layouts[mode][layout_index];
-
-			if (layout.m_comp < 0)
-				break;
-
-			const int subset = layout.m_index >> 1, lh_index = layout.m_index & 1;
-			assert((layout.m_comp == 3) || ((subset >= 0) && (subset < (int)MAX_SUBSETS)));
-
-			const int last_bit = layout.m_last_bit, first_bit = layout.m_first_bit;
-			assert(last_bit >= 0);
-
-			int& res = (layout.m_comp == 3) ? part_index : comps[subset][layout.m_comp][lh_index];
-
-			if (first_bit < 0)
-			{
-				res |= (bc6h_get_bits(1, blo, bhi, total_bits_read) << last_bit);
-			}
-			else
-			{
-				const int total_bits = iabs(last_bit - first_bit) + 1;
-				const int bit_shift = basisu::minimum(first_bit, last_bit);
-
-				int b = bc6h_get_bits(total_bits, blo, bhi, total_bits_read);
-
-				if (last_bit < first_bit)
-					b = bc6h_reverse_bits(b, total_bits);
-
-				res |= (b << bit_shift);
-			}
-
-			layout_index++;
-		}
-		assert(layout_index != basist::MAX_BC6H_LAYOUT_INDEX);
-
-		// Sign extend/dequantize endpoints
-		const int num_sig_bits = basist::g_bc6h_mode_sig_bits[mode][0];
-		if (is_signed)
-		{
-			for (uint32_t comp = 0; comp < 3; comp++)
-				comps[0][comp][0] = bc6h_sign_extend(comps[0][comp][0], num_sig_bits);
-		}
-
-		if (is_signed || !is_mode_9_or_10)
-		{
-			for (uint32_t subset = 0; subset < num_subsets; subset++)
-				for (uint32_t comp = 0; comp < 3; comp++)
-					for (uint32_t lh = (subset ? 0 : 1); lh < 2; lh++)
-						comps[subset][comp][lh] = bc6h_sign_extend(comps[subset][comp][lh], basist::g_bc6h_mode_sig_bits[mode][1 + comp]);
-		}
-
-		if (!is_mode_9_or_10)
-		{
-			for (uint32_t subset = 0; subset < num_subsets; subset++)
-				for (uint32_t comp = 0; comp < 3; comp++)
-					for (uint32_t lh = (subset ? 0 : 1); lh < 2; lh++)
-						comps[subset][comp][lh] = bc6h_apply_delta(comps[0][comp][0], comps[subset][comp][lh], num_sig_bits, is_signed);
-		}
-
-		for (uint32_t subset = 0; subset < num_subsets; subset++)
-			for (uint32_t comp = 0; comp < 3; comp++)
-				for (uint32_t lh = 0; lh < 2; lh++)
-					comps[subset][comp][lh] = bc6h_dequantize(comps[subset][comp][lh], num_sig_bits, is_signed);
-
-		// Now unpack weights and output texels
-		const int weight_bits = (mode >= 10) ? 4 : 3;
-		const uint8_t* pWeights = (mode >= 10) ? basist::g_bc6h_weight4 : basist::g_bc6h_weight3;
-
-		dest_pitch_in_halfs -= 4 * 3;
-
-		for (uint32_t y = 0; y < 4; y++)
-		{
-			for (uint32_t x = 0; x < 4; x++)
-			{
-				int subset = (num_subsets == 1) ? ((x | y) ? 0 : 0x80) : basist::g_bc6h_2subset_patterns[part_index][y][x];
-				const int num_bits = weight_bits + ((subset & 0x80) ? -1 : 0);
-
-				subset &= 1;
-
-				const int weight_index = bc6h_get_bits(num_bits, blo, bhi, total_bits_read);
-
-				pDst[0] = bc6h_convert_to_half(bc6h_interpolate(comps[subset][0][0], comps[subset][0][1], pWeights, weight_index), is_signed);
-				pDst[1] = bc6h_convert_to_half(bc6h_interpolate(comps[subset][1][0], comps[subset][1][1], pWeights, weight_index), is_signed);
-				pDst[2] = bc6h_convert_to_half(bc6h_interpolate(comps[subset][2][0], comps[subset][2][1], pWeights, weight_index), is_signed);
-
-				pDst += 3;
-			}
-
-			pDst += dest_pitch_in_halfs;
-		}
-
-		assert(total_bits_read == 128);
-		return true;
-	}
 	//------------------------------------------------------------------------------------------------
 	// FXT1 (for fun, and because some modern Intel parts support it, and because a subset is like BC1)
 
@@ -972,6 +753,217 @@ namespace basisu
 	}
 
 	//------------------------------------------------------------------------------------------------
+	// ETC2 RGB (COMPRESSED_RGB8_ETC2), and the color half of COMPRESSED_RGBA8_ETC2_EAC.
+	// Written from the Khronos Data Format Specification 1.3, section 22.1 "Format RGB ETC2" (Table 128 bit layouts,
+	// Table 131 distances), cross-checked against the OpenGL ES 3.0 specification, Appendix C.1.1 (Table C.3).
+	//
+	// The 64-bit block is the big-endian integer of bytes q0..q7 (q0 = bits 63..56). Bit 33 is the 'D' (diff) bit. With D=1, the
+	// three 5-bit+3-bit channel pairs (R+Rd, G+Gd, B+Bd) are summed: R overflowing [0,31] selects T mode, else G overflowing selects
+	// H mode, else B overflowing selects planar mode, else it's a regular ETC1 differential block. D=0 is the ETC1 individual mode.
+	// ETC1 blocks (individual, or differential without overflow) are decoded by unpack_etc1(), which is exact for them.
+
+	// DFD Table 131 / GL ES 3.0 Table C.8: distance table for the T and H modes.
+	static const uint8_t g_etc2_th_distances[8] = { 3, 6, 11, 16, 23, 32, 41, 64 };
+
+	static inline uint32_t etc2_get_bits(uint64_t v, uint32_t ofs, uint32_t num)
+	{
+		assert((num >= 1) && (num <= 8) && ((ofs + num) <= 64));
+		return (uint32_t)(v >> ofs) & ((1U << num) - 1U);
+	}
+
+	static inline uint32_t etc2_extend4(uint32_t v) { assert(v < 16); return (v << 4) | v; }
+	static inline uint32_t etc2_extend6(uint32_t v) { assert(v < 64); return (v << 2) | (v >> 4); }
+	static inline uint32_t etc2_extend7(uint32_t v) { assert(v < 128); return (v << 1) | (v >> 6); }
+
+	// Writes the 16 pixels of a T or H block from its 4 paint colors, using the per-pixel 2-bit index (DFD Table 128 f):
+	// pixel (x,y) is texel number i = x*4+y (a..p, column-major), its MSB is at bit 16+i and its LSB at bit i. In the T and H modes the
+	// index (MSB<<1)|LSB selects the paint color directly (there's no modifier remapping as in the ETC1 modes).
+	static void etc2_write_paint_pixels(uint64_t v, const color_rgba* pPaint, color_rgba* pPixels)
+	{
+		for (uint32_t y = 0; y < 4; y++)
+		{
+			for (uint32_t x = 0; x < 4; x++)
+			{
+				const uint32_t i = x * 4 + y;
+				const uint32_t idx = (etc2_get_bits(v, 16 + i, 1) << 1) | etc2_get_bits(v, i, 1);
+				pPixels[x + y * 4] = pPaint[idx];
+			}
+		}
+	}
+
+	// Sets c to (r+d, g+d, b+d) with each channel clamped to [0,255] (by color_rgba::set()), alpha 255.
+	static inline void etc2_set_offset_color(color_rgba& c, uint32_t r, uint32_t g, uint32_t b, int d)
+	{
+		c.set((int)r + d, (int)g + d, (int)b + d, 255);
+	}
+
+	// T mode (DFD Table 128 d): R1 = bits 60..59 (R^3..2) and 57..56 (R^1..0), G1 55..52, B1 51..48, R2 47..44, G2 43..40, B2 39..36,
+	// da = bits 35..34, db = bit 32. Distance index = (da << 1) | db.
+	// Paint colors: 0 = base1, 1 = base2 + d, 2 = base2, 3 = base2 - d (clamped).
+	static void etc2_unpack_t_mode(uint64_t v, color_rgba* pPixels)
+	{
+		const uint32_t r1 = etc2_extend4((etc2_get_bits(v, 59, 2) << 2) | etc2_get_bits(v, 56, 2));
+		const uint32_t g1 = etc2_extend4(etc2_get_bits(v, 52, 4));
+		const uint32_t b1 = etc2_extend4(etc2_get_bits(v, 48, 4));
+
+		const uint32_t r2 = etc2_extend4(etc2_get_bits(v, 44, 4));
+		const uint32_t g2 = etc2_extend4(etc2_get_bits(v, 40, 4));
+		const uint32_t b2 = etc2_extend4(etc2_get_bits(v, 36, 4));
+
+		const uint32_t dist_index = (etc2_get_bits(v, 34, 2) << 1) | etc2_get_bits(v, 32, 1);
+		const int d = g_etc2_th_distances[dist_index];
+
+		color_rgba paint[4];
+		paint[0].set((int)r1, (int)g1, (int)b1, 255);
+		etc2_set_offset_color(paint[1], r2, g2, b2, d);
+		paint[2].set((int)r2, (int)g2, (int)b2, 255);
+		etc2_set_offset_color(paint[3], r2, g2, b2, -d);
+
+		etc2_write_paint_pixels(v, paint, pPixels);
+	}
+
+	// H mode (DFD Table 128 e): R1 = bits 62..59, G1 = bits 58..56 (G^3..1) and 52 (G^0), B1 = bit 51 (B^3) and 49..47 (B^2..0),
+	// R2 46..43, G2 42..39, B2 38..35, da = bit 34, db = bit 32.
+	// Distance index = (da << 2) | (db << 1) | (value(base1) >= value(base2)), where value = (R << 16) + (G << 8) + B of the 8-bit
+	// expanded base colors. (extend4to8bits() is monotonic, so this is the same ordering as comparing the 4-bit colors.)
+	// Paint colors: 0 = base1 + d, 1 = base1 - d, 2 = base2 + d, 3 = base2 - d (clamped).
+	static void etc2_unpack_h_mode(uint64_t v, color_rgba* pPixels)
+	{
+		const uint32_t r1 = etc2_extend4(etc2_get_bits(v, 59, 4));
+		const uint32_t g1 = etc2_extend4((etc2_get_bits(v, 56, 3) << 1) | etc2_get_bits(v, 52, 1));
+		const uint32_t b1 = etc2_extend4((etc2_get_bits(v, 51, 1) << 3) | etc2_get_bits(v, 47, 3));
+
+		const uint32_t r2 = etc2_extend4(etc2_get_bits(v, 43, 4));
+		const uint32_t g2 = etc2_extend4(etc2_get_bits(v, 39, 4));
+		const uint32_t b2 = etc2_extend4(etc2_get_bits(v, 35, 4));
+
+		const uint32_t value1 = (r1 << 16) | (g1 << 8) | b1;
+		const uint32_t value2 = (r2 << 16) | (g2 << 8) | b2;
+
+		const uint32_t dist_index = (etc2_get_bits(v, 34, 1) << 2) | (etc2_get_bits(v, 32, 1) << 1) | ((value1 >= value2) ? 1U : 0U);
+		const int d = g_etc2_th_distances[dist_index];
+
+		color_rgba paint[4];
+		etc2_set_offset_color(paint[0], r1, g1, b1, d);
+		etc2_set_offset_color(paint[1], r1, g1, b1, -d);
+		etc2_set_offset_color(paint[2], r2, g2, b2, d);
+		etc2_set_offset_color(paint[3], r2, g2, b2, -d);
+
+		etc2_write_paint_pixels(v, paint, pPixels);
+	}
+
+	// Planar mode (DFD Table 128 g): three RGB676 colors O, H, V.
+	// RO = bits 62..57, GO = bit 56 (G^6) and 54..49 (G^5..0), BO = bit 48 (B^5), 44..43 (B^4..3) and 41..39 (B^2..0),
+	// RH = bits 38..34 (Rh^5..1) and 32 (Rh^0), GH 31..25, BH 24..19, RV 18..13, GV 12..6, BV 5..0.
+	// 6-bit channels expand as (c << 2) | (c >> 4), 7-bit as (c << 1) | (c >> 6). Each pixel is
+	// clamp255((x * (H - O) + y * (V - O) + 4 * O + 2) >> 2), x = column, y = row. The index bits aren't used.
+	static void etc2_unpack_planar_mode(uint64_t v, color_rgba* pPixels)
+	{
+		int o[3], h[3], vv[3];
+
+		o[0] = (int)etc2_extend6(etc2_get_bits(v, 57, 6));
+		o[1] = (int)etc2_extend7((etc2_get_bits(v, 56, 1) << 6) | etc2_get_bits(v, 49, 6));
+		o[2] = (int)etc2_extend6((etc2_get_bits(v, 48, 1) << 5) | (etc2_get_bits(v, 43, 2) << 3) | etc2_get_bits(v, 39, 3));
+
+		h[0] = (int)etc2_extend6((etc2_get_bits(v, 34, 5) << 1) | etc2_get_bits(v, 32, 1));
+		h[1] = (int)etc2_extend7(etc2_get_bits(v, 25, 7));
+		h[2] = (int)etc2_extend6(etc2_get_bits(v, 19, 6));
+
+		vv[0] = (int)etc2_extend6(etc2_get_bits(v, 13, 6));
+		vv[1] = (int)etc2_extend7(etc2_get_bits(v, 6, 7));
+		vv[2] = (int)etc2_extend6(etc2_get_bits(v, 0, 6));
+
+		for (uint32_t y = 0; y < 4; y++)
+		{
+			for (uint32_t x = 0; x < 4; x++)
+			{
+				color_rgba& c = pPixels[x + y * 4];
+
+				for (uint32_t i = 0; i < 3; i++)
+				{
+					// Range is [-508, 1532] (O=255,H=V=0 / O=0,H=V=255 at x=y=3), so no overflow. Negative sums are handled before the
+					// shift (they always clamp to 0, as floor(s / 4) < 0), which also avoids right-shifting a negative value.
+					const int s = (int)x * (h[i] - o[i]) + (int)y * (vv[i] - o[i]) + 4 * o[i] + 2;
+					c.m_comps[i] = (s < 0) ? 0 : (uint8_t)minimumi(s >> 2, 255);
+				}
+
+				c.a = 255;
+			}
+		}
+	}
+
+	// The mode of the 64-bit ETC2 RGB block v (bytes q0..q7 as a big-endian integer).
+	static etc2_rgb_block_mode etc2_get_block_mode(uint64_t v)
+	{
+		// D (diff) bit = 0: ETC1 individual mode.
+		if (!etc2_get_bits(v, 33, 1))
+			return etc2_rgb_block_mode::cIndividual;
+
+		// 5-bit base + 3-bit two's complement delta per channel, R at bits 63..56, G 55..48, B 47..40 (DFD Table 128 a).
+		// (x ^ 4) - 4 sign-extends a 3-bit two's complement value to [-4,3].
+		const int r = (int)etc2_get_bits(v, 59, 5), dr = (int)(etc2_get_bits(v, 56, 3) ^ 4) - 4;
+		const int g = (int)etc2_get_bits(v, 51, 5), dg = (int)(etc2_get_bits(v, 48, 3) ^ 4) - 4;
+		const int b = (int)etc2_get_bits(v, 43, 5), db = (int)(etc2_get_bits(v, 40, 3) ^ 4) - 4;
+
+		if (((r + dr) < 0) || ((r + dr) > 31))
+			return etc2_rgb_block_mode::cT;
+		if (((g + dg) < 0) || ((g + dg) > 31))
+			return etc2_rgb_block_mode::cH;
+		if (((b + db) < 0) || ((b + db) > 31))
+			return etc2_rgb_block_mode::cPlanar;
+		return etc2_rgb_block_mode::cDifferential;	// ETC1 differential mode, no overflow
+	}
+
+	static inline uint64_t etc2_read_block(const void* pBlock)
+	{
+		const uint8_t* p = static_cast<const uint8_t*>(pBlock);
+		uint64_t v = 0;
+		for (uint32_t i = 0; i < 8; i++)
+			v = (v << 8) | p[i];
+		return v;
+	}
+
+	etc2_rgb_block_mode get_etc2_rgb_block_mode(const void* pBlock)
+	{
+		return etc2_get_block_mode(etc2_read_block(pBlock));
+	}
+
+	// Unpacks a 64-bit ETC2 RGB block (8 bytes, any alignment) to 16 RGBA pixels (row-major, alpha=255).
+	// Every bit pattern is a valid ETC2 RGB block, so this always succeeds and returns true.
+	bool unpack_etc2_rgb(const void* pBlock, color_rgba* pPixels)
+	{
+		// Local copy: pBlock may not be suitably aligned for etc_block (which unpack_etc1() takes).
+		etc_block blk;
+		memcpy(&blk, pBlock, sizeof(blk));
+		static_assert(sizeof(etc_block) == 8, "sizeof(etc_block) == 8");
+
+		const uint64_t v = etc2_read_block(blk.m_bytes);
+
+		switch (etc2_get_block_mode(v))
+		{
+		case etc2_rgb_block_mode::cT:
+			etc2_unpack_t_mode(v, pPixels);
+			break;
+		case etc2_rgb_block_mode::cH:
+			etc2_unpack_h_mode(v, pPixels);
+			break;
+		case etc2_rgb_block_mode::cPlanar:
+			etc2_unpack_planar_mode(v, pPixels);
+			break;
+		default:
+		{
+			// ETC1 individual mode, or differential mode without overflow.
+			const bool status = unpack_etc1(blk, pPixels);
+			assert(status);
+			BASISU_NOTE_UNUSED(status);
+			break;
+		}
+		}
+
+		return true;
+	}
+
+	//------------------------------------------------------------------------------------------------
 	// UASTC
 
 	void unpack_uastc(const void* p, color_rgba* pPixels)
@@ -979,8 +971,63 @@ namespace basisu
 		basist::unpack_uastc(*static_cast<const basist::uastc_block*>(p), (basist::color32 *)pPixels, false);
 	}
 			
+#if !BASISU_ASTC_UNPACK_GOOGLE
+	// The astc_helpers lane (BASISU_USE_GOOGLE_ASTC_DECODER 0): decodes one ASTC block of any valid 2D block size (block_width x block_height
+	// texels, row-major) with astc_helpers in dec_mode (cDecodeModeLDR8/cDecodeModeSRGB8: 4 uint8_t's per texel; cDecodeModeHDR16: 4 half floats
+	// per texel). Returns false on an invalid or corrupt block (reserved/illegal encodings, a NaN/Inf HDR void extent, an HDR block in the LDR
+	// profile, etc.) without asserting. The caller fills the block with the error color on false.
+	static bool decode_astc_block_astc_helpers(const void* pBlock, void* pDst, uint32_t block_width, uint32_t block_height, astc_helpers::decode_mode dec_mode)
+	{
+		BASISU_ASSERT(astc_helpers::is_valid_block_size(block_width, block_height));
+
+		astc_helpers::log_astc_block log_blk;
+		if (!astc_helpers::unpack_block(pBlock, log_blk, block_width, block_height))
+			return false;
+
+		// LDR profile: an HDR block (an HDR void-extent, or any partition declaring an HDR endpoint mode, used by a texel or not) is invalid as
+		// a whole block, the same rule as the Google lane's decompressBlock(): some hardware supports only the LDR profile and has no HDR
+		// endpoint modes, so basisu treats an HDR block in an LDR texture as invalid content (owner decision; stricter than the spec's per-texel
+		// error color, which astc_helpers::decode_block() implements).
+		if ((dec_mode == astc_helpers::cDecodeModeLDR8) || (dec_mode == astc_helpers::cDecodeModeSRGB8))
+		{
+			if (log_blk.m_solid_color_flag_hdr)
+				return false;
+			if (!log_blk.m_solid_color_flag_ldr)
+			{
+				for (uint32_t i = 0; i < log_blk.m_num_partitions; i++)
+					if (astc_helpers::is_cem_hdr(log_blk.m_color_endpoint_modes[i]))
+						return false;
+			}
+		}
+
+		return astc_helpers::decode_block(log_blk, pDst, block_width, block_height, dec_mode);
+	}
+
+	// HDR profile, float texels.
+	static bool unpack_astc_hdr_block_astc_helpers(const void* pBlock, vec4F* pPixels, uint32_t block_width, uint32_t block_height)
+	{
+		basist::half_float half_block[astc_helpers::MAX_BLOCK_PIXELS][4];
+
+		if (!decode_astc_block_astc_helpers(pBlock, half_block, block_width, block_height, astc_helpers::cDecodeModeHDR16))
+			return false;
+
+		const uint32_t total_texels = block_width * block_height;
+		for (uint32_t p = 0; p < total_texels; p++)
+		{
+			pPixels[p][0] = basist::half_to_float(half_block[p][0]);
+			pPixels[p][1] = basist::half_to_float(half_block[p][1]);
+			pPixels[p][2] = basist::half_to_float(half_block[p][2]);
+			pPixels[p][3] = basist::half_to_float(half_block[p][3]);
+		}
+
+		return true;
+	}
+#endif // !BASISU_ASTC_UNPACK_GOOGLE
+
 	// Unpacks to RGBA, R, RG, or A. LDR GPU texture formats only.
 	// astc_srgb: if true, ASTC LDR formats are decoded in sRGB decode mode, otherwise L8.
+	// Note: an invalid/corrupt ASTC block makes this return false (no assert), with all of its texels set to the error color, magenta
+	// (255, 0, 255, 255). See basisu_gpu_texture.h.
 	bool unpack_block(texture_format fmt, const void* pBlock, color_rgba* pPixels, bool astc_srgb)
 	{
 		switch (fmt)
@@ -998,6 +1045,12 @@ namespace basisu
 		case texture_format::cBC1_AMD:
 		{
 			unpack_bc1_amd(pBlock, pPixels, true);
+			break;
+		}
+		case texture_format::cBC2:
+		{
+			// unpack_bc2 is void (always succeeds); fall through to the function's success return.
+			basist::bcu::unpack_bc2(pBlock, reinterpret_cast<basist::color_rgba*>(pPixels));
 			break;
 		}
 		case texture_format::cBC3:
@@ -1021,17 +1074,21 @@ namespace basisu
 		{
 			return basist::bc7u::unpack_bc7(pBlock, reinterpret_cast<basist::color_rgba *>(pPixels));
 		}
-		// Full ETC2 color blocks (planar/T/H modes) is currently unsupported in basisu, but we do support ETC2 with alpha (using ETC1 for color)
-		case texture_format::cETC2_RGB:
 		case texture_format::cETC1:
 		case texture_format::cETC1S:
 		{
+			// Plain ETC1: differential blocks whose base color + delta overflows are invalid (undefined in ETC1), and unpack_etc1() fails on them.
 			return unpack_etc1(*static_cast<const etc_block*>(pBlock), pPixels);
+		}
+		case texture_format::cETC2_RGB:
+		{
+			// Full ETC2 RGB: individual/differential/T/H/planar. Never fails.
+			return unpack_etc2_rgb(pBlock, pPixels);
 		}
 		case texture_format::cETC2_RGBA:
 		{
-			if (!unpack_etc1(static_cast<const etc_block*>(pBlock)[1], pPixels))
-				return false;
+			// 8-byte EAC alpha block followed by an 8-byte ETC2 RGB color block (whose decode never fails).
+			unpack_etc2_rgb(static_cast<const uint8_t*>(pBlock) + 8, pPixels);
 			unpack_etc2_eac(pBlock, pPixels);
 			break;
 		}
@@ -1046,6 +1103,18 @@ namespace basisu
 		case texture_format::cASTC_HDR_4x4:
 		case texture_format::cUASTC_HDR_4x4:
 		case texture_format::cASTC_HDR_6x6:
+		case texture_format::cASTC_HDR_5x4:
+		case texture_format::cASTC_HDR_5x5:
+		case texture_format::cASTC_HDR_6x5:
+		case texture_format::cASTC_HDR_8x5:
+		case texture_format::cASTC_HDR_8x6:
+		case texture_format::cASTC_HDR_10x5:
+		case texture_format::cASTC_HDR_10x6:
+		case texture_format::cASTC_HDR_8x8:
+		case texture_format::cASTC_HDR_10x8:
+		case texture_format::cASTC_HDR_10x10:
+		case texture_format::cASTC_HDR_12x10:
+		case texture_format::cASTC_HDR_12x12:
 		{
 			// Can't unpack HDR blocks in unpack_block() because it returns 32bpp pixel data.
 			assert(0);
@@ -1070,13 +1139,24 @@ namespace basisu
 
 			assert(get_astc_ldr_texture_format(block_width, block_height) == fmt);
 			assert(astc_helpers::is_valid_block_size(block_width, block_height));
-						
-			// TODO: Allow caller to use the Android decoder, too.
-			bool status = basisu_astc::astc::decompress_ldr(reinterpret_cast<uint8_t*>(pPixels), static_cast<const uint8_t*>(pBlock), astc_srgb, block_width, block_height);
-			assert(status);
 
+			// Exactly one decoder per block, chosen by BASISU_USE_GOOGLE_ASTC_DECODER (the same choice as unpack_block_hdr()).
+#if BASISU_ASTC_UNPACK_GOOGLE
+			bool status = basisu_astc::astc::decompress_ldr(reinterpret_cast<uint8_t*>(pPixels), static_cast<const uint8_t*>(pBlock), astc_srgb, block_width, block_height);
+			// Remarked out to avoid asserting on invalid inputs: any invalid/corrupt ASTC block in the input data fails here, so this isn't a code invariant. The decoder's false return is handled below.
+			//assert(status);
+#else
+			bool status = decode_astc_block_astc_helpers(pBlock, pPixels, block_width, block_height, astc_srgb ? astc_helpers::cDecodeModeSRGB8 : astc_helpers::cDecodeModeLDR8);
+#endif
 			if (!status)
+			{
+				// Decoder failed (invalid/corrupt block, or HDR endpoints in the LDR profile): the whole block is the error color, magenta,
+				// whichever decoder ran, so a bad block never shows partial or stale texels.
+				const uint32_t total_texels = block_width * block_height;
+				for (uint32_t p = 0; p < total_texels; p++)
+					pPixels[p].set(255, 0, 255, 255);
 				return false;
+			}
 			
 			break;
 		}
@@ -1126,66 +1206,81 @@ namespace basisu
 		return true;
 	}
 
+	// See basisu_gpu_texture.h: classifies with the decoder BASISU_USE_GOOGLE_ASTC_DECODER selects, so callers never pick an ASTC decoder.
+	astc_block_kind get_astc_block_kind(const void* pBlock, uint32_t block_width, uint32_t block_height)
+	{
+		if ((!pBlock) || (!astc_helpers::is_valid_block_size(block_width, block_height)))
+		{
+			BASISU_ASSERT_CALLER_ERROR();
+			return astc_block_kind::cInvalid;
+		}
+
+#if BASISU_ASTC_UNPACK_GOOGLE
+		// Google's decoder: is_hdr() rejects exactly what decompress_hdr() rejects (with the default rejectVoidExtentNaNInf=true): the same
+		// block validation, without decoding texels.
+		bool is_hdr_flag = false;
+		if (!basisu_astc::astc::is_hdr(static_cast<const uint8_t*>(pBlock), (int)block_width, (int)block_height, is_hdr_flag))
+			return astc_block_kind::cInvalid;
+		return is_hdr_flag ? astc_block_kind::cHDR : astc_block_kind::cLDR;
+#else
+		// astc_helpers: unpack_block() rejects every block decode_block() can't decode (and HDR void-extents with NaN/Inf).
+		astc_helpers::log_astc_block log_blk;
+		if (!astc_helpers::unpack_block(pBlock, log_blk, block_width, block_height))
+			return astc_block_kind::cInvalid;
+		if (log_blk.m_solid_color_flag_hdr)
+			return astc_block_kind::cHDR;
+		if (log_blk.m_solid_color_flag_ldr)
+			return astc_block_kind::cLDR;
+		for (uint32_t i = 0; i < log_blk.m_num_partitions; i++)
+			if (astc_helpers::is_cem_hdr(log_blk.m_color_endpoint_modes[i]))
+				return astc_block_kind::cHDR;
+		return astc_block_kind::cLDR;
+#endif
+	}
+
+	// Note: every ASTC HDR block size (and UASTC HDR 4x4, which is standard ASTC 4x4) goes through one decoder: Google's ASTC decoder by default
+	// (BASISU_USE_GOOGLE_ASTC_DECODER), a third-party decoder that validates our ASTC blocks, else astc_helpers. An ASTC block that fails to
+	// decode (e.g. invalid/corrupt data) returns false, without asserting, with its texels set to the policy error color, magenta (1, 0, 1, 1).
 	bool unpack_block_hdr(texture_format fmt, const void* pBlock, vec4F* pPixels)
 	{
 		switch (fmt)
 		{
-			case texture_format::cASTC_HDR_6x6:
-			{
-#if BASISU_USE_GOOGLE_ASTC_DECODER
-				bool status = basisu_astc::astc::decompress_hdr(&pPixels[0][0], (uint8_t*)pBlock, 6, 6);
-				assert(status);
-				if (!status)
-					return false;
-#else
-				// Use our decoder
-				basist::half_float half_block[6 * 6][4];
-
-				astc_helpers::log_astc_block log_blk;
-				if (!astc_helpers::unpack_block(pBlock, log_blk, 6, 6))
-					return false;
-				if (!astc_helpers::decode_block(log_blk, half_block, 6, 6, astc_helpers::cDecodeModeHDR16))
-					return false;
-
-				for (uint32_t p = 0; p < (6 * 6); p++)
-				{
-					pPixels[p][0] = basist::half_to_float(half_block[p][0]);
-					pPixels[p][1] = basist::half_to_float(half_block[p][1]);
-					pPixels[p][2] = basist::half_to_float(half_block[p][2]);
-					pPixels[p][3] = basist::half_to_float(half_block[p][3]);
-				}
-#endif
-				return true;
-			}
 			case texture_format::cASTC_HDR_4x4:
 			case texture_format::cUASTC_HDR_4x4:
+			case texture_format::cASTC_HDR_5x4:
+			case texture_format::cASTC_HDR_5x5:
+			case texture_format::cASTC_HDR_6x5:
+			case texture_format::cASTC_HDR_6x6:
+			case texture_format::cASTC_HDR_8x5:
+			case texture_format::cASTC_HDR_8x6:
+			case texture_format::cASTC_HDR_10x5:
+			case texture_format::cASTC_HDR_10x6:
+			case texture_format::cASTC_HDR_8x8:
+			case texture_format::cASTC_HDR_10x8:
+			case texture_format::cASTC_HDR_10x10:
+			case texture_format::cASTC_HDR_12x10:
+			case texture_format::cASTC_HDR_12x12:
 			{
-#if BASISU_USE_GOOGLE_ASTC_DECODER
+				const uint32_t block_width = get_block_width(fmt), block_height = get_block_height(fmt);
+				BASISU_ASSERT(astc_helpers::is_valid_block_size(block_width, block_height));
+
+#if BASISU_ASTC_UNPACK_GOOGLE
 				// Use Google's decoder
-				bool status = basisu_astc::astc::decompress_hdr(&pPixels[0][0], (uint8_t*)pBlock, 4, 4);
-				assert(status);
-				if (!status)
-					return false;
+				bool status = basisu_astc::astc::decompress_hdr(&pPixels[0][0], (uint8_t*)pBlock, (int)block_width, (int)block_height);
+				// Remarked out to avoid asserting on invalid inputs: any invalid/corrupt ASTC block in the input data fails here, so this isn't a code invariant. The decoder's false return is handled below.
+				//assert(status);
 #else
 				// Use our decoder
-				basist::half_float half_block[16][4];
-				
-				astc_helpers::log_astc_block log_blk;
-				if (!astc_helpers::unpack_block(pBlock, log_blk, 4, 4))
-					return false;
-				if (!astc_helpers::decode_block(log_blk, half_block, 4, 4, astc_helpers::cDecodeModeHDR16))
-					return false;
-
-				for (uint32_t p = 0; p < 16; p++)
-				{
-					pPixels[p][0] = basist::half_to_float(half_block[p][0]);
-					pPixels[p][1] = basist::half_to_float(half_block[p][1]);
-					pPixels[p][2] = basist::half_to_float(half_block[p][2]);
-					pPixels[p][3] = basist::half_to_float(half_block[p][3]);
-				}
-
-				//memset(pPixels, 0, sizeof(vec4F) * 16);
+				bool status = unpack_astc_hdr_block_astc_helpers(pBlock, pPixels, block_width, block_height);
 #endif
+				if (!status)
+				{
+					// The policy error color, magenta, also used by basisu_tex_unpack. A bad block never shows another block's texels.
+					const uint32_t total_texels = block_width * block_height;
+					for (uint32_t p = 0; p < total_texels; p++)
+						pPixels[p].set(1.0f, 0.0f, 1.0f, 1.0f);
+					return false;
+				}
 				return true;
 			}
 			case texture_format::cBC6HSigned:
@@ -1193,7 +1288,7 @@ namespace basisu
 			{
 				basist::half_float half_block[16][3];
 
-				unpack_bc6h(pBlock, half_block, fmt == texture_format::cBC6HSigned);
+				basist::bcu::unpack_bc6h(pBlock, half_block, fmt == texture_format::cBC6HSigned);
 
 				for (uint32_t p = 0; p < 16; p++)
 				{
@@ -1268,7 +1363,8 @@ namespace basisu
 
 	bool gpu_image::unpack_hdr(imagef& img) const
 	{
-		if ((m_fmt != texture_format::cASTC_HDR_4x4) && (m_fmt != texture_format::cUASTC_HDR_4x4) && (m_fmt != texture_format::cASTC_HDR_6x6) &&
+		// is_hdr_astc(): ASTC HDR 4x4, 6x6 and 5x4-12x12.
+		if ((!is_hdr_astc(m_fmt)) && (m_fmt != texture_format::cUASTC_HDR_4x4) &&
 			(m_fmt != texture_format::cBC6HUnsigned) &&	(m_fmt != texture_format::cBC6HSigned))
 		{
 			// Can't call on LDR images, at least currently. (Could unpack the LDR data and convert to float.)
@@ -1319,6 +1415,7 @@ namespace basisu
 		KTX_RGBA = 0x1908,
 
 		KTX_COMPRESSED_RGB_S3TC_DXT1_EXT = 0x83F0,
+		KTX_COMPRESSED_RGBA_S3TC_DXT3_EXT = 0x83F2,
 		KTX_COMPRESSED_RGBA_S3TC_DXT5_EXT = 0x83F3,
 		KTX_COMPRESSED_RED_RGTC1_EXT = 0x8DBB,
 		KTX_COMPRESSED_RED_GREEN_RGTC2_EXT = 0x8DBD,
@@ -1332,6 +1429,7 @@ namespace basisu
 		// sRGB GL enums, emitted when exporting an sRGB source (EXT_texture_sRGB / ETC2 / BPTC).
 		// BC7's sRGB enum is KTX_COMPRESSED_SRGB_ALPHA_BPTC_UNORM = 0x8E8D, already defined above.
 		KTX_COMPRESSED_SRGB_S3TC_DXT1_EXT = 0x8C4C,        // BC1 RGB, sRGB
+		KTX_COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT = 0x8C4E,  // BC2, sRGB
 		KTX_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT = 0x8C4F,  // BC3, sRGB
 		KTX_COMPRESSED_SRGB8_ETC2 = 0x9275,                // ETC2 RGB, sRGB
 		KTX_COMPRESSED_SRGB8_ALPHA8_ETC2_EAC = 0x9279,     // ETC2 RGBA, sRGB
@@ -1402,6 +1500,142 @@ namespace basisu
 
 		void clear() { clear_obj(*this);	}
 	};
+
+	// Fills a KTX1 header (no key/value data; numberOfArrayElements is 0 for a single layer). Shared by both KTX1 writers.
+	static void init_ktx1_header(ktx_header& header, uint32_t width, uint32_t height,
+		uint32_t gl_type, uint32_t gl_type_size, uint32_t gl_format, uint32_t gl_internal_format, uint32_t gl_base_internal_format,
+		uint32_t num_layers, bool cubemap_flag, uint32_t num_levels)
+	{
+		header.clear();
+		memcpy(&header.m_identifier, g_ktx_file_id, sizeof(g_ktx_file_id));
+		header.m_endianness = KTX_ENDIAN;
+
+		header.m_pixelWidth = width;
+		header.m_pixelHeight = height;
+
+		header.m_glType = gl_type;
+		header.m_glTypeSize = gl_type_size;
+		header.m_glFormat = gl_format;
+
+		header.m_glInternalFormat = gl_internal_format;
+		header.m_glBaseInternalFormat = gl_base_internal_format;
+
+		header.m_numberOfArrayElements = (num_layers == 1) ? 0 : num_layers;
+
+		header.m_numberOfMipmapLevels = num_levels;
+		header.m_numberOfFaces = cubemap_flag ? 6 : 1;
+	}
+
+	bool create_ktx_texture_file_raw(uint8_vec& ktx_data, const ktx1_raw_format& f, uint32_t width, uint32_t height,
+		uint32_t num_layers, bool cubemap_flag, uint32_t num_levels, const basisu::vector<uint8_vec>& images)
+	{
+		ktx_data.resize(0);
+
+		const uint32_t num_faces = cubemap_flag ? 6 : 1;
+		if (!width || !height || !num_layers || !num_levels || (images.size() != (size_t)num_layers * num_faces * num_levels) ||
+			(!f.m_bytes_per_pixel && (!f.m_block_width || !f.m_block_height || !f.m_bytes_per_block)))
+		{
+			assert(0);
+			return false;
+		}
+
+		ktx_header header;
+		init_ktx1_header(header, width, height, f.m_gl_type, f.m_gl_type_size, f.m_gl_format, f.m_gl_internal_format, f.m_gl_base_internal_format,
+			num_layers, cubemap_flag, num_levels);
+		append_vector(ktx_data, (uint8_t*)&header, sizeof(header));
+
+		for (uint32_t level = 0; level < num_levels; level++)
+		{
+			const uint32_t lw = maximum<uint32_t>(1, width >> level), lh = maximum<uint32_t>(1, height >> level);
+
+			// Expected tight payload size, and the padded size KTX1 stores (uncompressed rows padded to 4 bytes, GL_UNPACK_ALIGNMENT 4).
+			uint64_t tight_size, stored_size;
+			uint32_t tight_row = 0, padded_row = 0;
+			if (f.m_bytes_per_pixel)
+			{
+				tight_row = lw * f.m_bytes_per_pixel;
+				padded_row = (tight_row + 3) & ~3u;
+				tight_size = (uint64_t)tight_row * lh;
+				stored_size = (uint64_t)padded_row * lh;
+			}
+			else
+			{
+				uint64_t bx = (lw + f.m_block_width - 1) / f.m_block_width, by = (lh + f.m_block_height - 1) / f.m_block_height;
+				bx = maximum<uint64_t>(bx, f.m_min_blocks_x);
+				by = maximum<uint64_t>(by, f.m_min_blocks_y);
+				tight_size = bx * by * f.m_bytes_per_block;
+				stored_size = tight_size;
+			}
+
+			// One face's padding to a 4-byte boundary (cubePadding); block sizes and padded rows are already multiples of 4.
+			const uint64_t face_size = (stored_size + 3) & ~(uint64_t)3;
+
+			// imageSize: one face for a non-array cubemap, otherwise the whole level (all layers and faces).
+			const uint64_t image_size = (cubemap_flag && (num_layers == 1)) ? stored_size : (face_size * num_layers * num_faces);
+			if (image_size > UINT32_MAX)
+			{
+				assert(0);
+				return false;
+			}
+
+			packed_uint<4> packed_img_size((uint32_t)image_size);
+			append_vector(ktx_data, (uint8_t*)&packed_img_size, sizeof(packed_img_size));
+
+			for (uint32_t layer = 0; layer < num_layers; layer++)
+			{
+				for (uint32_t face = 0; face < num_faces; face++)
+				{
+					const uint8_vec& img = images[(layer * num_faces + face) * num_levels + level];
+					if (img.size() != tight_size)
+					{
+						assert(0);
+						return false;
+					}
+
+					if (padded_row != tight_row)
+					{
+						for (uint32_t y = 0; y < lh; y++)
+						{
+							append_vector(ktx_data, img.data() + (size_t)y * tight_row, tight_row);
+							for (uint32_t i = tight_row; i < padded_row; i++)
+								ktx_data.push_back(0);
+						}
+					}
+					else
+					{
+						append_vector(ktx_data, img.data(), img.size());
+					}
+
+					for (uint64_t i = stored_size; i < face_size; i++)
+						ktx_data.push_back(0);
+				}
+			}
+
+			// mipPadding: the level's data is already a multiple of 4 bytes (each face is padded above).
+		}
+
+		return true;
+	}
+
+	// The KTX1/GL COMPRESSED_RGBA_ASTC_<W>x<H>_KHR token (0x93B0-0x93BD; the same token for LDR and HDR content) of an ASTC 2D block size, or 0 if
+	// the block size isn't a valid ASTC 2D block size.
+	static uint32_t get_ktx_astc_rgba_internal_format(uint32_t block_width, uint32_t block_height)
+	{
+		static const struct { uint8_t m_w, m_h; uint32_t m_fmt; } s_astc_fmts[] =
+		{
+			{ 4, 4, KTX_COMPRESSED_RGBA_ASTC_4x4_KHR }, { 5, 4, KTX_COMPRESSED_RGBA_ASTC_5x4_KHR }, { 5, 5, KTX_COMPRESSED_RGBA_ASTC_5x5_KHR },
+			{ 6, 5, KTX_COMPRESSED_RGBA_ASTC_6x5_KHR }, { 6, 6, KTX_COMPRESSED_RGBA_ASTC_6x6_KHR }, { 8, 5, KTX_COMPRESSED_RGBA_ASTC_8x5_KHR },
+			{ 8, 6, KTX_COMPRESSED_RGBA_ASTC_8x6_KHR }, { 8, 8, KTX_COMPRESSED_RGBA_ASTC_8x8_KHR }, { 10, 5, KTX_COMPRESSED_RGBA_ASTC_10x5_KHR },
+			{ 10, 6, KTX_COMPRESSED_RGBA_ASTC_10x6_KHR }, { 10, 8, KTX_COMPRESSED_RGBA_ASTC_10x8_KHR }, { 10, 10, KTX_COMPRESSED_RGBA_ASTC_10x10_KHR },
+			{ 12, 10, KTX_COMPRESSED_RGBA_ASTC_12x10_KHR }, { 12, 12, KTX_COMPRESSED_RGBA_ASTC_12x12_KHR }
+		};
+
+		for (uint32_t i = 0; i < (uint32_t)(sizeof(s_astc_fmts) / sizeof(s_astc_fmts[0])); i++)
+			if ((s_astc_fmts[i].m_w == block_width) && (s_astc_fmts[i].m_h == block_height))
+				return s_astc_fmts[i].m_fmt;
+
+		return 0;
+	}
 
 	// Input is a texture array of mipmapped gpu_image's: gpu_images[array_index][level_index]
 	bool create_ktx_texture_file(uint8_vec &ktx_data, const basisu::vector<gpu_image_vec>& gpu_images, bool cubemap_flag, bool astc_srgb_flag)
@@ -1488,6 +1722,12 @@ namespace basisu
 			internal_fmt = !astc_srgb_flag ? KTX_COMPRESSED_RGB_S3TC_DXT1_EXT : KTX_COMPRESSED_SRGB_S3TC_DXT1_EXT;
 			break;
 		}
+		case texture_format::cBC2:
+		{
+			internal_fmt = !astc_srgb_flag ? KTX_COMPRESSED_RGBA_S3TC_DXT3_EXT : KTX_COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT;
+			base_internal_fmt = KTX_RGBA;
+			break;
+		}
 		case texture_format::cBC3:
 		{
 			internal_fmt = !astc_srgb_flag ? KTX_COMPRESSED_RGBA_S3TC_DXT5_EXT : KTX_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT;
@@ -1566,6 +1806,29 @@ namespace basisu
 		case texture_format::cUASTC_HDR_4x4: // UASTC_HDR 4x4 is just HDR-only ASTC
 		{
 			internal_fmt = KTX_COMPRESSED_RGBA_ASTC_4x4_KHR;
+			base_internal_fmt = KTX_RGBA;
+			break;
+		}
+		// Standard ASTC HDR 5x4-12x12: the RGBA ASTC token of the block size (HDR is never sRGB, so astc_srgb_flag is ignored, like HDR 4x4/6x6).
+		case texture_format::cASTC_HDR_5x4:
+		case texture_format::cASTC_HDR_5x5:
+		case texture_format::cASTC_HDR_6x5:
+		case texture_format::cASTC_HDR_8x5:
+		case texture_format::cASTC_HDR_8x6:
+		case texture_format::cASTC_HDR_10x5:
+		case texture_format::cASTC_HDR_10x6:
+		case texture_format::cASTC_HDR_8x8:
+		case texture_format::cASTC_HDR_10x8:
+		case texture_format::cASTC_HDR_10x10:
+		case texture_format::cASTC_HDR_12x10:
+		case texture_format::cASTC_HDR_12x12:
+		{
+			internal_fmt = get_ktx_astc_rgba_internal_format(get_block_width(fmt), get_block_height(fmt));
+			if (!internal_fmt)
+			{
+				BASISU_ASSERT(0);
+				return false;
+			}
 			base_internal_fmt = KTX_RGBA;
 			break;
 		}
@@ -1702,24 +1965,8 @@ namespace basisu
 		}
 
 		ktx_header header;
-		header.clear();
-		memcpy(&header.m_identifier, g_ktx_file_id, sizeof(g_ktx_file_id));
-		header.m_endianness = KTX_ENDIAN;
-
-		header.m_pixelWidth = width;
-		header.m_pixelHeight = height;
-
-		header.m_glTypeSize = 1;
-
-		header.m_glInternalFormat = internal_fmt;
-		header.m_glBaseInternalFormat = base_internal_fmt;
-
-		header.m_numberOfArrayElements = (uint32_t)(cubemap_flag ? (gpu_images.size() / 6) : gpu_images.size());
-		if (header.m_numberOfArrayElements == 1)
-			header.m_numberOfArrayElements = 0;
-
-		header.m_numberOfMipmapLevels = total_levels;
-		header.m_numberOfFaces = cubemap_flag ? 6 : 1;
+		init_ktx1_header(header, width, height, 0, 1, 0, internal_fmt, base_internal_fmt,
+			(uint32_t)(cubemap_flag ? (gpu_images.size() / 6) : gpu_images.size()), cubemap_flag, total_levels);
 
 		append_vector(ktx_data, (uint8_t*)&header, sizeof(header));
 
@@ -1771,6 +2018,7 @@ namespace basisu
 		case texture_format::cBC1_NV:
 		case texture_format::cBC1_AMD:
 		case texture_format::cBC1:
+		case texture_format::cBC2:
 		case texture_format::cBC3:
 		case texture_format::cBC4:
 		case texture_format::cBC5:
@@ -1942,6 +2190,9 @@ namespace basisu
 			case texture_format::cBC1: 
 				tinydds_fmt = use_srgb_format ? TDDS_BC1_RGBA_SRGB_BLOCK : TDDS_BC1_RGBA_UNORM_BLOCK;
 				break;
+			case texture_format::cBC2:
+				tinydds_fmt = use_srgb_format ? TDDS_BC2_SRGB_BLOCK : TDDS_BC2_UNORM_BLOCK;
+				break;
 			case texture_format::cBC3:
 				tinydds_fmt = use_srgb_format ? TDDS_BC3_SRGB_BLOCK : TDDS_BC3_UNORM_BLOCK;
 				break;
@@ -1962,7 +2213,8 @@ namespace basisu
 				break;
 			default:
 			{
-				fprintf(stderr, "Warning: Unsupported format in write_dds_file().\n");
+				// write_dds_file() fails here (returns false), so this is an error, not a warning.
+				error_printf("Unsupported format in write_dds_file().\n");
 				return false;
 			}
 		}
@@ -2037,9 +2289,14 @@ namespace basisu
 #ifdef _MSC_VER
 		cbs.seekFn = [](void* user, int64_t ofs) -> bool { return _fseeki64((FILE*)user, ofs, SEEK_SET) == 0; };
 		cbs.tellFn = [](void* user) -> int64_t { return _ftelli64((FILE*)user); };
-#else
-		cbs.seekFn = [](void* user, int64_t ofs) -> bool { return fseek((FILE*)user, (long)ofs, SEEK_SET) == 0; };
+#elif defined(__ANDROID__) && !defined(__LP64__) && defined(__ANDROID_API__) && (__ANDROID_API__ < 24)
+		// 32-bit Android Bionic hides fseeko()/ftello() under _FILE_OFFSET_BITS=64 prior to API 24 (fseeko64/ftello64). Fail (rather than truncate) if the offset doesn't fit long.
+		cbs.seekFn = [](void* user, int64_t ofs) -> bool { if ((int64_t)(long)ofs != ofs) return false; return fseek((FILE*)user, (long)ofs, SEEK_SET) == 0; };
 		cbs.tellFn = [](void* user) -> int64_t { return (int64_t)ftell((FILE*)user); };
+#else
+		// fseeko/ftello: 64-bit offsets where long is 32 bits but off_t is 64 bits (e.g. MinGW-w64 / -m32 with _FILE_OFFSET_BITS=64, which the CMake build sets). Fail (rather than truncate) if the offset doesn't fit off_t.
+		cbs.seekFn = [](void* user, int64_t ofs) -> bool { if ((int64_t)(off_t)ofs != ofs) return false; return fseeko((FILE*)user, (off_t)ofs, SEEK_SET) == 0; };
+		cbs.tellFn = [](void* user) -> int64_t { return (int64_t)ftello((FILE*)user); };
 #endif
 
 		FILE* pFile = fopen_safe(pFilename, "rb");
@@ -2074,7 +2331,8 @@ namespace basisu
 			goto failure;
 		}
 				
-		if ((!TinyDDS_Is2D(ctx)) || (TinyDDS_ArraySlices(ctx) > 1) || (TinyDDS_IsCubemap(ctx)))
+		// TinyDDS_Is2D() follows the DX10 resourceDimension, so also reject a stray depth: tinydds' face sizes multiply by it.
+		if ((!TinyDDS_Is2D(ctx)) || (TinyDDS_Depth(ctx) > 1) || (TinyDDS_ArraySlices(ctx) > 1) || (TinyDDS_IsCubemap(ctx)))
 		{
 			error_printf("Unsupported DDS texture type in file \"%s\"\n", pFilename);
 			goto failure;
@@ -2129,19 +2387,38 @@ namespace basisu
 			const uint32_t total_level_texels = level_width * level_height;
 
 			const void* pImage = TinyDDS_ImageRawData(ctx, level);
-			const uint32_t image_size = TinyDDS_ImageSize(ctx, level);
+
+			// TinyDDS_ImageRawData() returns NULL whenever this level's data can't be provided:
+			// the file is truncated (short read - the common corrupt-file case), the computed
+			// level size is 0, the allocation fails, or the level index is out of range.
+			// This was previously unchecked, so a truncated file would memcpy()/read from NULL
+			// below (or, before the tinydds.h short-read fix, crash in TinyDDS's own cleanup).
+			// File data can reach this, so fail cleanly - never assert.
+			if (!pImage)
+			{
+				error_printf("Failed reading DDS image data for mip level %u (file truncated, corrupt, or too large) in file \"%s\"\n", level, pFilename);
+				goto failure;
+			}
+
+			// 64-bit size: the 32-bit TinyDDS_ImageSize() can't represent valid images >= 4 GiB
+			// (e.g. 16384x16384 RGBA32F = 2^32 bytes). TinyDDS_ImageRawData() already succeeded, so
+			// this level fits in size_t (TinyDDS fails levels that don't, e.g. with 32-bit size_t).
+			const uint64_t image_size = TinyDDS_ImageSize64(ctx, level);
 
 			if (fmt == cRGBA32)
 			{
-				ldr_mips[level].resize(level_width, level_height);
+				if (!ldr_mips[level].try_alloc(level_width, level_height))
+					goto failure;
 
-				if ((ldr_mips[level].get_total_pixels() * sizeof(uint32_t) != image_size))
+				// File data can reach this (TinyDDS's level size disagreeing with the image size), so
+				// fail cleanly without asserting.
+				if (((uint64_t)ldr_mips[level].get_total_pixels() * sizeof(uint32_t)) != image_size)
 				{
-					assert(0);
+					error_printf("DDS RGBA32 mip level %u size mismatch in file \"%s\"\n", level, pFilename);
 					goto failure;
 				}
 
-				memcpy(ldr_mips[level].get_ptr(), pImage, image_size);
+				memcpy(ldr_mips[level].get_ptr(), pImage, (size_t)image_size);
 								
 				if ((tfmt == TDDS_B8G8R8A8_SRGB) || (tfmt == TDDS_B8G8R8A8_UNORM))
 				{
@@ -2158,23 +2435,29 @@ namespace basisu
 			}
 			else if (fmt == cRGBA_FLOAT)
 			{
-				hdr_mips[level].resize(level_width, level_height);
+				if (!hdr_mips[level].try_alloc(level_width, level_height))
+					goto failure;
 
-				if ((hdr_mips[level].get_total_pixels() * sizeof(float) * 4 != image_size))
+				// File data can reach this (TinyDDS's level size disagreeing with the image size), so
+				// fail cleanly without asserting.
+				if (((uint64_t)hdr_mips[level].get_total_pixels() * sizeof(float) * 4) != image_size)
 				{
-					assert(0);
+					error_printf("DDS RGBA FLOAT mip level %u size mismatch in file \"%s\"\n", level, pFilename);
 					goto failure;
 				}
 
-				memcpy((void *)hdr_mips[level].get_ptr(), pImage, image_size);
+				memcpy((void *)hdr_mips[level].get_ptr(), pImage, (size_t)image_size);
 			}
 			else if (fmt == cRGBA_HALF)
 			{
-				hdr_mips[level].resize(level_width, level_height);
+				if (!hdr_mips[level].try_alloc(level_width, level_height))
+					goto failure;
 				
-				if ((hdr_mips[level].get_total_pixels() * sizeof(basist::half_float) * 4 != image_size))
+				// File data can reach this (TinyDDS's level size disagreeing with the image size), so
+				// fail cleanly without asserting.
+				if (((uint64_t)hdr_mips[level].get_total_pixels() * sizeof(basist::half_float) * 4) != image_size)
 				{
-					assert(0);
+					error_printf("DDS RGBA HALF mip level %u size mismatch in file \"%s\"\n", level, pFilename);
 					goto failure;
 				}
 
@@ -2556,9 +2839,10 @@ namespace basisu
 	// (array layer, cubemap face, mip level) of an already-start_transcoding()'d
 	// ktx2_transcoder to the block GPU format (fmt, with its basisu::texture_format
 	// equivalent bfmt) and builds the [slice][mip] gpu_image array the DDS/KTX
-	// writers consume. Slices are ordered layer-major then cubemap face. Returns
+	// writers consume. Slices are ordered layer-major then cubemap face. decode_flags and
+	// channel0/channel1 go straight to transcode_image_level(). Returns
 	// false on any transcode failure.
-	static bool transcode_ktx2_to_block_image_slices(basist::ktx2_transcoder& transcoder, basist::transcoder_texture_format fmt, texture_format bfmt, basisu::vector<gpu_image_vec>& slices, uint32_t decode_flags)
+	static bool transcode_ktx2_to_block_image_slices(basist::ktx2_transcoder& transcoder, basist::transcoder_texture_format fmt, texture_format bfmt, basisu::vector<gpu_image_vec>& slices, uint32_t decode_flags, int channel0, int channel1)
 	{
 		using namespace basist;
 
@@ -2585,10 +2869,24 @@ namespace basisu
 						return false;
 					}
 
+					// PVRTC1 needs power of 2 dimensions (the transcoders treat anything else as a caller error): ETC1S and UASTC LDR 4x4 check the 4x4
+					// block grid, the other formats the image's dimensions.
+					if ((fmt == transcoder_texture_format::cTFPVRTC1_4_RGB) || (fmt == transcoder_texture_format::cTFPVRTC1_4_RGBA))
+					{
+						const bool block_grid = (transcoder.get_basis_tex_format() == basis_tex_format::cETC1S) || (transcoder.get_basis_tex_format() == basis_tex_format::cUASTC_LDR_4x4);
+						const uint32_t w = block_grid ? (((li.m_orig_width + 3) / 4) * 4) : li.m_orig_width;
+						const uint32_t h = block_grid ? (((li.m_orig_height + 3) / 4) * 4) : li.m_orig_height;
+						if (!is_pow2(w) || !is_pow2(h))
+						{
+							error_printf("transcode_ktx2_to_block_image_slices: PVRTC1 requires power of 2 dimensions (L%u is %ux%u)\n", level, li.m_orig_width, li.m_orig_height);
+							return false;
+						}
+					}
+
 					gpu_image& gi = mips[level];
 					gi.init(bfmt, li.m_orig_width, li.m_orig_height);
 
-					if (!transcoder.transcode_image_level(level, layer, face, gi.get_ptr(), gi.get_total_blocks(), fmt, decode_flags))
+					if (!transcoder.transcode_image_level(level, layer, face, gi.get_ptr(), gi.get_total_blocks(), fmt, decode_flags, 0, 0, channel0, channel1))
 					{
 						error_printf("transcode_ktx2_to_block_image_slices: transcode_image_level(L%u, layer %u, face %u) failed\n", level, layer, face);
 						return false;
@@ -2602,7 +2900,7 @@ namespace basisu
 		return true;
 	}
 
-	bool transcode_ktx2_to_dds(basist::ktx2_transcoder& transcoder, basist::transcoder_texture_format fmt, uint8_vec& dds_data, int srgb_mode, uint32_t decode_flags)
+	bool transcode_ktx2_to_dds(basist::ktx2_transcoder& transcoder, basist::transcoder_texture_format fmt, uint8_vec& dds_data, int srgb_mode, uint32_t decode_flags, int channel0, int channel1)
 	{
 		using namespace basist;
 
@@ -2670,7 +2968,7 @@ namespace basisu
 						img.resize(li.m_orig_width, li.m_orig_height);
 
 						// Pass the image's pitch explicitly so the result is correct regardless of row padding.
-						if (!transcoder.transcode_image_level(level, layer, face, img.get_ptr(), img.get_pitch() * img.get_height(), fmt, decode_flags, img.get_pitch(), img.get_height()))
+						if (!transcoder.transcode_image_level(level, layer, face, img.get_ptr(), img.get_pitch() * img.get_height(), fmt, decode_flags, img.get_pitch(), img.get_height(), channel0, channel1))
 						{
 							error_printf("transcode_ktx2_to_dds: transcode_image_level(L%u, layer %u, face %u) to RGBA32 failed\n", level, layer, face);
 							return false;
@@ -2690,7 +2988,7 @@ namespace basisu
 		else
 		{
 			basisu::vector<gpu_image_vec> slices;
-			if (!transcode_ktx2_to_block_image_slices(transcoder, fmt, bfmt, slices, decode_flags))
+			if (!transcode_ktx2_to_block_image_slices(transcoder, fmt, bfmt, slices, decode_flags, channel0, channel1))
 				return false;
 
 			if (!write_dds_file(dds_data, slices, cubemap_flag, srgb))
@@ -2710,6 +3008,7 @@ namespace basisu
 		case texture_format::cBC1:
 		case texture_format::cBC1_NV:
 		case texture_format::cBC1_AMD:
+		case texture_format::cBC2:
 		case texture_format::cBC3:
 		case texture_format::cBC4:
 		case texture_format::cBC5:
@@ -2743,6 +3042,18 @@ namespace basisu
 		case texture_format::cASTC_HDR_4x4:
 		case texture_format::cUASTC_HDR_4x4:
 		case texture_format::cASTC_HDR_6x6:
+		case texture_format::cASTC_HDR_5x4:
+		case texture_format::cASTC_HDR_5x5:
+		case texture_format::cASTC_HDR_6x5:
+		case texture_format::cASTC_HDR_8x5:
+		case texture_format::cASTC_HDR_8x6:
+		case texture_format::cASTC_HDR_10x5:
+		case texture_format::cASTC_HDR_10x6:
+		case texture_format::cASTC_HDR_8x8:
+		case texture_format::cASTC_HDR_10x8:
+		case texture_format::cASTC_HDR_10x10:
+		case texture_format::cASTC_HDR_12x10:
+		case texture_format::cASTC_HDR_12x12:
 			return true;
 		default:
 			break;
@@ -2750,7 +3061,7 @@ namespace basisu
 		return false;
 	}
 
-	bool transcode_ktx2_to_ktx(basist::ktx2_transcoder& transcoder, basist::transcoder_texture_format fmt, uint8_vec& ktx_data, int srgb_mode, uint32_t decode_flags)
+	bool transcode_ktx2_to_ktx(basist::ktx2_transcoder& transcoder, basist::transcoder_texture_format fmt, uint8_vec& ktx_data, int srgb_mode, uint32_t decode_flags, int channel0, int channel1)
 	{
 		using namespace basist;
 
@@ -2783,7 +3094,7 @@ namespace basisu
 		// srgb_mode: -1 = auto (KTX2's transfer function), 0 = force linear, 1 = force sRGB.
 		// Selects the sRGB GL enum variants in create_ktx_texture_file() for the formats
 		// that have them (BC1/BC3/BC7, ETC2, PVRTC1, ASTC LDR); ignored for formats with
-		// no sRGB variant (BC4/BC5/BC6H/ETC1/PVRTC2).
+		// no sRGB variant (BC4/BC5/BC6H/ETC1/PVRTC2/ASTC HDR).
 		const bool srgb = (srgb_mode < 0) ? transcoder.is_srgb() : (srgb_mode != 0);
 
 		if ((!levels) || (!faces))
@@ -2793,7 +3104,7 @@ namespace basisu
 		}
 
 		basisu::vector<gpu_image_vec> slices;
-		if (!transcode_ktx2_to_block_image_slices(transcoder, fmt, bfmt, slices, decode_flags))
+		if (!transcode_ktx2_to_block_image_slices(transcoder, fmt, bfmt, slices, decode_flags, channel0, channel1))
 			return false;
 
 		if (!create_ktx_texture_file(ktx_data, slices, cubemap_flag, srgb))
@@ -2848,9 +3159,14 @@ namespace basisu
 #ifdef _MSC_VER
 		cbs.seekFn = [](void* user, int64_t ofs) -> bool { return _fseeki64((FILE*)user, ofs, SEEK_SET) == 0; };
 		cbs.tellFn = [](void* user) -> int64_t { return _ftelli64((FILE*)user); };
-#else
-		cbs.seekFn = [](void* user, int64_t ofs) -> bool { return fseek((FILE*)user, (long)ofs, SEEK_SET) == 0; };
+#elif defined(__ANDROID__) && !defined(__LP64__) && defined(__ANDROID_API__) && (__ANDROID_API__ < 24)
+		// 32-bit Android Bionic hides fseeko()/ftello() under _FILE_OFFSET_BITS=64 prior to API 24 (fseeko64/ftello64). Fail (rather than truncate) if the offset doesn't fit long.
+		cbs.seekFn = [](void* user, int64_t ofs) -> bool { if ((int64_t)(long)ofs != ofs) return false; return fseek((FILE*)user, (long)ofs, SEEK_SET) == 0; };
 		cbs.tellFn = [](void* user) -> int64_t { return (int64_t)ftell((FILE*)user); };
+#else
+		// fseeko/ftello: 64-bit offsets where long is 32 bits but off_t is 64 bits (e.g. MinGW-w64 / -m32 with _FILE_OFFSET_BITS=64, which the CMake build sets). Fail (rather than truncate) if the offset doesn't fit off_t.
+		cbs.seekFn = [](void* user, int64_t ofs) -> bool { if ((int64_t)(off_t)ofs != ofs) return false; return fseeko((FILE*)user, (off_t)ofs, SEEK_SET) == 0; };
+		cbs.tellFn = [](void* user) -> int64_t { return (int64_t)ftello((FILE*)user); };
 #endif
 
 		FILE* pFile = fopen_safe(pFilename, "rb");
@@ -2937,6 +3253,8 @@ namespace basisu
 		case KTX_ETC1_RGB8_OES:                        return "ETC1 RGB8";
 		case KTX_COMPRESSED_RGB_S3TC_DXT1_EXT:         return "BC1 (DXT1 RGB)";
 		case KTX_COMPRESSED_SRGB_S3TC_DXT1_EXT:        return "BC1 (DXT1 RGB sRGB)";
+		case KTX_COMPRESSED_RGBA_S3TC_DXT3_EXT:        return "BC2 (DXT3 RGBA)";
+		case KTX_COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT:  return "BC2 (DXT3 RGBA sRGB)";
 		case KTX_COMPRESSED_RGBA_S3TC_DXT5_EXT:        return "BC3 (DXT5 RGBA)";
 		case KTX_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT:  return "BC3 (DXT5 RGBA sRGB)";
 		case KTX_COMPRESSED_RED_RGTC1_EXT:             return "BC4 (RGTC1 R)";

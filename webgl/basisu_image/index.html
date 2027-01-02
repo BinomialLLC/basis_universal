@@ -1,0 +1,477 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Basis Universal Transcoder Image API Test</title>
+<link rel="stylesheet" href="style.css">
+<script src="../ktx2_studio/wasm-feature-detect.js"></script>
+</head>
+<body>
+<header class="topbar">
+   <div class="title">
+      <div class="title-row" style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
+         <h1>Basis Universal Transcoder Image API Test</h1>
+         <button type="button" id="btn-help" style="font-size: 11pt; padding: 4px 10px;">Help / About</button>
+         <button type="button" id="btn-licenses" style="font-size: 11pt; padding: 4px 10px;" aria-haspopup="dialog" aria-controls="licenses-dialog">Licenses</button>
+      </div>
+      <div id="build-info" class="build-info">basis_universal (loading…)</div>
+      <p class="subtitle">Loads JPEG, PNG, WebP, JPEG XL, QOI, TGA, BMP or GIF files (ImageFile) and HDR .exr and Ultra HDR JPEG files (HDRImage) through basisu's image API and transcodes them to GPU texture formats in your browser, so you can check every format, option and timing on this device. The encoder module isn't loaded.</p>
+   </div>
+   <div class="badges">
+      <span id="badge-module" class="badge">Loading module…</span>
+      <span id="badge-features" class="badge"></span>
+      <span id="badge-threads" class="badge"></span>
+      <span id="badge-gpu" class="badge" title="WebGL renderer string, as reported by the browser"></span>
+   </div>
+</header>
+
+<div id="banner" class="banner" hidden></div>
+
+<dialog id="help-dialog" style="max-width: min(640px, calc(100vw - 16px)); box-sizing: border-box; overflow-wrap: anywhere; padding: 20px; border: 1px solid #888; border-radius: 6px;"
+        onclick="if (event.target === this) this.close();">
+   <h2 style="margin-top: 0;">About the Basis Universal Transcoder Image API Test</h2>
+   <p>This page loads JPEG, PNG, WebP, JPEG XL, QOI, TGA, BMP and GIF files through the transcoder's image API (ImageFile, built on basist::image_transcoder) and transcodes them to GPU texture formats in the browser: one level (transcodeImageWithFlags()) or a whole mipmap chain (getMipChainInfo() + transcodeMipChain()). It transcodes with the transcoder module (basis_transcoder*.js, built with image input); the encoder module isn't loaded. The viewer is WebGL.</p>
+   <p>Every pixel comes from the API: the PSNR, Delta and heat map reference is an RGBA32 transcode (or RGBA32 mip chain) of the same file with the same settings. LDR .DDS/.KTX downloads match basisu_image's files byte for byte.</p>
+   <p><b>HDR:</b> .exr files (read with tinyexr, in its own module) and the procedural HDR image go through the HDR image API (HDRImage, built on basist::hdr_image_transcoder) to the HDR formats. The viewer multiplies by the exposure and converts to sRGB, without tone mapping.</p>
+   <p><b>Ultra HDR</b> (gain map) JPEGs open as HDR, read with libultrahdr in its own module: <span id="help-uhdr">loading</span>. This software is based in part on the work of the Independent JPEG Group. This product includes Gain Map technology under license by Adobe.</p>
+   <div id="help-url-options"></div>
+   <p><b>Notes:</b> Enable your browser debug console (F12 on Chrome/Firefox) to see debug output (or turn on "Debug output" under Analysis). Threads need a cross-origin isolated page (COOP/COEP headers, HTTPS or localhost). Large images and mip chains use WASM memory: the 32-bit modules can run out of memory on very large images; the WASM64 modules have much more room.</p>
+   <div style="text-align: right; margin-top: 16px;">
+      <button type="button" onclick="document.getElementById('help-dialog').close()" style="padding: 4px 14px;">Close</button>
+   </div>
+</dialog>
+
+<dialog id="licenses-dialog" class="licenses-dialog" aria-labelledby="licenses-dialog-title" aria-describedby="licenses-dialog-desc">
+   <div class="dialog-header">
+      <h2 id="licenses-dialog-title">Image Asset Licenses &amp; Attributions</h2>
+      <button type="button" id="btn-licenses-close-x" class="dialog-close-x" aria-label="Close licenses dialog">&times;</button>
+   </div>
+   <div id="licenses-dialog-body" class="dialog-body">
+      <section class="license-section" aria-labelledby="lic-sec-software">
+         <h3 id="lic-sec-software">Software vs. Test Image Assets</h3>
+         <div id="licenses-dialog-desc" class="license-callout">
+            <p><b>Basis Universal software:</b> The Basis Universal codec, transcoder, and this WebGL test page are licensed under the <a href="https://www.apache.org/licenses/LICENSE-2.0" target="_blank" rel="noopener noreferrer">Apache License 2.0</a>.</p>
+            <p><b>Test image assets:</b> The built-in test images in <code>webgl/basisu_image/assets/</code> and <code>webgl/ktx2_studio/assets/</code> are <b>not required</b> to build or use Basis Universal and are distributed independently under their own respective licenses listed below. Retain all creator credits, source links, and license notices when redistributing open-license assets.</p>
+         </div>
+      </section>
+
+      <section class="license-section" aria-labelledby="lic-sec-pd">
+         <h3 id="lic-sec-pd">Public Domain U.S. Government Assets</h3>
+         <div class="license-list">
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title">Crater Lake in Summer 1 &mdash; <code>lake.*</code> &amp; RGB channels of <code>rgba_lake_kodim18_512.*</code></span>
+                  <span class="license-tag pd">Public Domain (PD-USGov-NPS)</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Creator / credit</dt><dd>U.S. National Park Service (NPS) &mdash; <em>Crater Lake in Summer 1, Crater Lake National Park</em></dd>
+                  <dt>Files</dt><dd><code>../ktx2_studio/assets/lake.png</code>, <code>assets/lake.{jpg,webp,jxl,qoi,tga,bmp,gif}</code>, <code>assets/lake_rgb.jpg</code>, and RGB channels of <code>assets/rgba_lake_kodim18_512.*</code></dd>
+                  <dt>Source</dt><dd><a href="https://commons.wikimedia.org/wiki/File:Crater_Lake_in_Summer_1,_Crater_Lake_National_Park.jpg" target="_blank" rel="noopener noreferrer">Wikimedia Commons</a></dd>
+                  <dt>License</dt><dd>Public Domain (<code>PD-USGov-NPS</code>; U.S. federal government work)</dd>
+               </dl>
+            </article>
+
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title">JPL Visions of the Future: Mars &mdash; <code>mars.*</code></span>
+                  <span class="license-tag pd">Public Domain (PD-USGov-NASA)</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Creator / credit</dt><dd>NASA Jet Propulsion Laboratory (JPL) &mdash; <em>JPL Visions of the Future: Mars</em></dd>
+                  <dt>Files</dt><dd><code>../ktx2_studio/assets/mars.png</code>, <code>assets/mars.{jpg,webp,jxl,qoi,tga,bmp,gif}</code>, <code>assets/mars_rgb.jpg</code></dd>
+                  <dt>Source</dt><dd><a href="https://commons.wikimedia.org/wiki/File:JPL_Visions_of_the_Future,_Mars.jpg" target="_blank" rel="noopener noreferrer">Wikimedia Commons</a></dd>
+                  <dt>License</dt><dd>Public Domain (<code>PD-USGov-NASA</code>; U.S. federal government work)</dd>
+               </dl>
+            </article>
+
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title">Mars Explorers Wanted (P01) &mdash; <code>poster.*</code></span>
+                  <span class="license-tag pd">Public Domain (PD-USGov-NASA)</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Creator / credit</dt><dd>NASA / Kennedy Space Center (KSC) &mdash; <em>Mars Explorers Wanted</em> (Recruitment Poster P01)</dd>
+                  <dt>Files</dt><dd><code>../ktx2_studio/assets/poster.png</code>, <code>assets/poster.{jpg,webp,jxl,qoi,tga,bmp,gif}</code>, <code>assets/poster_rgb.jpg</code></dd>
+                  <dt>Source</dt><dd><a href="https://commons.wikimedia.org/wiki/File:P01-Explorers-Wanted-NASA-Recruitment-Poster.jpg" target="_blank" rel="noopener noreferrer">Wikimedia Commons</a></dd>
+                  <dt>License</dt><dd>Public Domain (<code>PD-USGov-NASA</code>; U.S. federal government work)</dd>
+               </dl>
+            </article>
+         </div>
+      </section>
+
+      <section class="license-section" aria-labelledby="lic-sec-uhdr">
+         <h3 id="lic-sec-uhdr">Ultra HDR JPEG Samples (<code>assets/ultra_hdr/</code>)</h3>
+         <p class="license-note">Unmodified Ultra HDR (gain map) JPEG copies; see <code>assets/ultra_hdr/README.md</code> and repository <code>LICENSES/</code> / <code>LICENSES/images/</code>.</p>
+         <div class="license-list">
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title"><code>lamps.jpg</code></span>
+                  <span class="license-tag">Apache-2.0</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Creator / credit</dt><dd>2023 The Android Open Source Project</dd>
+                  <dt>Source</dt><dd><a href="https://github.com/android/platform-samples/blob/2a01001118c8ac66363bb4d38cf5b4155b2e3d24/samples/graphics/ultrahdr/src/main/assets/gainmaps/lamps.jpg" target="_blank" rel="noopener noreferrer">android/platform-samples</a> (commit <code>2a010011</code>)</dd>
+                  <dt>License</dt><dd><a href="https://www.apache.org/licenses/LICENSE-2.0" target="_blank" rel="noopener noreferrer">Apache-2.0 (Apache License 2.0)</a></dd>
+               </dl>
+            </article>
+
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title"><code>desert_wanda.jpg</code></span>
+                  <span class="license-tag">Apache-2.0</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Creator / credit</dt><dd>2023 The Android Open Source Project</dd>
+                  <dt>Source</dt><dd><a href="https://github.com/android/platform-samples/blob/2a01001118c8ac66363bb4d38cf5b4155b2e3d24/samples/media/ultrahdr/src/main/assets/gainmaps/desert_wanda.jpg" target="_blank" rel="noopener noreferrer">android/platform-samples</a> (commit <code>2a010011</code>)</dd>
+                  <dt>License</dt><dd><a href="https://www.apache.org/licenses/LICENSE-2.0" target="_blank" rel="noopener noreferrer">Apache-2.0 (Apache License 2.0)</a></dd>
+               </dl>
+            </article>
+
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title"><code>train_station_night.jpg</code></span>
+                  <span class="license-tag">Apache-2.0</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Creator / credit</dt><dd>2023 The Android Open Source Project</dd>
+                  <dt>Source</dt><dd><a href="https://github.com/android/platform-samples/blob/2a01001118c8ac66363bb4d38cf5b4155b2e3d24/samples/graphics/ultrahdr/src/main/assets/gainmaps/train_station_night.jpg" target="_blank" rel="noopener noreferrer">android/platform-samples</a> (commit <code>2a010011</code>)</dd>
+                  <dt>License</dt><dd><a href="https://www.apache.org/licenses/LICENSE-2.0" target="_blank" rel="noopener noreferrer">Apache-2.0 (Apache License 2.0)</a></dd>
+               </dl>
+            </article>
+
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title"><code>Ultra_HDR_Samples_Originals_05.jpg</code></span>
+                  <span class="license-tag">CC-BY-4.0</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Creator / credit</dt><dd>Mishaal Rahman, &ldquo;Ultra HDR Samples&rdquo;</dd>
+                  <dt>Source</dt><dd><a href="https://github.com/MishaalRahmanGH/Ultra_HDR_Samples/blob/de109721ca479b2b0f31cc709e70b614531b413f/Originals/Ultra_HDR_Samples_Originals_05.jpg" target="_blank" rel="noopener noreferrer">MishaalRahmanGH/Ultra_HDR_Samples</a> (commit <code>de109721</code>)</dd>
+                  <dt>License</dt><dd><a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener noreferrer">CC-BY-4.0 (Attribution 4.0 International)</a></dd>
+               </dl>
+            </article>
+
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title"><code>spruit_sunrise_2k.hdr.jpg</code></span>
+                  <span class="license-tag pd">CC0-1.0 &amp; MIT</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Creator / credit</dt><dd>Scene: <a href="https://polyhaven.com/a/spruit_sunrise" target="_blank" rel="noopener noreferrer">Poly Haven</a>. Converted by three.js (2010&ndash;2026 three.js authors)</dd>
+                  <dt>Source</dt><dd><a href="https://github.com/mrdoob/three.js/blob/61de141e9c36721b1a339eb497f3b9f6a9d68bdb/examples/textures/equirectangular/spruit_sunrise_2k.hdr.jpg" target="_blank" rel="noopener noreferrer">mrdoob/three.js</a> (commit <code>61de141e</code>)</dd>
+                  <dt>License</dt><dd><a href="https://creativecommons.org/publicdomain/zero/1.0/" target="_blank" rel="noopener noreferrer">CC0-1.0</a> (scene), <a href="https://opensource.org/licenses/MIT" target="_blank" rel="noopener noreferrer">MIT</a> (three.js)</dd>
+               </dl>
+            </article>
+
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title"><code>royal_esplanade_2k.hdr.jpg</code></span>
+                  <span class="license-tag pd">CC0-1.0 &amp; MIT</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Creator / credit</dt><dd>Scene: <a href="https://polyhaven.com/a/royal_esplanade" target="_blank" rel="noopener noreferrer">Poly Haven</a>. Converted by three.js (2010&ndash;2026 three.js authors)</dd>
+                  <dt>Source</dt><dd><a href="https://github.com/mrdoob/three.js/blob/61de141e9c36721b1a339eb497f3b9f6a9d68bdb/examples/textures/equirectangular/royal_esplanade_2k.hdr.jpg" target="_blank" rel="noopener noreferrer">mrdoob/three.js</a> (commit <code>61de141e</code>)</dd>
+                  <dt>License</dt><dd><a href="https://creativecommons.org/publicdomain/zero/1.0/" target="_blank" rel="noopener noreferrer">CC0-1.0</a> (scene), <a href="https://opensource.org/licenses/MIT" target="_blank" rel="noopener noreferrer">MIT</a> (three.js)</dd>
+               </dl>
+            </article>
+
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title"><code>apple_gainmap_new.jpg</code></span>
+                  <span class="license-tag">CC-BY-4.0</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Creator / credit</dt><dd>The libultrahdr authors</dd>
+                  <dt>Source</dt><dd><a href="https://github.com/google/libultrahdr/blob/e5f5a022fe96fc4dc2ee35c19f733a50df807abe/tests/data/apple_gainmap_new.jpg" target="_blank" rel="noopener noreferrer">google/libultrahdr</a> (commit <code>e5f5a022</code>, v2.0.2)</dd>
+                  <dt>License</dt><dd><a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener noreferrer">CC-BY-4.0 (Attribution 4.0 International)</a></dd>
+               </dl>
+            </article>
+         </div>
+      </section>
+
+      <section class="license-section" aria-labelledby="lic-sec-exr">
+         <h3 id="lic-sec-exr">OpenEXR / HDR Samples (<code>../ktx2_studio/assets/*.exr</code>)</h3>
+         <div class="license-list">
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title">OpenEXR Sample Images &mdash; <code>CandleGlass.exr</code>, <code>MtTamWest.exr</code>, <code>Tree.exr</code>, <code>desk.exr</code></span>
+                  <span class="license-tag">BSD-3-Clause</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Creator / credit</dt><dd>Copyright &copy; 2002, 2009 Industrial Light &amp; Magic, a division of Lucas Digital Ltd. LLC</dd>
+                  <dt>Source</dt><dd><a href="https://github.com/AcademySoftwareFoundation/openexr-images" target="_blank" rel="noopener noreferrer">AcademySoftwareFoundation/openexr-images</a></dd>
+                  <dt>License</dt><dd><a href="https://opensource.org/licenses/BSD-3-Clause" target="_blank" rel="noopener noreferrer">BSD 3-Clause License</a></dd>
+               </dl>
+            </article>
+
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title">Atrium Night &mdash; <code>atrium.exr</code></span>
+                  <span class="license-tag warn">MPI-Inf HDR Gallery</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Copyright</dt><dd>Fr&eacute;d&eacute;ric Drago (University of Aizu, Japan; original filename <code>AtriumNight.exr</code>)</dd>
+                  <dt>Source</dt><dd><a href="https://web.archive.org/web/20120313025050/http://www.mpi-inf.mpg.de:80/resources/hdr/gallery.html" target="_blank" rel="noopener noreferrer">Max Planck Institute for Informatics HDR Image Gallery</a> (&ldquo;All of the images shown in this page can be freely downloaded and used although their copyrights belong to the original authors.&rdquo;)</dd>
+               </dl>
+            </article>
+
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title">Backyard &amp; Yucca &mdash; <code>backyard.exr</code>, <code>yucca.exr</code></span>
+                  <span class="license-tag warn">Nokia Research (Research Use)</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Authors</dt><dd>Kimmo Roimela, Tomi Aarnio, Joonas It&auml;ranta &mdash; Nokia Research Center (<a href="https://doi.org/10.1145/1141911.1141945" target="_blank" rel="noopener noreferrer">SIGGRAPH 2006</a>)</dd>
+                  <dt>Source &amp; Terms</dt><dd><a href="https://web.archive.org/web/20080418123552/http://research.nokia.com/research/projects/hdr/index.html" target="_blank" rel="noopener noreferrer">Nokia HDR Texture Compression project</a> (&ldquo;Our original HDR images are free to download and use for research purposes.&rdquo;)</dd>
+               </dl>
+            </article>
+
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title">Classic HDR Benchmark Images</span>
+                  <span class="license-tag warn">HDR Benchmark</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Files</dt><dd><code>memorial.exr</code>, <code>sponza.exr</code></dd>
+                  <dt><code>memorial.exr</code></dt><dd>Stanford Memorial Church HDR radiance map by Paul Debevec (<a href="https://www.pauldebevec.com/Research/HDR/" target="_blank" rel="noopener noreferrer">pauldebevec.com/Research/HDR/</a>; EXR metadata <code>owner = Paul Debevec</code>).</dd>
+                  <dt><code>sponza.exr</code></dt><dd>Crytek Sponza Atrium (1920&times;1080, EXR metadata <code>h_10.hdr</code>) &mdash; Model: Frank Meinl / Crytek, based on Marko Dabrovi&#263; (2002) (<a href="https://web.archive.org/web/20140331102908/http://www.crytek.com/cryengine/cryengine3/downloads" target="_blank" rel="noopener noreferrer">Crytek archive</a>). See <code>../image_license.txt</code>.</dd>
+               </dl>
+            </article>
+         </div>
+      </section>
+
+      <section class="license-section" aria-labelledby="lic-sec-kodak">
+         <h3 id="lic-sec-kodak">Kodak Photo CD Photo Sampler &amp; Legacy Benchmarks</h3>
+         <div class="license-list">
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title">Kodak Photo CD Photo Sampler (Unmodified &amp; Cropped)</span>
+                  <span class="license-tag warn">Kodak Photo CD Sampler</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Files</dt><dd><code>kodim01</code>&ndash;<code>kodim24</code>, <code>kodim18_512x512</code>, <code>kodim18_64x64</code></dd>
+                  <dt>Origin &amp; Terms</dt><dd>Eastman Kodak Company &mdash; <a href="https://www.math.purdue.edu/~lucier/PHOTO_CD/RIGHTS/RIGHTS.USE" target="_blank" rel="noopener noreferrer">Kodak Photo CD Sampler <code>RIGHTS.USE</code></a> (permits authorized holders to use, manipulate, store, transmit, reproduce, and display the images for any purpose associated with electronic imaging; requires photographer picture credits on unmodified/cropped reproductions and prohibits picture credits on substantially modified composites).</dd>
+                  <dt>Photographers</dt><dd><strong>Don Cochran</strong> (<code>kodim01</code>, <code>02</code>, <code>03</code>, <code>06</code>, <code>07</code>, <code>11</code>, <code>12</code>, <code>16</code>); <strong>Bob Clemens</strong> (<code>kodim04</code>); <strong>Steve Kelly</strong> (<code>kodim05</code>, <code>15</code>, <code>23</code>); <strong>Alfons Rudolph</strong> (<code>kodim08</code>, <code>24</code>); <strong>John Menihan</strong> (<code>kodim09</code>, <code>10</code>); <strong>Norm Kerr</strong> (<code>kodim13</code>, <code>14</code>); <strong>Stephen Wolf</strong> (<code>kodim17</code>); <strong>Alan Fink</strong> (<code>kodim18</code>, <code>kodim18_512x512</code>, <code>kodim18_64x64</code>, <code>kodim19</code>, <code>20</code>, <code>21</code>); <strong>Cindy Branham</strong> (<code>kodim22</code>, KINSA Photo Contest).</dd>
+               </dl>
+            </article>
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title">Modified Composites &amp; Frymire Benchmark</span>
+                  <span class="license-tag warn">Academic Benchmark</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Kodak Composites</dt><dd><code>testpat_kodim18</code> (original procedural 1024&times;1024 8-bit grayscale test pattern, Apache-2.0, composited with a central 256&times;256 grayscale inset derived from Kodak <code>kodim18</code>), <code>rgba_kodim05_kodim20_766x510</code> (RGB from <code>kodim05</code>, alpha from <code>kodim20</code> luminance), and the alpha channel of <code>rgba_lake_kodim18_512</code> (from <code>kodim18</code> luminance). Per <a href="https://www.math.purdue.edu/~lucier/PHOTO_CD/RIGHTS/RIGHTS.USE" target="_blank" rel="noopener noreferrer">Kodak <code>RIGHTS.USE</code></a>, no photographer picture credits are used on substantially modified composites, and the Kodak-derived portions remain subject to the original Kodak Photo CD Sampler terms.</dd>
+                  <dt>Frymire</dt><dd><code>frymire</code> &mdash; William Frymire, <em>&ldquo;Rex&rdquo;</em> (1992 CorelDRAW vector illustration, 1118&times;1105), via the <a href="https://links.uwaterloo.ca/oldwebsite/colorset.base.html" target="_blank" rel="noopener noreferrer">University of Waterloo BragZone ColorSet</a>. Not copyrighted or owned by Binomial LLC; retained for benchmark continuity.</dd>
+               </dl>
+            </article>
+         </div>
+      </section>
+
+      <section class="license-section" aria-labelledby="lic-sec-synth">
+         <h3 id="lic-sec-synth">Synthetic &amp; Procedural Test Images</h3>
+         <div class="license-list">
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title"><code>rgb_channels.*</code> &amp; Procedural Presets</span>
+                  <span class="license-tag">Apache-2.0</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Items</dt><dd><code>assets/rgb_channels.{png,jpg,webp,jxl,qoi,tga,bmp,gif}</code>, <code>assets/rgb_channels_rgb.jpg</code>, and runtime procedural presets (<code>Procedural RGBA (opaque)</code>, <code>Procedural RGBA (alpha)</code>, <code>Procedural HDR</code>)</dd>
+                  <dt>Creator / credit</dt><dd>Binomial LLC</dd>
+                  <dt>License</dt><dd><a href="https://www.apache.org/licenses/LICENSE-2.0" target="_blank" rel="noopener noreferrer">Apache License 2.0</a></dd>
+               </dl>
+            </article>
+         </div>
+      </section>
+
+      <section class="license-section" aria-labelledby="lic-sec-decoders">
+         <h3 id="lic-sec-decoders">Third-Party Runtime Image Decoders &amp; Libraries</h3>
+         <div class="license-list">
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title">Wuffs (Default LDR Image Decoder)</span>
+                  <span class="license-tag">Apache-2.0 / MIT</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Authors</dt><dd>The Wuffs Authors (<code>3rdparty/wuffs</code>, <a href="https://github.com/google/wuffs" target="_blank" rel="noopener noreferrer">GitHub</a>)</dd>
+                  <dt>License</dt><dd><a href="https://github.com/google/wuffs/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">Apache License 2.0 / MIT License</a></dd>
+               </dl>
+            </article>
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title">tinyexr (<code>basisu_exr.wasm</code>)</span>
+                  <span class="license-tag">BSD-3-Clause</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Authors</dt><dd>Syoyo Fujita and contributors (<code>encoder/3rdparty/tinyexr.h</code>)</dd>
+                  <dt>License</dt><dd>BSD-3-Clause (see <code>../../LICENSES/BSD-3-Clause.txt</code>)</dd>
+               </dl>
+            </article>
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title">libultrahdr &amp; libjpeg (Optional <code>basisu_uhdr.wasm</code>)</span>
+                  <span class="license-tag">Apache-2.0 / MIT / IJG</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Authors</dt><dd><a href="https://github.com/google/libultrahdr" target="_blank" rel="noopener noreferrer">google/libultrahdr</a> (v2.0.2, Apache-2.0 / MIT), bundled <code>image_io</code> (Apache-2.0), and Emscripten&rsquo;s <code>libjpeg</code> port (IJG).</dd>
+                  <dt>Required Notices</dt><dd>&ldquo;This software is based in part on the work of the Independent JPEG Group.&rdquo; &middot; &ldquo;This product includes Gain Map technology under license by Adobe.&rdquo;</dd>
+               </dl>
+            </article>
+            <article class="license-item">
+               <div class="license-item-head">
+                  <span class="license-title">wasm-feature-detect</span>
+                  <span class="license-tag">Apache-2.0</span>
+               </div>
+               <dl class="license-meta">
+                  <dt>Authors</dt><dd>GoogleChromeLabs (<code>../ktx2_studio/wasm-feature-detect.js</code>)</dd>
+                  <dt>License</dt><dd><a href="https://www.apache.org/licenses/LICENSE-2.0" target="_blank" rel="noopener noreferrer">Apache License 2.0</a></dd>
+               </dl>
+            </article>
+         </div>
+      </section>
+   </div>
+   <div class="dialog-footer">
+      <button type="button" id="btn-licenses-close">Close</button>
+   </div>
+</dialog>
+
+<main class="layout">
+   <aside class="sidebar" id="sidebar">
+      <button class="sheet-toggle" id="sheet-toggle" type="button">Options</button>
+      <div class="sidebar-body">
+
+      <section class="card">
+         <h2>Image</h2>
+         <div class="row">
+            <button type="button" id="btn-open">Open file…</button>
+            <input type="file" id="file-input" accept="image/jpeg,image/png,image/webp,image/jxl,image/bmp,image/gif,.jpg,.jpeg,.jfif,.png,.webp,.jxl,.qoi,.tga,.bmp,.gif,.exr" hidden>
+         </div>
+         <label>Built-in test image <select id="sel-image"></select></label>
+         <label>Test image file type <select id="sel-image-type"><option value="jpg">JPEG</option><option value="png">PNG</option><option value="webp">WebP</option><option value="qoi">QOI</option><option value="tga">TGA</option><option value="bmp">BMP</option><option value="gif">GIF</option><option value="rgbjpg">RGB JPEG</option></select></label>
+         <div class="hint loaded-uri">
+            Loaded: <span id="loaded-uri" title="No image is loaded">(none)</span>
+            <button type="button" id="btn-copy-uri" title="Copy this URI to the clipboard" disabled>Copy URI</button>
+         </div>
+         <dl class="kv" id="image-info"></dl>
+      </section>
+
+      <section class="card">
+         <h2>GPU Texture Format</h2>
+         <p class="hint">Click a format (or use the arrow keys) to transcode. "GPU": this WebGL context can display it. "No GPU support": still transcoded, timed and downloadable.</p>
+         <h3 class="format-group">LDR</h3>
+         <ul class="format-list" id="format-list" tabindex="0" aria-label="LDR formats"></ul>
+         <h3 class="format-group">HDR</h3>
+         <ul class="format-list" id="format-list-hdr" tabindex="0" aria-label="HDR formats"></ul>
+      </section>
+
+      <section class="card">
+         <h2>Decode options</h2>
+         <label>JPEG decoder <select id="sel-decoder"><option value="0">Auto</option><option value="1">Wuffs</option><option value="2">libjpeg / libjpeg-turbo</option></select></label>
+         <label>libjpeg method <select id="sel-method"><option value="0">Auto</option><option value="1">Streaming</option><option value="2">Groups</option></select></label>
+         <p class="hint" id="method-hint"></p>
+         <label class="check"><input type="checkbox" id="chk-hq"> High quality (cDecodeFlagsHighQuality)</label>
+         <label class="check"><input type="checkbox" id="chk-nofulletc2"> No full ETC2 encoder (cDecodeFlagsNoFullETC2Encoder)</label>
+         <label class="check"><input type="checkbox" id="chk-bc7exact"> BC7 exact opaque alpha (cDecodeFlagsBC7ExactOpaqueAlpha)</label>
+         <label class="check"><input type="checkbox" id="chk-alpha2opaque"> Alpha to opaque formats (cDecodeFlagsTranscodeAlphaDataToOpaqueFormats)</label>
+         <div class="row" id="swizzle-row">
+            <span id="swizzle-title">Swizzle (source of output)</span>
+            <label>R <select id="sel-sw0"><option value="-1">Default</option><option value="0">R</option><option value="1">G</option><option value="2">B</option><option value="3">A</option><option value="4">0</option><option value="5">255</option></select></label>
+            <label>G <select id="sel-sw1"><option value="-1">Default</option><option value="0">R</option><option value="1">G</option><option value="2">B</option><option value="3">A</option><option value="4">0</option><option value="5">255</option></select></label>
+            <label>B <select id="sel-sw2"><option value="-1">Default</option><option value="0">R</option><option value="1">G</option><option value="2">B</option><option value="3">A</option><option value="4">0</option><option value="5">255</option></select></label>
+            <label>A <select id="sel-sw3"><option value="-1">Default</option><option value="0">R</option><option value="1">G</option><option value="2">B</option><option value="3">A</option><option value="4">0</option><option value="5">255</option></select></label>
+            <button type="button" id="btn-sw-reset">Reset</button>
+         </div>
+         <label class="check"><input type="checkbox" id="chk-yflip"> Flip Y (y_flip)</label>
+      </section>
+
+      <section class="card">
+         <h2>Mipmap Generation</h2>
+         <label class="check"><input type="checkbox" id="chk-mips"> Generate mipmaps</label>
+         <label>Smallest level <input type="number" id="inp-mip-smallest" min="1" max="16384" value="1" step="1"></label>
+         <div class="row" id="mip-srgb-row">
+            <span id="mip-srgb-title">sRGB channels</span>
+            <label class="check"><input type="checkbox" id="chk-mip-srgb0" checked> R</label>
+            <label class="check"><input type="checkbox" id="chk-mip-srgb1" checked> G</label>
+            <label class="check"><input type="checkbox" id="chk-mip-srgb2" checked> B</label>
+            <label class="check"><input type="checkbox" id="chk-mip-srgb3"> A</label>
+         </div>
+         <label>Filter <select id="sel-mip-filter"><option value="0">Box</option><option value="1">4-tap (cr4)</option></select></label>
+         <label>Fix-up <select id="sel-mip-fixup"><option value="0">None</option><option value="1">Normal map (renormalize XYZ)</option></select></label>
+         <label>Mip 0: Make divisible by 4 <select id="sel-div4"><option value="0">None</option><option value="1">Replicate</option><option value="2">Point resample</option></select></label>
+         <p class="hint" id="mip-hint"></p>
+      </section>
+
+      <section class="card">
+         <h2>Performance</h2>
+         <label class="check"><input type="checkbox" id="chk-threads"> Use threads</label>
+         <label>Threads <input type="range" id="rng-threads" min="1" max="1" value="1"> <span id="threads-value">2 total (1 worker + caller)</span></label>
+         <p class="hint" id="threads-hint"></p>
+         <label class="check"><input type="checkbox" id="chk-5x"> Transcode 5 times (show median and minimum)</label>
+         <button type="button" id="btn-rerun">Re-run</button>
+      </section>
+
+      <section class="card">
+         <h2>Analysis</h2>
+         <label class="check" title="The GPU's decode vs the exact source pixels, over RGBA (as KTX2 Studio, opaque formats too). Always against the swizzled source. BC4/BC5/EAC: their channels. Alpha-to-opaque: RGB vs the swizzled alpha."><input type="checkbox" id="chk-psnr" checked> Compute RGBA PSNR</label>
+         <label class="check"><input type="checkbox" id="chk-debug"> Debug output</label>
+         <label class="check"><input type="checkbox" id="chk-clearconsole"> Clear console on each transcode</label>
+      </section>
+
+      <section class="card" id="download-card">
+         <h2>Texture Download</h2>
+         <div class="row">
+            <label>As <select id="sel-container"></select></label>
+            <label class="check"><input type="checkbox" id="chk-srgb" checked> sRGB label</label>
+            <button type="button" id="btn-download">Download</button>
+         </div>
+         <p class="hint" id="download-hint"></p>
+      </section>
+
+      <section class="card">
+         <details id="webgl-info"><summary>WebGL info</summary><pre id="webgl-info-text"></pre></details>
+         <div class="row"><button type="button" id="btn-report">Copy report</button></div>
+         <textarea id="report-text" readonly hidden></textarea>
+      </section>
+      </div>
+   </aside>
+
+   <section class="viewer-wrap">
+      <div class="toolbar">
+         <label>Zoom <input type="range" id="rng-zoom" min="0" max="8" value="1"> <span id="zoom-value">1x</span></label>
+         <label>Display upscaling <select id="sel-sampling"><option value="point">Point</option><option value="bilinear">Bilinear</option></select></label>
+         <label>Display <select id="sel-display">
+            <option value="0" selected>Compressed</option>
+            <option value="1">Source</option>
+            <option value="2">Delta x2 (128 + 2 x (comp - src))</option>
+            <option value="3">Delta x4 (128 + 4 x (comp - src))</option>
+            <option value="4">Error heat map</option>
+         </select></label>
+         <span class="heat-legend" id="heat-legend" hidden><span id="heat-channels">RGB</span> error: 0 <span class="heat-bar"></span> &ge;32</span>
+         <span class="display-note" id="display-note"></span>
+         <span class="bg-controls" id="bg-controls">
+            <label title="What shows through transparent pixels in the RGBA view">Background <select id="sel-bg"><option value="checker" selected>Checkerboard</option><option value="color">Solid color</option></select></label>
+            <span class="display-note" id="bg-note" hidden title="The background only shows through transparent pixels. Try rgba_lake_kodim18_512 or rgba_kodim05_kodim20_766x510.">opaque image: background not visible</span>
+            <input type="color" id="inp-bg-color" value="#ff00ff" title="Background color" aria-label="Background color" hidden>
+         </span>
+         <label>Channel(s) to View <select id="sel-view"><option value="0">RGBA</option><option value="1">RGB</option><option value="2">R</option><option value="3">G</option><option value="4">B</option><option value="5">A</option></select></label>
+         <label id="exposure-ctl" hidden>Exposure <input type="range" id="rng-exposure" min="-16" max="10" value="0" step="0.5"> <span id="exposure-value">1x (0 EV)</span></label>
+         <label id="mip-ctl" hidden>Mip level <input type="range" id="rng-mip" min="0" max="0" value="0"> <span id="mip-value">0: 1 x 1</span></label>
+         <button type="button" id="btn-view-reset" title="Reset zoom, pan, upscaling, Display, background and channels to defaults">Reset view</button>
+      </div>
+      <div class="viewer" id="viewer">
+         <div class="overlay-anchor"><div class="overlay" id="overlay" hidden></div></div>
+         <canvas id="canvas" width="1" height="1"></canvas>
+      </div>
+      <div class="error-line" id="error-line" role="alert"></div>
+      <div class="results" id="results"></div>
+      <div class="log-resizer" id="log-resizer" hidden title="Drag to resize the debug output"></div>
+      <div class="log" id="log-panel" hidden></div>
+   </section>
+</main>
+
+<script src="../url_options_help.js"></script>
+<script src="gl.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

@@ -15,6 +15,7 @@
 #ifndef TINYDDS_HAVE_MEMCPY
 #include <string.h>  // for memcpy
 #endif
+#include <assert.h>  // basisu local addition: API-misuse assert in TinyDDS_ReadHeader
 
 #ifdef __cplusplus
 extern "C" {
@@ -70,6 +71,8 @@ bool TinyDDS_NeedsEndianCorrecting(TinyDDS_ContextHandle handle);
 
 uint32_t TinyDDS_NumberOfMipmaps(TinyDDS_ContextHandle handle);
 uint32_t TinyDDS_ImageSize(TinyDDS_ContextHandle handle, uint32_t mipmaplevel);
+// basisu local addition: 64-bit size (TinyDDS_ImageSize returns 0 if the size doesn't fit in 32 bits)
+uint64_t TinyDDS_ImageSize64(TinyDDS_ContextHandle handle, uint32_t mipmaplevel);
 
 // data return by ImageRawData is owned by the context. Don't free it!
 void const *TinyDDS_ImageRawData(TinyDDS_ContextHandle handle, uint32_t mipmaplevel);
@@ -1338,6 +1341,19 @@ bool TinyDDS_ReadHeader(TinyDDS_ContextHandle handle) {
 	if (ctx == NULL)
 		return false;
 
+	// basisu local change: calling ReadHeader again on a context that already holds header data or buffers (without
+	// TinyDDS_Reset() in between) is API misuse - upstream silently leaked the previous CLUT and returned stale cached mip data. Assert in Debug;
+	// in Release reset the context first so nothing leaks.
+	// Retrying ReadHeader on the same context after a FAILED read is also invalid (the stream has been partly consumed): rewind
+	// the stream and TinyDDS_Reset() (or recreate the context) first. This check only catches it when the failed read left a CLUT behind.
+	bool hasState = ctx->headerValid || (ctx->clut != NULL);
+	for (int i = 0; (i < TINYDDS_MAX_MIPMAPLEVELS) && !hasState; ++i)
+		hasState = (ctx->mipmaps[i] != NULL);
+	if (hasState) {
+		assert(!"TinyDDS_ReadHeader: call TinyDDS_Reset() before reading another header");
+		TinyDDS_Reset(handle);
+	}
+
 	ctx->headerPos = ctx->callbacks.tellFn(ctx->user);
 	if( ctx->callbacks.readFn(ctx->user, &ctx->header, sizeof(TinyDDS_Header)) != sizeof(TinyDDS_Header)) {
 		ctx->callbacks.errorFn(ctx->user, "Could not read DDS header");
@@ -1429,13 +1445,29 @@ bool TinyDDS_ReadHeader(TinyDDS_ContextHandle handle) {
 
 		ctx->clut = (uint32_t*) ctx->callbacks.allocFn(ctx->user, clutSize);
 
+		// basisu local fix to this 3rd-party header: upstream didn't check the allocation, so a
+		// failed allocFn made readFn write the palette through a NULL pointer. Fail cleanly instead
+		// (ctx->clut stays NULL, which TinyDDS_Reset()/TinyDDS_DestroyContext() already handle).
+		if (!ctx->clut) {
+			ctx->callbacks.errorFn(ctx->user, "Could not allocate DDS CLUT");
+			return false;
+		}
+
 		if( ctx->callbacks.readFn(ctx->user, (void*)ctx->clut, clutSize) != clutSize) {
 			ctx->callbacks.errorFn(ctx->user, "Could not read DDS CLUT");
 			return false;
 		}
 	}
 
-	ctx->firstImagePos = ctx->callbacks.tellFn(ctx->user);
+	// basisu local fix: upstream didn't check tellFn's result. A failed tell (-1) made firstImagePos wrap to 2^64-1, so
+	// "offset + firstImagePos" became offset - 1: the level 0 seek failed, but later levels would seek to a valid-looking
+	// offset one byte early and silently read the wrong bytes. Fail the header read instead.
+	int64_t const imagePos = ctx->callbacks.tellFn(ctx->user);
+	if (imagePos < 0) {
+		ctx->callbacks.errorFn(ctx->user, "Tell failed");
+		return false;
+	}
+	ctx->firstImagePos = (uint64_t)imagePos;
 	ctx->headerValid = true;
 	return true;
 }
@@ -1608,7 +1640,18 @@ bool TinyDDS_NeedsEndianCorrecting(TinyDDS_ContextHandle handle) {
 	return false;
 }
 
-uint32_t TinyDDS_FaceSize(TinyDDS_ContextHandle handle, uint32_t mipmaplevel) {
+// basisu local change to this 3rd-party header: largest face size (in bytes) TinyDDS_FaceSize()
+// will report (256 TiB, far beyond any real DDS). Capping it keeps every 64-bit offset sum in
+// TinyDDS_ImageRawData() (at most ~33 levels * 6 faces * this, < 2^57) far below INT64_MAX
+// (seekFn's offset type), so those sums can't wrap either.
+#define TINYDDS_MAX_FACE_SIZE ((uint64_t)1 << 48)
+
+// basisu local change: returns uint64_t (was uint32_t). The size is file-derived
+// (width * height * depth * slices * formatSize) and upstream computed it in uint32_t, which
+// silently wrapped for valid large images (16384 * 16384 * 16 bytes RGBA32F = 2^32 -> 0).
+// Now computed in 64 bits; returns 0 (the existing error value) if the result would exceed
+// TINYDDS_MAX_FACE_SIZE. Not declared in the public section, so no external users.
+uint64_t TinyDDS_FaceSize(TinyDDS_ContextHandle handle, uint32_t mipmaplevel) {
 	TinyDDS_Context *ctx = (TinyDDS_Context *) handle;
 	if (ctx == NULL)
 		return 0;
@@ -1638,10 +1681,23 @@ uint32_t TinyDDS_FaceSize(TinyDDS_ContextHandle handle, uint32_t mipmaplevel) {
 	}
 
 	uint32_t const formatSize = TinyDDS_FormatSize(ctx->format);
-	return w * h * d * s * formatSize;
+
+	// basisu local change: 64-bit math with an overflow/limit check (see above).
+	// w and h are each < 2^32, so w * h can't wrap in 64 bits. d or s is 1 (checked above) and
+	// formatSize <= 16, so d * s * formatSize < 2^36 can't wrap either.
+	uint64_t const wh = (uint64_t)w * (uint64_t)h;
+	uint64_t const dsf = (uint64_t)d * (uint64_t)s * (uint64_t)formatSize;
+	if (dsf == 0)
+		return 0;
+	if (wh > (TINYDDS_MAX_FACE_SIZE / dsf)) {
+		ctx->callbacks.errorFn(ctx->user, "Image dimensions too large");
+		return 0;
+	}
+	return wh * dsf;
 }
 
-uint32_t TinyDDS_ImageSize(TinyDDS_ContextHandle handle, uint32_t mipmaplevel) {
+// basisu local addition: 64-bit image (all faces) size of a mip level, 0 on error.
+uint64_t TinyDDS_ImageSize64(TinyDDS_ContextHandle handle, uint32_t mipmaplevel) {
 	TinyDDS_Context *ctx = (TinyDDS_Context *) handle;
 	if (ctx == NULL)
 		return 0;
@@ -1657,6 +1713,17 @@ uint32_t TinyDDS_ImageSize(TinyDDS_ContextHandle handle, uint32_t mipmaplevel) {
 	} else {
 		return TinyDDS_FaceSize(handle, mipmaplevel);
 	}
+}
+
+// basisu local change: upstream returned a uint32_t size that silently wrapped for images of
+// 4 GiB or more (e.g. 2^32 -> 0). The signature is unchanged; a size that doesn't fit in
+// uint32_t now returns 0 (the existing error value) instead of a wrapped, wrong size.
+// Use TinyDDS_ImageSize64() for large images.
+uint32_t TinyDDS_ImageSize(TinyDDS_ContextHandle handle, uint32_t mipmaplevel) {
+	uint64_t const size = TinyDDS_ImageSize64(handle, mipmaplevel);
+	if (size > UINT32_MAX)
+		return 0;
+	return (uint32_t)size;
 }
 
 void const *TinyDDS_ImageRawData(TinyDDS_ContextHandle handle, uint32_t mipmaplevel) {
@@ -1685,9 +1752,17 @@ void const *TinyDDS_ImageRawData(TinyDDS_ContextHandle handle, uint32_t mipmaple
 	if(	ctx->header.caps2 & TINYDDS_DDSCAPS2_CUBEMAP ||
 			ctx->headerDx10.miscFlag & TINYDDS_D3D10_RESOURCE_MISC_TEXTURECUBE ) {
 
+		// basisu local fix: TinyDDS_FaceSize() returns 0 for an invalid or over-cap
+		// (TINYDDS_MAX_FACE_SIZE) level. Adding that 0 into these offset sums would silently give
+		// wrong file offsets for the requested level / faces, so treat it as an error instead.
 		uint64_t offset = 0;
 		for(uint32_t i=0;i < mipmaplevel;++i) {
-			offset += TinyDDS_FaceSize(handle, i);
+			uint64_t const levelFaceSize = TinyDDS_FaceSize(handle, i);
+			if (!levelFaceSize) {
+				ctx->callbacks.errorFn(ctx->user, "Invalid or too large mipmap level");
+				return NULL;
+			}
+			offset += levelFaceSize;
 		}
 
 		uint32_t mipMapCount = ctx->header.mipMapCount;
@@ -1697,19 +1772,48 @@ void const *TinyDDS_ImageRawData(TinyDDS_ContextHandle handle, uint32_t mipmaple
 		// image artifacts :(
 		uint64_t nextFaceOffset = 0;
 		for(uint32_t i = 0;i < mipMapCount;++i) {
-			nextFaceOffset += TinyDDS_FaceSize(handle, i);
+			uint64_t const levelFaceSize = TinyDDS_FaceSize(handle, i);
+			if (!levelFaceSize) {
+				ctx->callbacks.errorFn(ctx->user, "Invalid or too large mipmap level");
+				return NULL;
+			}
+			nextFaceOffset += levelFaceSize;
 		}
 
-		size_t const faceSize = TinyDDS_FaceSize(handle, mipmaplevel);
+		// basisu local change: the face size is 64-bit now; fail (instead of truncating to
+		// size_t / wrapping faceSize * 6) if all 6 faces don't fit in this platform's size_t.
+		uint64_t const faceSize64 = TinyDDS_FaceSize(handle, mipmaplevel);
+		if ((faceSize64 == 0) || (faceSize64 > (uint64_t)(SIZE_MAX / 6))) {
+			ctx->callbacks.errorFn(ctx->user, "Image size invalid or too large for this platform");
+			return NULL;
+		}
+		size_t const faceSize = (size_t)faceSize64;
 		ctx->mipmaps[mipmaplevel] = (uint8_t const *) ctx->callbacks.allocFn(ctx->user, faceSize * 6);
 		if(!ctx->mipmaps[mipmaplevel]) return NULL;
 
 		uint8_t *dstPtr = (uint8_t*)ctx->mipmaps[mipmaplevel];
 		for (uint32_t i = 0u;i < 6;++i) {
-			ctx->callbacks.seekFn(ctx->user, offset + ctx->firstImagePos);
+			// basisu local fix: upstream ignored seekFn's result, so a failed seek (e.g. an offset
+			// the platform's file API can't represent) silently read the wrong bytes.
+			if (!ctx->callbacks.seekFn(ctx->user, offset + ctx->firstImagePos)) {
+				ctx->callbacks.errorFn(ctx->user, "Seek failed");
+				ctx->callbacks.freeFn(ctx->user, (void*)ctx->mipmaps[mipmaplevel]);
+				ctx->mipmaps[mipmaplevel] = NULL;
+				return NULL;
+			}
 			size_t read = ctx->callbacks.readFn(ctx->user, (void *) dstPtr, faceSize);
 			if(read != faceSize) {
-				ctx->callbacks.freeFn(ctx->user, (void*)&ctx->mipmaps[mipmaplevel]);
+				// basisu local fix to this 3rd-party header (short read, e.g. a truncated file):
+				// upstream called freeFn(user, (void*)&ctx->mipmaps[mipmaplevel]), which freed the
+				// ADDRESS of the pointer slot inside ctx (never a heap block -> "free(): invalid
+				// pointer" abort / ASan bad-free), and left mipmaps[mipmaplevel] still pointing at
+				// the buffer, so TinyDDS_Reset()/TinyDDS_DestroyContext() would free that dangling
+				// pointer again later (and a repeated TinyDDS_ImageRawData() call for this level
+				// would return the partially read data as if it were valid).
+				// Correct: free the buffer itself, then NULL the slot, so Reset's cleanup loop
+				// skips it (no double free) and a retry re-reads instead of returning stale data.
+				ctx->callbacks.freeFn(ctx->user, (void*)ctx->mipmaps[mipmaplevel]);
+				ctx->mipmaps[mipmaplevel] = NULL;
 				return NULL;
 			}
 			dstPtr += faceSize;
@@ -1720,20 +1824,52 @@ void const *TinyDDS_ImageRawData(TinyDDS_ContextHandle handle, uint32_t mipmaple
 
 	uint64_t offset = 0;
 	for(uint32_t i=0;i < mipmaplevel;++i) {
-		offset += TinyDDS_ImageSize(handle, i);
+		// basisu local change: 64-bit sizes (upstream's uint32_t TinyDDS_ImageSize wrapped for
+		// images >= 4 GiB, giving wrong file offsets/sizes for valid large images).
+		// A 0 size (invalid or over the TINYDDS_MAX_FACE_SIZE cap) would make this level's offset
+		// silently wrong, so treat it as an error.
+		uint64_t const levelSize = TinyDDS_ImageSize64(handle, i);
+		if (!levelSize) {
+			ctx->callbacks.errorFn(ctx->user, "Invalid or too large mipmap level");
+			return NULL;
+		}
+		offset += levelSize;
 	}
 
-	uint32_t size = TinyDDS_ImageSize(handle, mipmaplevel);
-	if (size == 0)
+	uint64_t const size64 = TinyDDS_ImageSize64(handle, mipmaplevel);
+	if (size64 == 0)
 		return NULL;
 
-	ctx->callbacks.seekFn(ctx->user, offset + ctx->firstImagePos);
+	// basisu local change: with 32-bit size_t a level of 4 GiB or more can't be allocated or
+	// read; fail cleanly instead of truncating the size.
+	if (size64 > (uint64_t)SIZE_MAX) {
+		ctx->callbacks.errorFn(ctx->user, "Image too large for this platform");
+		return NULL;
+	}
+	size_t const size = (size_t)size64;
+
+	// basisu local fix: upstream ignored seekFn's result, so a failed seek (e.g. an offset the
+	// platform's file API can't represent) silently read the wrong bytes.
+	if (!ctx->callbacks.seekFn(ctx->user, offset + ctx->firstImagePos)) {
+		ctx->callbacks.errorFn(ctx->user, "Seek failed");
+		return NULL;
+	}
 
 	ctx->mipmaps[mipmaplevel] = (uint8_t const *) ctx->callbacks.allocFn(ctx->user, size);
 	if (!ctx->mipmaps[mipmaplevel]) return NULL;
 	size_t read = ctx->callbacks.readFn(ctx->user, (void *) ctx->mipmaps[mipmaplevel], size);
 	if(read != size) {
-		ctx->callbacks.freeFn(ctx->user, (void*)&ctx->mipmaps[mipmaplevel]);
+		// basisu local fix to this 3rd-party header (short read, e.g. a truncated file):
+		// upstream called freeFn(user, (void*)&ctx->mipmaps[mipmaplevel]), which freed the
+		// ADDRESS of the pointer slot inside ctx (never a heap block -> "free(): invalid
+		// pointer" abort / ASan bad-free), and left mipmaps[mipmaplevel] still pointing at
+		// the buffer, so TinyDDS_Reset()/TinyDDS_DestroyContext() would free that dangling
+		// pointer again later (and a repeated TinyDDS_ImageRawData() call for this level
+		// would return the partially read data as if it were valid).
+		// Correct: free the buffer itself, then NULL the slot, so Reset's cleanup loop
+		// skips it (no double free) and a retry re-reads instead of returning stale data.
+		ctx->callbacks.freeFn(ctx->user, (void*)ctx->mipmaps[mipmaplevel]);
+		ctx->mipmaps[mipmaplevel] = NULL;
 		return NULL;
 	}
 

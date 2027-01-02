@@ -10,33 +10,7 @@ namespace basisu
 namespace astc_ldrf
 {
 
-BASISU_FORCE_INLINE int popcount64(uint64_t x)
-{
-#if defined(__cplusplus) && (__cplusplus >= 202002L) && defined(__cpp_lib_bitops)
-	return static_cast<int>(std::popcount(x));
-
-#elif defined(__EMSCRIPTEN__) || defined(__clang__) || defined(__GNUC__)
-	return __builtin_popcountll(static_cast<unsigned long long>(x));
-
-#elif defined(_MSC_VER) && defined(_M_X64)
-	return static_cast<int>(__popcnt64(x));
-
-#elif defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_ARM64) || defined(_M_ARM))
-	return static_cast<int>(
-		__popcnt(static_cast<uint32_t>(x)) +
-		__popcnt(static_cast<uint32_t>(x >> 32))
-		);
-
-#else
-	int count = 0;
-	while (x)
-	{
-		x &= (x - 1);
-		++count;
-	}
-	return count;
-#endif
-}
+using basist::popcount64;
 
 struct bitmask192
 {
@@ -369,7 +343,7 @@ bool init_single_subset_context(
 
 // best_lblock will be in ise space (see is_lblock_ise() below), elements in array pointed to by pAll_candidates (which may be null) will be in rank space
 double compress_single_subset(
-	single_subset_enc_context& ctx,
+	const single_subset_enc_context& ctx,
 	const uint8_t* pBlock_pixels,
 	astc_helpers::log_astc_block& best_lblock,
 	astc_lblock_vec* pAll_candidates,
@@ -381,24 +355,25 @@ struct subset_enc_context : single_subset_enc_context
 {
 	subset_enc_context() {}
 
-	uint32_t m_max_subsets;
+	// Defaults: init_multi_subset_context() sets these; the defaults cover encodes that skip it (subsets off), whose -debug print reads them.
+	uint32_t m_max_subsets = 1;
 
-	uint32_t m_num_carrier_candidates;
-	uint32_t m_num_pattern_candidates;
-	float m_two_subset_var_thresh;
-	float m_three_subset_var_thresh;
-	uint32_t m_two_subset_dot_thresh_fract_index;
+	uint32_t m_num_carrier_candidates = 0;
+	uint32_t m_num_pattern_candidates = 0;
+	float m_two_subset_var_thresh = 0.0f;
+	float m_three_subset_var_thresh = 0.0f;
+	uint32_t m_two_subset_dot_thresh_fract_index = 0;
 
 	bitmask192 m_two_subset_pat_bitmask[MAX_UNIQUE_2SUBSET_PATS];
 
-	uint32_t m_num_unique_two_subset_pats;
-	const uint16_t* m_pUnique_two_subset_pats;
+	uint32_t m_num_unique_two_subset_pats = 0;
+	const uint16_t* m_pUnique_two_subset_pats = nullptr;
 
-	bool m_use_method1;
-	bool m_use_method2;
+	bool m_use_method1 = false;
+	bool m_use_method2 = false;
 
-	astc_ldr::partitions_data* m_pPart_data_p2;
-	astc_ldr::partitions_data* m_pPart_data_p3;
+	astc_ldr::partitions_data* m_pPart_data_p2 = nullptr;
+	astc_ldr::partitions_data* m_pPart_data_p3 = nullptr;
 };
 
 // must have first called init_single_subset_context() on ctx

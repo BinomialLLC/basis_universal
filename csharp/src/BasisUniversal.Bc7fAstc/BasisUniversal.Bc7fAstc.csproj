@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>netstandard2.1</TargetFramework>
+    <RootNamespace>BasisUniversal.Bc7fAstc</RootNamespace>
+    <AssemblyName>BasisUniversal.Bc7fAstc</AssemblyName>
+    <Description>Pure managed, zero-unsafe, Unity/Godot-compatible C# port of Basis Universal bc7f ASTC LDR 4x4 encoder, BC7-to-ASTC transcoder, and XUASTC endpoint conversion helpers.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\BasisUniversal.AstcHelpers\BasisUniversal.AstcHelpers.csproj" />
+    <ProjectReference Include="..\BasisUniversal.Bc7f\BasisUniversal.Bc7f.csproj" />
+  </ItemGroup>
+</Project>

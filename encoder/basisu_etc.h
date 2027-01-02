@@ -999,20 +999,37 @@ namespace basisu
 
 		struct results
 		{
-			uint64_t m_error;
-			color_rgba m_block_color_unscaled;
-			uint32_t m_block_inten_table;
-			uint32_t m_n;
-			uint8_t* m_pSelectors;
-			bool m_block_color4;
+			uint64_t m_error = 0;
+			color_rgba m_block_color_unscaled = color_rgba(0, 0, 0, 0);
+			uint32_t m_block_inten_table = 0;
+			uint32_t m_n = 0;
+			uint8_t* m_pSelectors = nullptr;
+			bool m_block_color4 = false;
+
+			results() = default;
+			results(const results&) = default;
+
+			inline void clear()
+			{
+				m_error = 0;
+				m_block_color_unscaled.clear();
+				m_block_inten_table = 0;
+				m_n = 0;
+				m_pSelectors = nullptr;
+				m_block_color4 = false;
+			}
 
 			inline results& operator= (const results& rhs)
 			{
+				if (this == &rhs)
+					return *this;
 				m_block_color_unscaled = rhs.m_block_color_unscaled;
 				m_block_color4 = rhs.m_block_color4;
 				m_block_inten_table = rhs.m_block_inten_table;
 				m_error = rhs.m_error;
-				memcpy(m_pSelectors, rhs.m_pSelectors, minimum(rhs.m_n, m_n));
+				const uint32_t copy_n = minimum(rhs.m_n, m_n);
+				if (copy_n && m_pSelectors && rhs.m_pSelectors && (m_pSelectors != rhs.m_pSelectors))
+					memmove(m_pSelectors, rhs.m_pSelectors, copy_n);
 				return *this;
 			}
 		};

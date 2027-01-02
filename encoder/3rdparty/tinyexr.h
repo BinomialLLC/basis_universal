@@ -6777,8 +6777,12 @@ static int DecodeChunk(EXRImage *exr_image, const EXRHeader *exr_header,
     // for #104.
     size_t total_data_len =
         size_t(data_width) * size_t(data_height) * size_t(num_channels);
-    const bool total_data_len_overflown =
-        sizeof(void *) == 8 ? (total_data_len >= 0x4000000000) : false;
+    // basisu local patch: decided at compile time (was sizeof(void *) == 8 ? ... : false), so 32-bit builds don't warn (-Wtype-limits)
+#if SIZE_MAX > 0xFFFFFFFFu
+    const bool total_data_len_overflown = (total_data_len >= 0x4000000000ULL);
+#else
+    const bool total_data_len_overflown = false;
+#endif
     if ((total_data_len == 0) || total_data_len_overflown) {
       if (err) {
         std::stringstream ss;

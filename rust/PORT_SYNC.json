@@ -1,0 +1,55 @@
+{
+  "format": "basis_universal_port_sync_v1",
+  "description": "LF-normalized SHA-256 hashes of the watched C++ transcoder/ oracle files mirrored by the Rust (rust/) and C# (csharp/) ports. Any change to a watched C++ file fails port_sync tests so no port drifts silently.",
+  "oracle_root": "..",
+  "watched_files": {
+    "transcoder/basisu_astc_helpers.h": {
+      "bytes_lf": 191908,
+      "sha256_lf": "6df78790841f848ed7e0c07be08668728431bbcd9f4aff66884f254f89419eb2"
+    },
+    "transcoder/basisu_astc_cfgs.inl": {
+      "bytes_lf": 100465,
+      "sha256_lf": "2f56d16cc37ddb6a5f361be42e3ab32ecbeefd94fd287d5bd46c15e0e1fdb34e"
+    },
+    "transcoder/basisu_astc_pack.inl": {
+      "bytes_lf": 36305,
+      "sha256_lf": "854e3b84f11858b41b0c522d81430ddf36be91284abe4347cbe2d405b4ae1741"
+    },
+    "transcoder/basisu_deblock.inl": {
+      "bytes_lf": 17584,
+      "sha256_lf": "7b46ce5c090b9d270234ca068a00db3f1022033e81eca69e0781d1fd63483003"
+    },
+    "transcoder/basisu_idct_scalar.h": {
+      "bytes_lf": 12430,
+      "sha256_lf": "91b9f6499ef6c12d75e90678f30ac4c4862fd084dbe9d4af3b0a910bc6f46deb"
+    },
+    "transcoder/basisu_idct_simd_tables.h": {
+      "bytes_lf": 15880,
+      "sha256_lf": "671b5d2a7fcf831bc740db3c720cdcf5dab30e3529731008704060120b86ee48"
+    },
+    "transcoder/basisu_rt_encode.inl": {
+      "bytes_lf": 27504,
+      "sha256_lf": "919600311c7780a1007df3d14ab875866443623d401901eea6cfeebe79047e0b"
+    },
+    "transcoder/basisu_transcoder.cpp": {
+      "bytes_lf": 2485609,
+      "sha256_lf": "331116397f8dc2d1201bebcf1d26a778ccf8d719671cd4a6e177b3cfc5e773ca"
+    },
+    "transcoder/basisu_transcoder.h": {
+      "bytes_lf": 248471,
+      "sha256_lf": "cd429ec3dbf589e976c0723160a2e313c3797d073ade5fcde60096ef8b5bbc95"
+    },
+    "transcoder/basisu_transcoder_internal.h": {
+      "bytes_lf": 193861,
+      "sha256_lf": "089a38bf02f23e0a481964b8e27a82f8547f5dd145e1745e92fc69f5e5575408"
+    },
+    "transcoder/basisu_transcoder_tables_bc7_m5_alpha.inc": {
+      "bytes_lf": 17520,
+      "sha256_lf": "4d713b839594f429d95f329d60f8ad495e932619111b5dfddffb688e3634b495"
+    },
+    "transcoder/basisu_transcoder_tables_bc7_m5_color.inc": {
+      "bytes_lf": 178391,
+      "sha256_lf": "e6f63d3ebce0ac84d801ec54614b6a4eeda3be3e994f3abbfc732377cfe5a531"
+    }
+  }
+}

@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <RollForward>Major</RollForward>
+    <IsPackable>false</IsPackable>
+    <RootNamespace>BasisUniversal.RtPackCli</RootNamespace>
+    <AssemblyName>rt-pack</AssemblyName>
+    <Version>0.1.0</Version>
+    <Description>rt-pack: images (.png .jpg .jpeg .jfif .tga .bmp) to BC7 or ASTC LDR 4x4 .ktx2/.dds/.astc with the real-time encoders, using basisu_pack's options.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\BasisUniversal.Bc7f\BasisUniversal.Bc7f.csproj" />
+    <ProjectReference Include="..\..\src\BasisUniversal.RtEncode\BasisUniversal.RtEncode.csproj" />
+    <ProjectReference Include="..\..\src\BasisUniversal.TexFiles\BasisUniversal.TexFiles.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="StbImageSharp" Version="2.30.16" />
+  </ItemGroup>
+</Project>

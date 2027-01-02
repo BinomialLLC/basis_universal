@@ -44,6 +44,12 @@ class BasisuWasm:
 
         self.exports = instance.exports(self.store)
         self.memory = self.exports["memory"]
+
+        # WASI reactor: _initialize runs the C++ global constructors, exactly once, before any other export.
+        if "_initialize" in self.exports:
+            self.exports["_initialize"](self.store)
+        elif "_start" in self.exports:
+            print("WARNING: old WASI command-style module (exports _start, not _initialize): C++ globals won't be initialized, results may be wrong")
         
         if "bu_init" in self.exports:
             self.exports["bu_init"](self.store)

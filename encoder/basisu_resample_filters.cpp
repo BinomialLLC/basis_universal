@@ -12,7 +12,16 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#elif defined(_MSC_VER)
+#pragma fp_contract(off)
+#elif defined(__GNUC__)
+#pragma GCC optimize("fp-contract=off")
+#endif
+
 #include "basisu_resampler_filters.h"
+#include <cmath>
 
 #ifndef M_PI
 	#define M_PI 3.14159265358979323846
@@ -35,7 +44,16 @@ namespace basisu
 			t = -t;
 
 		if (t < 1.0f)
+		{
+#if defined(_MSC_VER) && defined(_M_IX86) && !defined(__clang__)
+			// 32-bit MSVC (e.g. VS 2022) emits `fld1; fsub t`, leaving a 53-bit unrounded value in ST(0);
+			// seal the returned float to strict 24-bit IEEE-754.
+			volatile float res = 1.0f - t;
+			return res;
+#else
 			return 1.0f - t;
+#endif
+		}
 		else
 			return 0.0f;
 	}
@@ -46,12 +64,30 @@ namespace basisu
 			t = -t;
 
 		if (t < .5f)
+		{
+#if defined(_MSC_VER) && defined(_M_IX86) && !defined(__clang__)
+			// 32-bit MSVC folds `return (.75f - (t * t))` into x87 ST(0) (53-bit intermediate t*t
+			// and unsealed 53-bit ST(0) return value) even under /arch:SSE2 /fp:strict; force
+			// float32 rounding of both the intermediate product and the returned result.
+			volatile float t2 = t * t;
+			volatile float res = .75f - t2;
+			return res;
+#else
 			return (.75f - (t * t));
+#endif
+		}
 
 		if (t < 1.5f)
 		{
+#if defined(_MSC_VER) && defined(_M_IX86) && !defined(__clang__)
+			volatile float d = t - 1.5f;
+			volatile float d2 = d * d;
+			volatile float res = .5f * d2;
+			return res;
+#else
 			t = (t - 1.5f);
 			return (.5f * (t * t));
+#endif
 		}
 
 		return (0.0f);
@@ -172,7 +208,7 @@ namespace basisu
 		const float EPSILON = .0000125f;
 		if (fabs(t) < EPSILON)
 			return 0.0f;
-		return (float)t;
+		return det_narrow_f32(t);
 	}
 
 	//static double blackman_window(double x)
@@ -203,7 +239,11 @@ namespace basisu
 		if (t < 0)
 			t = -t;
 		if (t < BASISU_GAUSSIAN_FILTER_SUPPORT)
-			return clean(exp(-2.0f * t * t) * sqrt(2.0f / M_PI) * blackman_exact_window(t / BASISU_GAUSSIAN_FILTER_SUPPORT));
+		{
+			// Evaluate exp() in double to match the rest of the expression and avoid cross-libm float32 expf() ULP drift.
+			const double td = static_cast<double>(t);
+			return clean(std::exp(-2.0 * td * td) * std::sqrt(2.0 / M_PI) * blackman_exact_window(td / static_cast<double>(BASISU_GAUSSIAN_FILTER_SUPPORT)));
+		}
 		else
 			return 0.0f;
 	}
@@ -257,6 +297,27 @@ namespace basisu
 			return (0.0f);
 	}
 
+	// C++11-compatible constexpr bessel0() helper so kaiser_filter()'s constant denominator lives in .rodata
+	// with zero dynamic global constructors (WASI-safe) and zero function-local runtime static init.
+	static constexpr double bessel0_acc(double xh, double sum, double pow, double ds, int k);
+
+	static constexpr double bessel0_next(double xh, double sum, double next_pow, int next_k)
+	{
+		return bessel0_acc(xh, sum + next_pow * next_pow, next_pow, next_pow * next_pow, next_k);
+	}
+
+	static constexpr double bessel0_acc(double xh, double sum, double pow, double ds, int k)
+	{
+		return ((k < 256) && (ds > sum * 1E-16))
+			? bessel0_next(xh, sum, pow * (xh / (k + 1)), k + 1)
+			: sum;
+	}
+
+	static constexpr double bessel0_constexpr(double x)
+	{
+		return bessel0_acc(0.5 * x, 1.0, 1.0, 1.0, 0);
+	}
+
 	static double bessel0(double x)
 	{
 		const double EPSILON_RATIO = 1E-16;
@@ -280,11 +341,11 @@ namespace basisu
 	}
 
 	//static const float KAISER_ALPHA = 4.0;
-	static double kaiser(double alpha, double half_width, double x)
-	{
-		const double ratio = (x / half_width);
-		return bessel0(alpha * sqrt(1 - ratio * ratio)) / bessel0(alpha);
-	}
+	//static double kaiser(double alpha, double half_width, double x)
+	//{
+	//	const double ratio = (x / half_width);
+	//	return bessel0(alpha * sqrt(1 - ratio * ratio)) / bessel0(alpha);
+	//}
 
 #define KAISER_SUPPORT 3
 	static float kaiser_filter(float t)
@@ -294,11 +355,12 @@ namespace basisu
 
 		if (t < KAISER_SUPPORT)
 		{
-			// db atten
-			const float att = 40.0f;
-			const float alpha = (float)(exp(log((double)0.58417 * (att - 20.96)) * 0.4) + 0.07886 * (att - 20.96));
-			//const float alpha = KAISER_ALPHA;
-			return (float)clean(sinc(t) * kaiser(alpha, KAISER_SUPPORT, t));
+			// db atten = 40.0f:
+			// (float)(exp(log((double)0.58417 * (40.0f - 20.96)) * 0.4) + 0.07886 * (40.0f - 20.96)) == 4.12258768f (0x4083ec3d).
+			constexpr float s_alpha = 4.12258768f;
+			constexpr double s_bessel0_alpha = bessel0_constexpr((double)s_alpha);
+			const double ratio = ((double)t / (double)KAISER_SUPPORT);
+			return (float)clean(sinc(t) * (bessel0((double)s_alpha * sqrt(1.0 - ratio * ratio)) / s_bessel0_alpha));
 		}
 
 		return 0.0f;
@@ -328,9 +390,23 @@ namespace basisu
 
 	int find_resample_filter(const char *pName)
 	{
+		if (!pName)
+			return -1;
 		for (int i = 0; i < g_num_resample_filters; i++)
 			if (strcmp(pName, g_resample_filters[i].name) == 0)
 				return i;
 		return -1;
+	}
+
+	std::string get_resample_filter_names()
+	{
+		std::string names;
+		for (int i = 0; i < g_num_resample_filters; i++)
+		{
+			if (i)
+				names += ", ";
+			names += g_resample_filters[i].name;
+		}
+		return names;
 	}
 } // namespace basisu

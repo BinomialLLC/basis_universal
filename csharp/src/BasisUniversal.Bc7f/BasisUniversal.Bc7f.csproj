@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>netstandard2.1</TargetFramework>
+    <RootNamespace>BasisUniversal.Bc7f</RootNamespace>
+    <AssemblyName>BasisUniversal.Bc7f</AssemblyName>
+    <Description>Pure managed, zero-unsafe, Unity/Godot-compatible C# port of Basis Universal bc7u and bc7f real-time BC7 encoder.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\BasisUniversal.AstcHelpers\BasisUniversal.AstcHelpers.csproj" />
+  </ItemGroup>
+</Project>

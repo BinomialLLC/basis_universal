@@ -2,6 +2,8 @@
 
 *Block boundaries are predictable.*
 
+> **Anisotropic filtering:** For a complete demonstration of GPU shader deblocking combined with **anisotropic filtering** (exact 2×2 Jacobian singular-value LOD + `textureGrad()`), see the WebGL2 Texture Viewer sample in [`webgl/texture_test/`](../../webgl/texture_test/README.md) ([`renderer.js`](../../webgl/texture_test/renderer.js) · [live demo](https://binomial.biz/texture_test/)).
+
 This sample demonstrates how to use a simple pixel shader to greatly reduce
 ASTC texture block artifacts, which can be quite noticeable when the block size goes
 beyond roughly 6x6. The basic idea: instead of always sampling the texture using 
@@ -34,7 +36,7 @@ pip install numpy Pillow glfw PyOpenGL
 
 You also need the **Basis Universal Python bindings** (`basisu_py`), which provide the transcoder used to load `.KTX2` files. This sample lives in `python/shader_deblocking/` inside the Basis Universal repo so that `basisu_py` (in `python/`) can be found; `testbed.py` adds the package to `sys.path` automatically by searching upward from its own location, so you can run it from its directory.
 
-On **macOS** (and any platform without a prebuilt native transcoder binary), `basisu_py` uses its WebAssembly backend, which requires the `wasmtime` Python package:
+If you haven't built the native C++ transcoder module into `python/basisu_py/` for your platform and Python version (see `python/README.md` and `python/README_win.md`), `basisu_py` automatically falls back to its bundled WebAssembly backend, which requires the `wasmtime` Python package:
 ```
 pip install wasmtime
 ```
@@ -47,7 +49,7 @@ The shader is always loaded from `shader.glsl` in the current directory, so it i
 
 **1. Directly from a `.KTX2` file (recommended):**
 ```
-python testbed.py kodim26_12x12.ktx2
+python testbed.py frymire_12x12.ktx2
 ```
 The transcoder opens the `.KTX2`, the sample picks a GPU-compressed format and uploads all mip levels (see "KTX2 Loading" below), and the deblock filter block size and on/off state come from the file's metadata.
 
@@ -57,7 +59,7 @@ python testbed.py 12 12 mip0.png mip1.png [mip2.png ...]
 ```
 PNGs are uploaded as uncompressed 32bpp RGBA8. The two integers are the deblock filter block size in texels (e.g. `12 12`); deblocking defaults to off (press `1`).
 
-Depending on your setup you may need to use `python3`, or `py -3.12`, etc.
+Depending on your setup you may need to use `python3` or `py` (matching the Python 3.11+ interpreter where `basisu` or your locally built native modules are installed).
 
 Keys: `1` toggles the deblocking shader, `2` toggles the edge visualization (only shows when deblocking is enabled), arrow keys move the object, `W`/`S`: forward/backward, `A`/`D`/`Q`/`E`: yaw/pitch, `C`: toggle cube vs. quad. (See the source code remarks and the Controls section below.)
 
@@ -162,9 +164,11 @@ Controls:
 
 ## Credits
 
-The included sunflower image is in the CC0/Public Domain, and was downloaded from here:
-
-https://www.publicdomainpictures.net/en/view-image.php?image=756601&picture=large-yellow-sunflower
-
-"License: CC0 Public Domain - Lynn Greyling has released this “Large Yellow Sunflower” image under Public Domain license."
+- **Sunflower screenshots (`screenshots/1_off.png`..`3_on.png`, `screenshots/edge_vis.png`, `screenshots/edge_vis2.png`):**
+  "Large Yellow Sunflower" by Lynn Greyling — CC0 / Public Domain (`https://www.publicdomainpictures.net/en/view-image.php?image=756601&picture=large-yellow-sunflower`).
+- **`kodim14_12x12.ktx2`:**
+  Kodak Photo CD Photo Sampler (Eastman Kodak Company), image #14 (White water rafters) — Photographer: Norm Kerr.
+  License / Terms (`RIGHTS.USE`): `https://www.math.purdue.edu/~lucier/PHOTO_CD/RIGHTS/RIGHTS.USE`.
+- **`frymire_12x12.ktx2`, `frymire_xubc7.ktx2`:**
+  Derived from *"Rex"* (1992 CorelDRAW vector illustration, 1118×1105) by William Frymire, via the University of Waterloo BragZone ColorSet (`https://links.uwaterloo.ca/oldwebsite/colorset.base.html`). Retained for benchmark continuity; not copyrighted or owned by Binomial LLC.
 

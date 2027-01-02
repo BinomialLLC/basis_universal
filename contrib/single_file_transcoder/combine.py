@@ -9,7 +9,10 @@
 # features that 100% won't be used in the amalgamated file, for which every
 # occurrence adds the error, and '-k' for headers that we wish to manually
 # include, such as a project's public API, for which occurrences after the first
-# are removed.
+# are removed. A kept file is assumed to be a separately amalgamated header (made
+# with the same roots and '-x' files), so the files it includes, directly or
+# indirectly, are treated as already inlined and later includes of them are
+# skipped too.
 #
 # Todo: the error handling could be better, which currently throws and halts
 # (which is functional just not very friendly).
@@ -21,8 +24,8 @@ import argparse, re, sys
 from pathlib import Path
 from typing import Any, List, Optional, Pattern, Set, TextIO
 
-# Set of file roots when searching (equivalent to -I paths for the compiler).
-roots: Set[Path] = set()
+# List of file roots when searching (equivalent to -I paths for the compiler, preserving order).
+roots: List[Path] = []
 
 # Set of (canonical) file Path objects to exclude from inlining (and not only
 # exclude but to add a compiler error directive when they're encountered).
@@ -148,6 +151,23 @@ def write_line(line: str) -> None:
 def error_line(line: Any) -> None:
     print(line, file=sys.stderr)
 
+# Marks the includes of the kept 'file' (and theirs, recursively) as 'found',
+# without writing anything. A kept file is expected to be a separately
+# amalgamated header (made with the same roots and exclusions) that already
+# contains them, so later includes of them are skipped instead of being inlined
+# a second time.
+#
+def mark_kept_includes(file: Path) -> None:
+    if (file.is_file()):
+        with file.open('r', encoding='utf-8-sig', errors='replace') as opened:
+            for line in opened:
+                match_include = include_regex.match(line)
+                if (match_include):
+                    resolved = resolve_include(match_include.group(1), file.parent)
+                    if (resolved and resolved not in excludes and resolved not in found):
+                        found.add(resolved)
+                        mark_kept_includes(resolved)
+
 # Inline the contents of 'file' (with any of its includes also inlined, etc.).
 #
 # Note: text encoding errors are ignored and replaced with ? when reading the
@@ -155,14 +175,14 @@ def error_line(line: Any) -> None:
 # code and a) the text editor has probably also failed to read the same content,
 # and b) the compiler probably did too.
 #
-def add_file(file: Path, file_name: str = None) -> None:
+def add_file(file: Path, file_name: Optional[str] = None) -> None:
     if (file.is_file()):
         if (not file_name):
             file_name = file.name
         error_line(f'Processing: {file_name}')
         with file.open('r', encoding='utf-8-sig', errors='replace') as opened:
             for line in opened:
-                line = line.rstrip('\n')
+                line = line.rstrip('\r\n')
                 match_include = include_regex.match(line);
                 if (match_include):
                     # We have a quoted include directive so grab the file
@@ -182,6 +202,7 @@ def add_file(file: Path, file_name: str = None) -> None:
                                     write_line(f'/**** *NOT* inlining {inc_name} ****/')
                                     write_line(line)
                                     error_line(f'Not inlining: {inc_name}')
+                                    mark_kept_includes(resolved)
                                 else:
                                     # The file was neither excluded nor seen before so inline it
                                     write_line(f'/**** start inlining {inc_name} ****/')
@@ -206,7 +227,7 @@ parser.add_argument('-r', '--root', action='append', type=Path, help='file root 
 parser.add_argument('-x', '--exclude',  action='append', help='file to completely exclude from inlining')
 parser.add_argument('-k', '--keep', action='append', help='file to exclude from inlining but keep the include directive')
 parser.add_argument('-p', '--pragma', action='store_true', default=False, help='keep any "#pragma once" directives (removed by default)')
-parser.add_argument('-o', '--output', type=argparse.FileType('w'), help='output file (otherwise stdout)')
+parser.add_argument('-o', '--output', type=str, help='output file (otherwise stdout)')
 parser.add_argument('input', type=Path, help='input file')
 args = parser.parse_args()
 
@@ -217,18 +238,22 @@ found.add(args.input)
 # Resolve all of the root paths upfront (we'll halt here on invalid roots)
 if (args.root):
     for path in args.root:
-        roots.add(path.resolve(strict=True))
+        resolved_root = path.resolve(strict=True)
+        if resolved_root not in roots:
+            roots.append(resolved_root)
 
 # The remaining params: so resolve the excluded files and #pragma once directive
 resolve_excluded_files(args.exclude, excludes, args.input.parent)
 resolve_excluded_files(args.keep,    keeps,    args.input.parent)
-keep_pragma = args.pragma;
+keep_pragma = args.pragma
 
-# Then recursively process the input file
+# Then recursively process the input file (always write UTF-8 with LF newlines)
+output_file: Optional[TextIO] = None
 try:
-    if (args.output):
-        destn = args.output
+    if (args.output and args.output != '-'):
+        output_file = open(args.output, 'w', encoding='utf-8', newline='\n')
+        destn = output_file
     add_file(args.input)
 finally:
-    if (not destn):
-        destn.close()
+    if (output_file is not None):
+        output_file.close()

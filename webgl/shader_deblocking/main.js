@@ -434,6 +434,12 @@ function sourceFormatName(ktx2File, bw, bh) {
       if (has('isASTC_LDR') && ktx2File.isASTC_LDR()) return 'ASTC LDR ' + bw + 'x' + bh;
       if (has('isUASTC') && ktx2File.isUASTC()) return 'UASTC LDR 4x4';
       if (has('isXUBC7') && ktx2File.isXUBC7()) return 'XUBC7';
+      if (has('isBC') && ktx2File.isBC()) {
+         // Standard BC1-5/BC7/BC6H KTX2 files: basis_tex_format 34-40.
+         const names = { 34: 'BC1', 35: 'BC2', 36: 'BC3', 37: 'BC4', 38: 'BC5', 39: 'BC7', 40: 'BC6H' };
+         const f = has('getBasisTexFormat') ? ktx2File.getBasisTexFormat() : -1;
+         return names[f] || 'BC';
+      }
    } catch (e) { /* fall through */ }
    return 'LDR ' + bw + 'x' + bh;
 }
@@ -672,7 +678,18 @@ function clampZ() {
    if (g.z > Z_MIN) g.z = Z_MIN;
 }
 
+function isLicensesDialogOpen() {
+   var dlg = document.getElementById('licenses-dialog');
+   return !!(dlg && (dlg.open || dlg.hasAttribute('open')));
+}
+
+function clearHeldKeys() {
+   heldKeys = {};
+}
+
 function onKeyDown(e) {
+   if (isLicensesDialogOpen()) return;
+
    // Stop the page from scrolling on arrows/space.
    if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Space'].indexOf(e.code) >= 0)
       e.preventDefault();
@@ -784,6 +801,10 @@ function syncButtons() {
 }
 
 function processHeldKeys(dt) {
+   if (isLicensesDialogOpen()) {
+      clearHeldKeys();
+      return;
+   }
    if (heldKeys['ShiftLeft'] || heldKeys['ShiftRight']) dt *= 1.0 / 3.0;
    if (heldKeys['KeyW']) g.z += Z_SPEED * dt;
    if (heldKeys['KeyS']) g.z -= Z_SPEED * dt;
@@ -894,6 +915,7 @@ function start() {
 
    window.addEventListener('keydown', onKeyDown);
    window.addEventListener('keyup', onKeyUp);
+   window.addEventListener('blur', clearHeldKeys);
 
    // Pointer + wheel controls on the canvas (mouse and touch).
    canvas.addEventListener('pointerdown', onPointerDown);
@@ -913,6 +935,46 @@ function start() {
    lastTime = performance.now();
    rafId = requestAnimationFrame(frame);
 }
+
+function wireLicensesDialog() {
+   var btnLicenses = document.getElementById('btn-licenses');
+   var licensesDlg = document.getElementById('licenses-dialog');
+   var licensesBody = document.getElementById('licenses-dialog-body');
+   var btnLicensesClose = document.getElementById('btn-licenses-close');
+   var btnLicensesCloseX = document.getElementById('btn-licenses-close-x');
+   if (!btnLicenses || !licensesDlg) return;
+
+   var closeLicensesDialog = function () {
+      if (typeof licensesDlg.close === 'function') {
+         if (licensesDlg.open) licensesDlg.close();
+      } else {
+         licensesDlg.removeAttribute('open');
+         btnLicenses.focus();
+      }
+   };
+   btnLicenses.addEventListener('click', function () {
+      clearHeldKeys();
+      if (typeof licensesDlg.showModal === 'function') {
+         if (!licensesDlg.open) licensesDlg.showModal();
+      } else {
+         licensesDlg.setAttribute('open', '');
+      }
+      if (licensesBody) licensesBody.scrollTop = 0;
+   });
+   licensesDlg.addEventListener('click', function (e) {
+      if (e.target === licensesDlg) closeLicensesDialog();
+   });
+   if (btnLicensesClose) btnLicensesClose.addEventListener('click', closeLicensesDialog);
+   if (btnLicensesCloseX) btnLicensesCloseX.addEventListener('click', closeLicensesDialog);
+   // Fallback Escape handling only for browsers without native showModal()
+   document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape' && licensesDlg.hasAttribute('open') && typeof licensesDlg.showModal !== 'function') {
+         closeLicensesDialog();
+      }
+   });
+}
+
+wireLicensesDialog();
 
 // Boot the Basis Universal WASM transcoder, then start (the BASIS() factory and
 // initializeBasis() are the shared bootstrap used by the other webgl/ samples).

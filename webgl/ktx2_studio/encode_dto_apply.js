@@ -14,7 +14,8 @@
 function applyEncodeDTO(encoder, dto)
 {
    // container / threading
-   encoder.controlThreading(dto.multithreaded, dto.numWorkerThreads);
+   // dto.numWorkerThreads sizes the module instance's global job pool (set by the caller); dto.multithreaded is only true when it's > 0.
+   encoder.controlThreading(dto.multithreaded);
    encoder.setCreateKTX2File(dto.createKTX2);
    encoder.setKTX2UASTCSupercompression(dto.ktx2UASTCSupercompression);
 
@@ -37,7 +38,9 @@ function applyEncodeDTO(encoder, dto)
    encoder.setDebug(dto.debug);
    encoder.setComputeStats(dto.computeStats);
    encoder.setPrintStats(dto.printStats);
-   encoder.setStatusOutput(true);
+   if (dto.useFastMetrics !== undefined && typeof encoder.setUseFastMetrics === 'function')
+      encoder.setUseFastMetrics(!!dto.useFastMetrics);
+   encoder.setStatusOutput(dto.statusOutput !== undefined ? !!dto.statusOutput : true);
 
    // low-level codec opts -- run when the unified checkbox is OFF (legacy).
    // NOTE this can run even for XUBC7 (when checkbox is off); applyUnified then
@@ -67,7 +70,6 @@ function applyEncodeDTO(encoder, dto)
          encoder.setQualityLevel(dto.etc1sQuality);
       }
 
-      encoder.setXUASTCLDRUseLossySupercompression(dto.xuastcLossySupercompression);
       encoder.setASTCOrXUASTCLDREffortLevel(dto.astcXuastcEffortLevel);
       encoder.setRDOUASTC(dto.rdoUASTC);
       encoder.setRDOUASTCQualityScalar(dto.rdoUASTCQualityScalar);
@@ -76,25 +78,41 @@ function applyEncodeDTO(encoder, dto)
    }
 
    // always-applied opts (available even when the unified path is used)
-   for (let i = 0; i < 6; i++)
-      encoder.setXUASTCLDRBoundedRDOParam(i, dto.xuastcBoundedRDO[i]);
-
    encoder.setXUASTCLDRForceDisableRGBDualPlane(dto.xuastcDisableRGBDualPlane);
    encoder.setXUASTCLDRForceDisableSubsets(dto.xuastcDisableSubsets);
    encoder.setXUASTCLDRUseBlurring(dto.xuastcUseBlur);
    encoder.setXUASTCLDRSelectCompressor(dto.xuastcSelectCompressor);
+   if (typeof encoder.setXUASTCLDRASTCGWatchdog === 'function')
+      encoder.setXUASTCLDRASTCGWatchdog(dto.xuastcASTCGWatchdog !== false);
    encoder.setXUASTCLDRHeavySubsetUsage(dto.xuastcHeavySubsetUsage);
+   encoder.setXUASTCLDRMaxStripes(dto.xuastcMaxStripes);
+   encoder.setXUASTCLDRForceStripes(dto.xuastcForceStripes);
+   encoder.setXUASTCLDRSelfValidate(dto.xuastcSelfValidate);
+   encoder.setXUASTCLDRModelPriming(dto.xuastcModelPriming);
+   if (dto.xuastc25Compatible && (typeof encoder.setXUASTCLDR25Compatible === 'function'))
+      encoder.setXUASTCLDR25Compatible(true);
    encoder.setXUASTCLDRSharpenMode(dto.xuastcSharpenMode);
    encoder.setXUASTCLDRSharpenAmount(dto.xuastcSharpenAmount);
+   if (typeof encoder.setXUASTCLDRSharpenSigma === 'function')
+      encoder.setXUASTCLDRSharpenSigma(Number.isFinite(dto.xuastcSharpenSigma) ? dto.xuastcSharpenSigma : 1.5);
    encoder.setXUASTCLDRDeblockingMode(dto.xuastcDeblockingMode);
    encoder.setXUASTCLDRNumDeblockingPasses(dto.xuastcNumDeblockingPasses);
    encoder.setASTCOrXUASTCLDRWeights(dto.weights[0], dto.weights[1], dto.weights[2], dto.weights[3]);
    encoder.setSwizzle(dto.swizzle[0], dto.swizzle[1], dto.swizzle[2], dto.swizzle[3]);
    encoder.setXUASTCLDRSyntax(dto.xuastcSyntax);
-   encoder.setXUBC7RDOLevel(dto.xubc7RDOLevel);
+   // the unified LRDO level (the formats Module.isLRDOSupported() reports; 0 if the format doesn't use it; encoder builds without the setter lack it)
+   if (typeof encoder.setLRDOLevel === 'function')
+      encoder.setLRDOLevel(dto.lrdoLevel);
+   if (dto.xuastcRDOSupported)
+      applyXUASTCRDOTuning(encoder, dto.xuastcRdoTuning);
    encoder.setXUBC7NumStripes(dto.xubc7NumStripes);
    encoder.setXUBC7Encoder(dto.xubc7Encoder);
    encoder.setXUBC7BC7EScalarLevel(dto.xubc7BC7EScalarLevel);
+   // XUBC7 exact opaque alpha (bc7f and bc7e_scalar); encoder builds without the setter lack it (warn if it was asked for)
+   if (typeof encoder.setXUBC7ExactOpaqueAlpha === 'function')
+      encoder.setXUBC7ExactOpaqueAlpha(!!dto.xubc7ExactOpaqueAlpha);
+   else if (dto.xubc7ExactOpaqueAlpha)
+      console.warn('XUBC7 exact opaque alpha requested, but this encoder module has no setXUBC7ExactOpaqueAlpha(): not applied');
 
    // mipmaps
    encoder.setMipGen(dto.mipGen);
@@ -103,12 +121,71 @@ function applyEncodeDTO(encoder, dto)
    encoder.setMipSmallestDimension(dto.mipSmallestDim);
    encoder.setMipRenormalize(dto.mipRenormalize);
    encoder.setMipWrapping(dto.mipWrapping);
+   if (typeof encoder.setMipFast === 'function')
+      encoder.setMipFast(dto.mipFast !== false);
+   else if (dto.mipFast === false)
+      console.warn('Slow mipmap generation (from level 0) requested, but this encoder module has no setMipFast(): not applied (rebuild the WASM, hard-reload)');
    encoder.setYFlip(dto.yFlip);
+   // make each image's width/height divisible by 4 (D3D BC): 0 off, 1 replicate, 2 resize, 3 point (set on every encode: no stale mode in a reused encoder)
+   applyEnsureDivisibleBy4Mode(encoder, dto.ensureDivisibleBy4Mode);
 
    // unified quality/effort LAST -- it intentionally overrides some of the
    // codec-specific low-level options set above (matches the legacy path)
    if (dto.applyUnified)
       encoder.setFormatModeAndQualityEffort(dto.formatMode, dto.unifiedQuality, dto.unifiedEffort, true);
+}
+
+// applyEnsureDivisibleBy4Mode(encoder, mode): the "Ensure dimensions divisible by 4" pulldown's mode, through
+// encoder.setEnsureDivisibleBy4Mode(): 0 = off, 1 = replicate (duplicate the right/bottom edge pixels), 2 = resize (tent filter,
+// edges per setMipWrapping(), the "Mip Wrapping" checkbox: clamped unless it is checked), 3 = point (nearest-neighbor point sampling,
+// no filtering). The plain ints equal Module.ensure_div4_mode.cNone/cReplicate/cResize/cPointResample.value, so this stays Module-free.
+// Called on EVERY encode (off included), so a reused encoder (the persistent worker's) never keeps an earlier encode's mode.
+// A value outside 0-3 warns and uses 0. An encoder build without the setter: warns when a mode other than off was asked for.
+// PURE (encoder + mode only): used by applyEncodeDTO() and by the page's inline (non-DTO) encode path.
+function applyEnsureDivisibleBy4Mode(encoder, mode)
+{
+   let m = mode | 0;
+   if ((m < 0) || (m > 3) || (m !== Number(mode)))
+   {
+      console.warn('Ensure dimensions divisible by 4: invalid mode ' + mode + ', using 0 (off)');
+      m = 0;
+   }
+
+   if (typeof encoder.setEnsureDivisibleBy4Mode === 'function')
+   {
+      if (!encoder.setEnsureDivisibleBy4Mode(m))
+         console.warn('Ensure dimensions divisible by 4: the encoder rejected mode ' + m + ': not applied');
+   }
+   else if (m !== 0)
+      console.warn('Ensure dimensions divisible by 4 (mode ' + m + ') requested, but this encoder module has no setEnsureDivisibleBy4Mode(): not applied (rebuild the WASM, hard-reload)');
+}
+
+// applyXUASTCRDOTuning(encoder, overrides): resets the encoder's XUASTC LDR RDO low-level tuning to the defaults, then applies
+// overrides ({ name: value }: KTX2 Studio's console tuning, window.xuastcRdoTuning on the page) through encoder.setXUASTCLDRRDOTuning()
+// (which rejects, and prints, unknown names). Logs the applied values to the console when there are any.
+// PURE (encoder + overrides only): used by applyEncodeDTO() and by the page's inline (non-DTO) encode path.
+function applyXUASTCRDOTuning(encoder, overrides)
+{
+   if (typeof encoder.resetXUASTCLDRRDOTuning !== 'function')
+      return;
+
+   encoder.resetXUASTCLDRRDOTuning();
+   if (!overrides)
+      return;
+
+   const applied = {};
+   let numApplied = 0;
+   for (const name of Object.keys(overrides))
+   {
+      if (encoder.setXUASTCLDRRDOTuning(name, Number(overrides[name])))
+      {
+         applied[name] = encoder.getXUASTCLDRRDOTuning(name);
+         numApplied++;
+      }
+   }
+
+   if (numApplied)
+      console.log('XUASTC LDR RDO tuning overrides applied to this encode: ' + JSON.stringify(applied));
 }
 
 // applyDDSEncodeDTO(encoder, dto): applies ONLY the DDS-export-specific options on top of a
@@ -126,4 +203,9 @@ function applyDDSEncodeDTO(encoder, dto)
    encoder.setDDSBC7Encoder(dto.ddsBC7Encoder);
    encoder.setDDSBC7FLevel(dto.ddsBC7FLevel);
    encoder.setDDSBC7EScalarLevel(dto.ddsBC7EScalarLevel);
+   // BC7 exact opaque alpha (bc7f and bc7e_scalar); encoder builds without the setter lack it (warn if it was asked for)
+   if (typeof encoder.setDDSBC7ExactOpaqueAlpha === 'function')
+      encoder.setDDSBC7ExactOpaqueAlpha(!!dto.ddsBC7ExactOpaqueAlpha);
+   else if (dto.ddsBC7ExactOpaqueAlpha)
+      console.warn('BC7 .DDS exact opaque alpha requested, but this encoder module has no setDDSBC7ExactOpaqueAlpha(): not applied');
 }

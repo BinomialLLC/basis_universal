@@ -1,93 +1,120 @@
-Basis Universal LDR/HDR GPU Texture Supercompression System v1.65.0 (x64)
-Copyright (C) 2019-2026 Binomial LLC, All rights reserved
+@@SHORT_BEGIN
+Compresses LDR/HDR images to universal GPU textures (.ktx2/.basis) that
+transcode to GPU formats, or directly to DX10 .dds. Also unpacks/validates.
+Project & wiki: https://github.com/BinomialLLC/basis_universal/wiki
 
-Usage: basisu filename [filename ...] <options>
-See project and wiki at: https://github.com/BinomialLLC/basis_universal
+Quick start:
+  basisu -mipmap image.png                          # ETC1S .ktx2 (LDR default)
+  basisu -uastc -quality 75 -mipmap image.png       # UASTC LDR 4x4 + RDO
+  basisu -xuastc_6x6 -lrdo 40 -effort 4 image.png   # XUASTC LDR 6x6 + lossy RDO
+  basisu -ldr_6x6 -lrdo 40 -effort 4 image.png      # ASTC LDR 6x6 + Zstd RDO
+  basisu -xubc7 -lrdo 40 -effort 4 image.png        # Supercompressed BC7 + RDO
+  basisu -uastc_hdr_4x4 -effort 5 env.exr           # UASTC HDR 4x4 (.exr/.hdr)
+  basisu -uastc_hdr_6x6 -quality 75 env.exr         # UASTC HDR 6x6i + RDO
+  basisu -dds -dds_format BC7 -mipmap image.png     # Direct image -> BC7 .dds
+  basisu -unpack image.ktx2                         # Unpack to PNG/EXR/KTX/DDS
 
-The default processing mode is compression of one or more .PNG/.TGA/.JPG/.QOI/
-.DDS/.EXR/.HDR files to a LDR or HDR .KTX2 file. Alternate modes:
+Modes (inputs: PNG/TGA/JPG/QOI/WEBP/DDS/EXR/HDR):
+  -compress                Encode source images -> .ktx2 (default mode)
+  -dds -dds_format <F>     Encode images -> DX10 .dds (BC1-5/6H/7, uncompressed)
+  -export_dds <FMT>        Transcode existing .ktx2 -> .dds (BC1/3/4/5/6H/7)
+  -export_ktx <FMT>        Transcode existing .ktx2 -> KTX1 (.ktx)
+  -unpack                  Unpack .ktx2/.basis/.dds to PNG/EXR/KTX/DDS/ASTC
+  -validate / -info        Validate & transcode-test, or print header info
+  -compare / -compare_hdr  Compare two LDR/HDR images (PSNR/SSIM/delta)
+  -version                 Print version and exit
 
- -unpack: Use transcoder to unpack a .basis/.KTX2 file to one or more .KTX, 
-  .DDS, .PNG, .ASTC, etc. files.
+Format selectors:
+  -etc1s                              ETC1S LDR (default; ~0.8-2.5 bpp, video)
+  -uastc                              UASTC LDR 4x4 (~5-8 bpp; high quality)
+  -xuastc_4x4 .. -xuastc_12x12        XUASTC LDR (14 ASTC sizes; -ldr_WxHi)
+  -ldr_4x4 .. -ldr_12x12              Standard / Zstd ASTC LDR (14 ASTC sizes)
+  -xubc7                              Supercompressed BC7 (LDR)
+  -hdr / -hdr_4x4 / -uastc_hdr_4x4    UASTC HDR 4x4 (default for .exr/.hdr)
+  -hdr_6x6 / -astc_hdr_6x6            ASTC HDR 6x6 (standard / RDO)
+  -hdr_6x6i / -uastc_hdr_6x6          UASTC HDR 6x6i (supercompressed)
 
- -info: Display high-level information about a .basis/.KTX2 file
- 
- -validate: Validate and display information about a .basis/.KTX2 file
-  
- -compare: Compare two LDR PNG/BMP/TGA/JPG/QOI images specified with -file,
-  output PSNR and SSIM statistics and RGB/A delta images
+Core options (accept -opt or --opt):
+  -quality <1-100>     Set quality vs. size (ETC1S, UASTC 4x4 RDO, XUASTC DCT,
+                       XUBC7, HDR 6x6/6x6i; 100=max; legacy ETC1S -q <1-255>)
+  -effort <0-10>       Set speed vs. quality across codecs (0=fast, 10=slowest)
+  -lrdo <0-100>        Set lossy RDO (rate-distortion opt.; 0=off): XUASTC/ASTC
+                       LDR and XUBC7
+  -file <path>         Specify input image (optional prefix; @listfile OK)
+  -alpha_file <path>   Specify separate alpha image (LDR only, paired in order)
+  -output_file <path>  Set output filename (-output_path <dir> sets output dir)
+  -stats / -debug      Quality metrics (also LDR .ktx2 -unpack) / debug output
+  -verbose / -quiet    Enable -debug -stats / suppress status output
+  -srgb / -linear      Set colorspace & transfer function (default: LDR sRGB)
+  -normal_map          Tune for normal maps (-linear, no RDO/deblocking)
+  -mipmap              Generate mipmaps (see -help mipmap for filters/resize)
+  -y_flip              Flip source images vertically before compression
+  -ktx2 / -basis       Select output container format (default: .ktx2)
+  -tex_type <type>     Set type: 2d, 2darray, 3d, cubemap, video
+                       (shorthands: -cubemap / -tex_array)
+  -max_threads <N>     Limit total threads (-no_multithreading disables)
+@@SHORT_END
 
- -compare_hdr: Compare two HDR .EXR/.HDR images specified with -file, output
-  PSNR statistics and RGB delta images
+@@TOPIC general | Intro, I/O, containers, colorspace, channels, threading, OpenCL | options,core,io,ktx2,basis
 
- -tonemap: Tonemap an HDR or EXR image to PNG at multiple exposures, use -file
-  to specify filename
-
- -peek_astc: Read an .astc file and calculate statistics (for testing/dev)
-
- -version or --version: Print version and exit
+The default processing mode is compression of one or more .png/.tga/.jpg/.qoi/
+.webp/.dds/.exr/.hdr files to an LDR or HDR .ktx2 file. (See -help transcode,
+-help dds, and -help tools for alternate modes.)
 
 --- Intro:
 
 This tool compresses LDR/SDR and HDR images and textures to a Basis Universal
 supercompressed GPU texture, which can be written to supercompressed .basis or
-standard .KTX2 files. It supports a number of SDR and HDR codecs, each with
-different quality, transcoding performance, and bitrate tradeoffs. A SDR/HDR
+standard .ktx2 files. It supports a number of SDR and HDR codecs, each with
+different quality, transcoding performance, and bitrate tradeoffs. An SDR/HDR
 mipmap generator is also included. This tool can also examine and
-unpack .KTX2/.basis files to .PNG, .KTX (v1), .ASTC, or .DDS files using its
+unpack .ktx2/.basis files to .png, .ktx (v1), .astc, or .dds files using its
 single source file transcoder library.
 
+The transcoder also reads standard uncompressed or Zstd-supercompressed .ktx2
+files holding ASTC LDR 4x4-12x12, BC1-BC5/BC7 (UNORM/sRGB), BC6H UFLOAT, or
+ASTC HDR 4x4-12x12 SFLOAT block data (e.g. from Khronos KTX-Software) for
+-info, -validate, -unpack, and -export_dds/-export_ktx. Companion tools:
+basisu_pack (write standard BC/ASTC/ETC/PVRTC1 .ktx2/.dds/.ktx/.astc files),
+basisu_unpack (dedicated unpack/inspect, incl. .pvr & 16-bit/signed), and
+basisu_image (fast real-time direct image -> GPU transcoding, incl. JXL/GIF).
+
+Options may be given in either -opt or Unix-style --opt form.
+
 The list of supported texture/supercompressed texture codecs:
- -LDR: ETC1S (SDR default), RDO UASTC LDR 4x4, ASTC or XUASTC LDR 4x4-12x12
+ -LDR: ETC1S (SDR default), RDO UASTC LDR 4x4, ASTC or XUASTC LDR 4x4-12x12,
+       XUBC7 (supercompressed BC7)
  -HDR: UASTC HDR 4x4 (HDR default), RDO ASTC HDR 6x6, UASTC HDR 6x6
- 
-RDO=Rate-Distortion Optimization. Two key parameters (quality and effort) have
-been unified across all the codecs:
 
-- The -quality X parameter, where X ranges from [0, 100], controls the
-compression quality vs. bitrate (output file size) tradeoff for those codecs
-supporting supercompression or RDO (Rate-distortion optimization). 100=max
-quality, and lower levels produce smaller files with more distortion.
+RDO=Rate-Distortion Optimization. Two unified controls apply across codecs:
 
-- The -effort X parameter, where X ranges from [0, 10], controls the
-compression speed (and max CPU usage) vs. max achievable quality tradeoff.
-Low efforts result in more distortion/artifacts, but faster compression. Lower
-efforts result in less utilization of the underlying GPU block format's
-capabilities.
+- -quality X [1, 100]: Controls output distortion vs. bitrate (file size / bpp)
+  for codecs supporting supercompression or RDO. 100=max quality (lowest
+  distortion achievable at the current effort); lower values make smaller files
+  with more distortion.
 
-Key Definitions: 
-"Quality" controls the explicit tradeoff between output distortion and output
-file bitrate (in bits per pixel or target). At max quality (100) each
-compressor will output the lowest distortion it's capable of at its currently
-configured effort level.
+- -effort X [0, 10]: Controls compression speed (CPU time) vs. max achievable
+  quality. Low effort (0=fastest) only targets basic block features and can be
+  brittle on tough content; higher effort (10=extremely slow) explores more of
+  the target GPU block format's capabilities.
 
-"Effort" controls how intensely a compressor uses the CPU to focus on each
-block format's encoding capabilities. Low effort levels only target a set of
-core or basic capabilities (specific to each output target format), while
-higher effort levels allow each compressor to explore more of each target's
-features (at the cost of higher CPU time). Lower effort levels result in more
-brittle compression (higher distortion on tough image/texture features).
-Effort=0 fastest compression, effort=10=extremely slow.
-
-Unless an explicit mode is specified, if one or more files have the .basis
-or .KTX2 extension this tool defaults to unpack mode.
+Unless an explicit mode is specified, if one or more files have the .basis,
+.ktx2, or .ktx (KTX1) extension this tool defaults to unpack mode. (KTX1 files
+can't be unpacked -- they error with a pointer to -info/-ktx_info. A bare .dds
+is treated as a compress SOURCE, not unpacked; use -unpack for it.)
 
 By default, the compressor assumes the input is in the sRGB colorspace (like
 typical photos/albedo textures). If the input is NOT sRGB (like a normal map),
 be sure to specify -linear for less artifacts. Depending on the content type,
 some experimentation may be needed.
 
-The TinyEXR library is used to read .EXR images. Crucially, this small library
-does not support all .EXR compression methods. For unsupported images, you can
-use a tool like ImageMagick to convert them to uncompressed .EXR.
-
-For .DDS source files: Mipmapped or plain 2D textures (but not cubemaps) are
-supported. Only uncompressed 32-bit RGBA/BGRA, half float RGBA, or float
-RGBA .DDS files are supported. In -tex_array mode, if a .DDS file is specified,
-all source files must be in .DDS format.
+The TinyEXR library is used to read .exr images. Crucially, this small library
+does not support all .exr compression methods. For unsupported images, you can
+use a tool like ImageMagick to convert them to uncompressed .exr.
 
 Filenames prefixed with a @ symbol are read as filename listing files. Listing
-text files specify which actual filenames to process (one filename per line).
+text files specify which actual filenames to process (one filename per line),
+in ASCII, UTF-8, or UTF-16 with a byte order mark.
 
 --- High-Level Texture Mode (Codec) Selection:
 
@@ -96,71 +123,105 @@ text files specify which actual filenames to process (one filename per line).
     (texture video) with skip blocks (Conditional Replenishment), with global
     codebooks shared across all frames.
 
- 2. -uastc/-uastc_ldr: UASTC LDR 4x4. Encode to UASTC LDR 4x4, a custom high
-    quality virtual texture format designed for fast transcoding to numerous
-    GPU texture formats. Roughly 5-8 bpp. Supports RDO encoding using -lambda X
-    option - see options below. In this mode the multi-target compressor
-    optimizes for a balance of transcoded ASTC 4x4 LDR and BC7 quality.
+ 2. -uastc/-uastc_ldr: Encode to UASTC LDR 4x4, a custom high-quality virtual
+    texture format designed for fast transcoding to numerous GPU texture
+    formats. Roughly 5-8 bpp. Supports RDO encoding using -lambda X (see -help
+    uastc). The multi-target compressor balances transcoded ASTC 4x4 LDR and
+    BC7 quality.
 
- 3. -hdr/-hdr_4x4: UASTC HDR 4x4. Encode input as UASTC HDR 4x4 (the default if
-    any input file has the .EXR or .HDR extension, or if any .DDS file is HDR).
-    Output is standard, but constrained, ASTC HDR 4x4. Roughly 5-8 bpp. In this
-    mode the dual-target compressor optimizes for a balance of transcoded ASTC
-    4x4 HDR and BC6H quality.
+ 3. -hdr/-hdr_4x4: Encode to UASTC HDR 4x4 (default if any input is .exr,
+    .hdr, or an HDR .dds). With HDR inputs, an LDR format option is replaced
+    by this with a warning (-xubc7 is an error). Output is standard, but
+    constrained, ASTC HDR 4x4 (~5-8 bpp); the dual-target compressor balances
+    transcoded ASTC 4x4 HDR and BC6H quality.
 
- 4. -hdr_6x6: ASTC HDR 6x6. Encode input as RDO or highest quality standard
-    ASTC HDR 6x6. Use -quality (preferred) or -lambda X (low-level, try
-    100-20000 or higher) option to enable RDO ASTC HDR 6x6, where x controls
-    the quality vs. size tradeoff. Roughly 1.2-3.2 bpp.
+ 4. -hdr_6x6: Encode to standard ASTC HDR 6x6 (~1.2-3.2 bpp), highest quality
+    or RDO. Use -quality (preferred) or -lambda X (low-level, try 100-20000 or
+    higher) to enable RDO and control the quality vs. size tradeoff.
 
- 5. -hdr_6x6i: UASTC HDR 6x6. Encode input as supercompressed UASTC HDR 6x6
-    intermediate. Use -quality (preferred) or -lambda X (low-level, try
-    100-20000 or higher) option to enable RDO UASTC HDR 6x6, where x controls
-    the quality vs. size tradeoff. Roughly 1-3.2 bpp.
+ 5. -hdr_6x6i: Encode to supercompressed UASTC HDR 6x6 intermediate
+    (~1-3.2 bpp). Use -quality (preferred) or -lambda X (low-level, try
+    100-20000 or higher) to enable RDO and control quality vs. size.
 
- 6. XUASTC LDR 4x4-12x12: -ldr_4x4i, -ldr_5x4i, -ldr_5x5i, -ldr_6x5i,
-    -ldr_6x6i, -ldr_8x5i, -ldr_8x6i, -ldr_10x5i, -ldr_10x6i, -ldr_8x8i,
-    -ldr_10x8i, -ldr_10x10i, -ldr_12x10i, -ldr_12x12i:
+ 6. XUASTC LDR 4x4-12x12: -xuastc_4x4..12x12 (aliases -ldr_4x4i, -ldr_5x4i,
+    -ldr_5x5i, -ldr_6x5i, -ldr_6x6i, -ldr_8x5i, -ldr_8x6i, -ldr_10x5i,
+    -ldr_10x6i, -ldr_8x8i, -ldr_10x8i, -ldr_10x10i, -ldr_12x10i, -ldr_12x12i):
     Compress to supercompressed XUASTC LDR/SDR using the specific
-    ASTC block size. See additional ASTC/XUASTC LDR specific options
-    (-effort, -quality, -xy, -ts, -tl, etc.) below. Roughly .3-5.7 bpp
+    ASTC block size. See -help xuastc for additional ASTC/XUASTC LDR options
+    (-effort, -quality, -lrdo, -ts, -tl, etc.). Roughly .3-5.7 bpp
 
  7. ASTC LDR 4x4-12x12: -ldr_4x4, -ldr_5x4, -ldr_5x5, -ldr_6x5, -ldr_6x6,
     -ldr_8x5, -ldr_8x6, -ldr_10x5, -ldr_10x6, -ldr_8x8, -ldr_10x8,
     -ldr_10x10, -ldr_12x10, -ldr_12x12:
-    Compress to standard or ZStd supercompressed ASTC LDR/SDR using
-    the specific ASTC block size. See additional ASTC LDR specific
-    options (-effort, -quality, -xy, -ts, -tl, etc.) below. .89-8 bpp before
-    ZStd compression.
+    Compress to standard or Zstd supercompressed ASTC LDR/SDR using
+    the specific ASTC block size. See -help xuastc for additional ASTC LDR
+    options (-effort, -lrdo, -ts, -tl, etc.). .89-8 bpp
+    before Zstd compression; -lrdo makes the Zstd-compressed file smaller.
+
+ 8. XUBC7: -xubc7. Lossless or lossy supercompressed BC7 (LDR). See
+    -help uastc (or -help xubc7) for all -xubc7_* options.
 
 --- Tool Options:
 
- -ktx2: Write .KTX2 files (the default). By default, UASTC LDR/HDR 4x4 and ASTC
-  6x6 files will be compressed using Zstandard unless -ktx2_no_zstandard is
-  specified.
+ -ktx2: Write .ktx2 files (the default). UASTC LDR/HDR 4x4 and ASTC 6x6 files
+  use Zstandard compression unless -ktx2_no_zstandard is specified.
 
- -basis: Write .basis files instead of .KTX2 files.
+ -basis: Write .basis files instead of .ktx2 files.
 
- -file filename.png/tga/jpg/qoi/exr/hdr: Input image filename, multiple images
-  are OK, use -file X for each input filename (prefixing input filenames
-  with -file is optional)
+ -file filename.png/tga/jpg/qoi/webp/dds/exr/hdr: Input image filename,
+  multiple images are OK, use -file X for each input filename (prefixing input
+  filenames with -file is optional). .webp: still images only (lossless or
+  lossy); not supported: animated .webp, and lossless .webp with metadata
+  (ICC/EXIF/XMP, i.e. an extended VP8X header)
 
- -alpha_file filename.png/tga/jpg/qoi: Input alpha image filename, multiple
-  images are OK, use -file X for each input filename (must be paired
-  with -file), images converted to REC709 grayscale and used as input alpha
+ -alpha_file filename.png/tga/jpg/qoi/webp: Input alpha image filename,
+  multiple images are OK (paired positionally with input images); images are
+  converted to REC709 grayscale and used as input alpha. LDR output only: an
+  error with HDR output (HDR has no alpha).
 
- -output_file filename: Output .basis/.KTX2 filename
+ -quiet or -no_status_output: Disable compressor's status output to stdout
+  (warnings, on stdout, and errors, on stderr, always print)
 
- -output_path: Output .basis/.KTX2 files to specified directory.
+ -output_file <path> (alias -out_file): Output .basis/.ktx2 filename
 
- -debug or -verbose: Enable codec debug print to stdout (slightly slower).
+ -output_path <dir> (alias -out_path): Write output files to this directory,
+  which must already exist. Used by compression, -dds,
+  -export_dds/-export_ktx, -unpack, -tonemap, -compare and -combine; ignored
+  (with a warning) when -output_file is given. An output that would overwrite
+  one of the input files is refused.
+
+ -debug: Enable codec debug print to stdout (slightly slower).
+
+ -verbose: Shorthand for -debug -stats (debug output plus quality metrics).
 
  -debug_images: Enable codec debug images (much slower).
 
- -stats: Compute and display image quality metrics (slightly to much slower).
+ -stats (alias -image_stats): Compute and display image quality metrics
+  (slightly to much slower). Also works with -unpack and -validate on LDR .ktx2
+  files to print per-format PSNR stats (RGB/RGBA/A/Y and R/RG) vs. RGBA32.
+
+ -no_stats: Disable image quality metrics (overrides -verbose/-csv_file).
+
+ -fast_metrics / -no_fast_metrics: Force the optimized/SIMD LDR PSNR and
+  PSNR-HVS/HVS-M metrics path on (-fast_metrics, enabled by default) or off
+  (-no_fast_metrics, original reference oracle). 0-ULP exact on standard
+  IEEE-754 float32 builds (LDR PSNR is 0-ULP everywhere; Win32 x86 /arch:SSE2
+  keeps HVS 0-ULP and relaxes Oracle 1 HVS-M to <= 1e-8 + 1e-7*max; full x87
+  or FMA-contracting builds relax HVS/HVS-M to <= 1e-4 + 1e-4*max). Also
+  applies to -compare and -compare_hvs.
+
+ -verify_fast_metrics: Run both the reference oracle and fast LDR PSNR /
+  PSNR-HVS metrics and fail on unexpected mismatches (LDR only, ignored for
+  HDR; requires -stats on compression paths, works without -stats on
+  -compare / -compare_hvs).
+
+ -validate_output: Validate output texture data after compression.
+
+ -csv_file filename.csv: Log image quality metrics to a CSV file (also enables
+  -stats computation).
 
  -individual: Process input images individually and output
-  multiple .basis/.KTX2 files (not as a texture array - this is now the default
+  multiple .basis/.ktx2 files (not as a texture array - this is now the default
   as of v1.16)
 
  -parallel: Compress multiple textures simultaneously (one per thread), instead
@@ -169,42 +230,123 @@ text files specify which actual filenames to process (one filename per line).
 
  -linear: Use linear colorspace metrics (instead of the default sRGB or scaled
   RGB for HDR), write linear transfer function setting to KTX2/basis file, and
-  by default linear (not sRGB) mipmap filtering (unless overridden). Same
-  as -tl.
+  by default linear (not sRGB) mipmap filtering (unless overridden). Also sets
+  the LDR channel weights to 1,1,1,1. Same as -tl.
 
  -srgb: Use sRGB colorspace metrics, write sRGB transfer function setting to
   KTX2/basis file, and by default use sRGB mipmap filtering (unless
-  overridden). Same as -ts.
+  overridden). Also sets the LDR channel weights to 9,11,1,11. Same as -ts.
+
+ -lrdo X (aliases -xuastc_rdo[_level], -xubc7_rdo[_level]): Lossy
+  rate-distortion optimization level [0,100] (0=off/default, 50=balanced,
+  100=strongest/smallest). Higher values reduce file size at the cost of more
+  distortion. Supported by:
+  - XUASTC LDR 4x4-12x12 (all profiles: -xuastc_arith, -xuastc_hybrid,
+    -xuastc_zstd): RDO block/weight choices for smaller supercompressed output.
+  - ASTC LDR 4x4-12x12: LZ-RDO optimizing ASTC blocks for Zstd compression.
+  - XUBC7: XUBC7 RDO. (Ignored by other formats.)
 
  -tex_type <2d, 2darray, 3d, video, cubemap>: Set Basis file header's texture
-  type field. Cubemap arrays require multiples of 6 images, in X+, X-, Y+, Y-,
-  Z+, Z- order, each image must be the same resolutions. 2d=arbitrary 2D
-  images, 2darray=2D array, 3D=volume texture slices, video=video frames,
-  cubemap=array of faces. For 2darray/3d/cubemaps/video, each source image's
-  dimensions and # of mipmap levels must be the same. For video, the .basis
-  file will be written with the first frame being an I-Frame, and subsequent
-  frames being P-Frames (using conditional replenishment). Playback must always
-  occur in order from first to last image.
+  type field. 2d=arbitrary 2D images, 2darray=2D array, 3d=volume texture
+  slices, video=video frames, cubemap=array of faces (multiples of 6 images in
+  X+, X-, Y+, Y-, Z+, Z- order). For 2darray/3d/cubemap/video, all inputs must
+  have the same dimensions and # of mipmap levels. For ETC1S video, frame 0 is
+  an I-Frame and subsequent frames are P-Frames (conditional replenishment),
+  so playback must occur in order from first to last; all other formats encode
+  every frame independently.
 
  -cubemap: same as -tex_type cubemap
 
  -tex_array: Process input images as a single texture array and write a
-  single .basis/.KTX2 file (the former default before v1.16)
+  single .basis/.ktx2 file (the former default before v1.16)
 
- -fuzz_testing: Use with -validate: Disables CRC16 validation of file contents
-  before transcoding
+ -multifile_printf <fmt>: printf() format string to compose multiple filenames
 
- -multifile_printf: printf() format string to use to compose multiple filenames
-
- -multifile_first: The index of the first file to process, default is 0 (must
+ -multifile_first <N>: Index of the first file to process, default is 0 (must
   specify -multifile_printf and -multifile_num)
 
- -multifile_num: The total number of files to process.
+ -multifile_num <N>: Total number of files to process (1-65536).
 
  -opencl: Enable OpenCL usage (currently only accelerates ETC1S encoding)
 
  -opencl_serialize: Serialize all calls to the OpenCL driver (to work around
   buggy drivers, only useful with -parallel)
+
+ -help [topic|all] (or -h, --help, -?, -help_all): Print short help, a single
+  help topic, or the complete reference manual and exit.
+
+ -version: Print version and exit
+
+ -y_flip: Flip input images vertically before compression (sets KTXorientation
+  "ru" in .ktx2 except cubemaps, and the Y-flipped flag in .basis).
+
+ -normal_map or -texture: Tune for normal maps/non-color data: implies -linear,
+  disables ETC1S endpoint/selector RDO, and disables ASTC/XUASTC LDR sharpening
+  and deblocking.
+
+ -photo: Tune for photographic content (the codec defaults): sRGB metrics,
+  endpoint+selector RDO on, sRGB channel weights, sharpening off,
+  -xuastc_deblocking_largest. Opposite of -normal_map/-texture.
+
+ -no_alpha: Always output non-alpha basis files, even if any input has alpha
+
+ -force_alpha: Always output alpha basis files, even if no input has alpha
+
+ -separate_rg_to_color_alpha: Separate R,G to RGB,A for XY normal maps (same as
+  -swizzle rrrg; ignored with warning on 2-channel -dds BC5/R8G8).
+
+ -swizzle rgba: Specify swizzle for the 4 input color channels using r, g, b
+  and a (the -separate_rg_to_color_alpha flag is equivalent to rrrg)
+
+ -renorm: Renormalize input RGB normals to unit length before compression (run
+  after resizing/padding and before -swizzle/-separate_rg_to_color_alpha).
+
+ -no_multithreading (aliases -no_threading, -no_threads): Disable
+  multithreading
+
+ -max_threads X: Use at most X threads total when multithreading is enabled
+  (this includes the main thread)
+
+ -wasi_threads <N>: Set thread count (default=8; only used in WASI threading
+  builds).
+
+ -no_simd (alias -no_sse): Forbid all optional SIMD
+  (SSE/AVX2/AVX-512/NEON/WASM SIMD) instruction set usage (default output
+  matches SIMD across tested codecs; see -allow_non_deterministic for
+  optional faster non-bit-exact scalar/AVX2 paths).
+
+ -allow_non_deterministic: Permit faster encoder backends that are NOT
+  bit-exact across different CPUs/ISAs or vs. -no_simd (default: off).
+  Currently allows astcg (ASTC LDR & XUASTC LDR) to use 8-wide AVX2 on
+  AVX2 CPUs when SIMD is enabled, or legacy 1-wide scalar (scalar_1x)
+  when running in scalar/-no_simd mode.
+
+ -ktx2_animdata_duration X: Set KTX2animData duration field to integer value X
+  (only valid/useful for -tex_type video, default is 1)
+
+ -ktx2_animdata_timescale X: Set KTX2animData timescale field to integer value
+  X (only valid/useful for -tex_type video, default is 15)
+
+ -ktx2_animdata_loopcount X: Set KTX2animData loopcount field to integer value
+  X (only valid/useful for -tex_type video, default is 0)
+
+ -framerate X: Set framerate in .basis header to X frames/sec.
+
+ -ktx2_no_zstandard: Don't compress UASTC texture data using Zstandard -- store
+  it uncompressed instead.
+
+ -ktx2_zstandard_level X: Set Zstandard compression level to X (see Zstandard
+  documentation, default level is 6)
+
+--- Low-Level .basis Header Fields:
+
+ -userdata0 X: Set 32-bit userdata0 field in Basis file header to X (X is a
+  signed 32-bit int)
+
+ -userdata1 X: Set 32-bit userdata1 field in Basis file header to X (X is a
+  signed 32-bit int)
+
+@@TOPIC etc1s | ETC1S LDR options, codebooks, backend RDO, texture video | video
 
 --- ETC1S specific options (-etc1s - the LDR/SDR default):
 
@@ -212,18 +354,73 @@ text files specify which actual filenames to process (one filename per line).
 
  -q X: Low-level ETC1S quality level, 1-255, default is 128, lower=better
   compression/lower quality/faster, higher=less compression/higher
-  quality/slower, default is 128. For even higher quality,
-  use -max_endpoints/-max_selectors. (-quality is preferred.)
+  quality/slower. For even higher quality, use -max_endpoints/-max_selectors.
+  (-quality is preferred.)
 
  -comp_level X: Low-level ETC1S speed vs. quality tradeoff. Range is 0-6,
   default is 1. Higher values=MUCH slower, but slightly higher quality. Higher
   levels intended for videos. (-effort is preferred.)
 
- -max_endpoints X: ETC1S: Manually set the max number of color endpoint
-  clusters from 1-16128, use instead of -q
+ -max_endpoints X: Manually set the max number of color endpoint clusters from
+  1-16128; use instead of -q (must be given with -max_selectors).
 
- -max_selectors X: ETC1S: Manually set the max number of color selector
-  clusters from 1-16128, use instead of -q
+ -max_selectors X: Manually set the max number of color selector clusters from
+  1-16128; use instead of -q (must be given with -max_endpoints).
+
+ -disable_hierarchical_endpoint_codebooks: Disable hierarchical endpoint
+  codebook usage (slower, but higher quality on some compression levels).
+
+ -validate_etc1s: Validate internal ETC1S compressor data structures during
+  compression (slower, intended for development).
+
+--- Low-Level ETC1S Backend Endpoint/Selector RDO Codec Options:
+
+ -no_selector_rdo: Disable backend selector rate-distortion optimizations
+  (slightly faster, less noisy output, but lower quality per output bit).
+
+ -selector_rdo_thresh X: Set selector RDO quality threshold (default 1.25;
+  lower=higher quality but lower quality per output bit; try 1.0-3.0).
+
+ -no_endpoint_rdo: Disable backend endpoint rate-distortion optimizations
+  (slightly faster, less noisy output, but lower quality per output bit).
+
+ -endpoint_rdo_thresh X: Set endpoint RDO quality threshold (default 1.5;
+  lower=higher quality but lower quality per output bit; try 1.0-3.0).
+
+--- ETC1S Texture Video Notes:
+
+Use -comp_level 2 or higher for better codebook generation, specify large
+codebooks with -max_endpoints and -max_selectors, and lower
+-endpoint_rdo_thresh to around 1.25. Videos support mipmaps and alpha, use
+an I-Frame on frame 0 and conditional-replenishment P-Frames after, and must
+be played back in first-to-last frame order.
+
+--- Low-Level ETC1S Compression (Effort) Level (-comp_level X) Details:
+
+Controls ETC1S speed vs. quality (use -q for quality vs. compressed size):
+
+ - Level 0: Fastest, marginal quality, can be brittle on complex images.
+   Avg. Y dB: 35.45.
+
+ - Level 1: Hierarchical codebook search, faster ETC1S encoding. 36.87 dB,
+   ~1.4x slower vs. level 0 (default).
+
+ - Level 2: Use this or higher for video. Hierarchical codebook search.
+   36.87 dB, ~1.4x slower vs. level 0 (v1.12 default).
+
+ - Level 3: Full codebook search. 37.13 dB, ~1.8x slower vs. level 0
+   (initial release default).
+
+ - Level 4: Hierarchical codebook search, codebook k-means iterations.
+   37.15 dB, ~4x slower vs. level 0.
+
+ - Level 5: Full codebook search, codebook k-means iterations. 37.41 dB,
+   ~5.5x slower vs. level 0.
+
+ - Level 6: Full codebook search, 2x k-means iterations, best ETC1 endpoint
+   opt. 37.43 dB, ~12x slower vs. level 0.
+
+@@TOPIC uastc | UASTC LDR 4x4, UASTC RDO, and XUBC7 options | uastc_ldr,xubc7,bc7
 
 --- UASTC LDR/HDR 4x4 specific options (-uastc or -uastc_ldr):
 
@@ -234,18 +431,15 @@ text files specify which actual filenames to process (one filename per line).
   much larger (~8bpp) files. (Note that UASTC LDR 4x4 .basis files must be
   losslessly compressed by the user.)
 
- -uastc_level: Set low-level UASTC LDR/HDR 4x4 encoding effort level. LDR Range
-  is [0,4], default is 2, higher=slower but higher quality. 0=fastest/lowest
-  quality, 3=slowest practical option, 4=impractically slow/highest achievable
-  quality. UASTC HDR 4x4 range is [0,4]: higher=slower, but higher quality. HDR
-  4x4 default level=1.
+ -uastc_level X: Set low-level UASTC LDR/HDR 4x4 encoding effort level [0,4]
+  (higher=slower, higher quality; LDR default=2, HDR 4x4 default=1).
+  0=fastest/lowest quality, 3=slowest practical option, 4=impractically
+  slow/highest achievable quality.
 
- -uastc_rdo_l X: Enable UASTC LDR 4x4 RDO post-processing and set the low-level
-  UASTC LDR 4x4 RDO quality scalar (lambda) to X. Lower values=higher
-  quality/larger LZ compressed files, higher values=lower quality/smaller LZ
-  compressed files. Good range to try is [.25-10]. Note: Previous versons used
-  the -uastc_rdo_q option, which was removed because the RDO algorithm was
-  changed.
+ -uastc_rdo_l X (alias -lambda X): Enable UASTC LDR 4x4 RDO post-processing
+  and set its low-level quality scalar (lambda) to X. Lower=higher quality/
+  larger LZ files, higher=lower quality/smaller LZ files. Good range to try:
+  [.25-10]. (Replaces the removed -uastc_rdo_q option.)
 
  -uastc_rdo_d X: Set UASTC LDR 4x4 RDO dictionary size in bytes. Default is
   4096, max is 65536. Lower values=faster, but less compression.
@@ -263,106 +457,64 @@ text files specify which actual filenames to process (one filename per line).
  -uastc_rdo_m: Disable RDO multithreading (slightly higher compression,
   deterministic).
 
---- UASTC HDR 4x4 specific options (-hdr or -hdr_4x4 - the HDR default):
+--- XUBC7-Specific Options (-xubc7):
 
- -hdr, -hdr_4x4, or -uastc_hdr_4x4: Enable UASTC HDR 4x4 mode
+ -xubc7: Enable lossless or lossy supercompressed BC7 (LDR). Uses -quality
+  [1,100], -effort [0,10], and -lrdo [0,100] (0=off/default, 100=aggressive).
 
- -quality X and -effort X: Set quality (1-100) and effort (0-10) levels
+ -xubc7_num_stripes [1,16] (alias -xubc7_stripes): Set encode stripe count
+  (default 8; more=better encode/decode parallelism, slightly larger file).
+  Levels < 128 texels tall are never striped; each stripe is >= 16 block rows.
+  Decodes in parallel with opt-in multithreaded transcoding.
 
- -uastc_level X: Sets the low-level UASTC HDR 4x4 compressor's effort level.
-                 Valid range is [0,4]: higher=slower but higher quality. HDR
-                 default=1. Level 0=fastest/lowest quality, 3=highest practical
-                 setting, 4=exhaustive
+ -xubc7_bc7f / -xubc7_bc7e_scalar (alias -xubc7_bc7e): Select the BC7 base
+  encoder (default bc7f=fast; bc7e_scalar=bc7e.ispc-based, slower, higher
+  quality). bc7e_scalar uses perceptual error with -srgb (default; ignores
+  -weights) or linear error with -linear (uses -weights; see -help xuastc).
 
- -hdr_uber_mode: Allow the UASTC HDR 4x4 encoder to try varying the CEM 11
-  selectors more for slightly higher quality (slower). This may negatively
-  impact BC6H quality, however.
+ -xubc7_bc7e_scalar_level [0,6] (alias -xubc7_bc7e_level): Select bc7e_scalar
+  and set its quality level (default 2).
 
- -hdr_ultra_quant: UASTC HDR 4x4: Try to find better quantized CEM 7/11
-  endpoint values (slower).
+ -xubc7_exact_opaque_alpha: Ensure opaque blocks decode alpha 255 exactly with
+  bc7f or bc7e_scalar (default off: mode 6 may decode 254 for slightly higher
+  RGB quality). For -dds BC7 output, use -bc7_exact_opaque_alpha.
 
- -hdr_favor_astc: UASTC HDR 4x4: By default the dual-target UASTC HDR 4x4
-  encoder tries to strike a balance or even slightly favor BC6H quality. If
-  this option is specified, ASTC HDR 4x4 quality is favored instead.
-
---- ASTC/UASTC HDR 6x6 specific options (-hdr_6x6 or -hdr_6x6i):
-
-Internally both modes use the same compressor which can generate either
-standard ASTC HDR 6x6 (with optional RDO) or UASTC HDR 6x6 (supercompressed
-with a custom format).
-
- -hdr_6x6 or -astc_hdr_6x6: Enable RDO ASTC HDR 6x6 mode
-
- -hdr_6x6i or -uastc_hdr_6x6: Enable UASTC HDR 6x6 mode
-
- -quality X and -effort X: Set quality (1-100) and effort (0-10) levels
-
- -lambda X: Low-level option to enable rate distortion optimization (RDO) and
-            directly control the HDR 6x6 compressor's lambda setting. The
-            higher this value, the lower the quality, but the smaller the file
-            size. Try 100-20000, or higher values on some images. Upconverted
-            SDR images can generally tolerate much higher lambda settings vs.
-            true HDR images.
-
- -hdr_6x6_level X: Low-level option to set the codec to 6x6 HDR mode (same
-            as -hdr_6x6) and controls encoder performance vs. max quality
-            tradeoff. X may range from [0,12]. Default level is 2. Higher
-            values result in better quality but slower encoding. Values above
-            10 are extremely slow.
-
- -hdr_6x6i_level X: Low-level option to set the codec to 6x6 HDR intermediate
-            mode (same as -hdr_6x6i) and controls encoder performance vs. max
-            quality tradeoff. X may range from [0,12]. Default level is 2.
-
- -rec_2020: The input image's gamut is Rec. 2020 vs. the default Rec. 709 - for
-            accurate colorspace error calculations. This value will also be
-            written to the KTX2 file's header in the DFD.
-
- -hdr_6x6_jnd
-            X, -hdr_6x6_extra_pats, -hdr_6x6_brute_force_pats,
-            -hdr_6x6_comp_levels X Y, or -hdr_6x6i_comp_levels X Y: Low-level
-            control over the encoder's configuration.
-
---- SDR/LDR->HDR upconversion options (only used when encoding to HDR formats
-from an LDR/SDR source image):
-
- -hdr_ldr_no_srgb_to_linear: If specified, LDR images will NOT be converted to
-        normalized linear light (via a sRGB->Linear conversion) during SDR->HDR
-        upconversion before compressing as HDR.
-
- -hdr_ldr_upconversion_nit_multiplier X: Specify how many nits (candelas per
-        sq. meter) LDR/SDR images are converted to after converting to linear
-        light. Default is 100 nits. Note: Previous builds used 1 nit. Common
-        values are 80-100 nits.
+@@TOPIC xuastc | XUASTC/ASTC LDR 4x4-12x12, profiles, stripes, deblocking, sizes | astc,astc_ldr,xuastc_ldr
 
 --- ASTC LDR/XUASTC LDR specific options (-ldr_4x4 or -ldr_4x4i, up to 12x12):
 
 Internally both modes (ASTC 4x4-12x12 and XUASTC 4x4-12x12) use the same
-core compressor but with different outputs. All 14 standard ASTC block 
+core compressor but with different outputs. All 14 standard ASTC block
 sizes are supported (see the list below).
+Every -xuastc_* option below also accepts a -xuastc_ldr_* alias.
+v2.5 transcoder compatibility: by default, XUASTC LDR striping and arith/hybrid
+model priming require a v3.0+ transcoder. Pass -xuastc_25_compatible (shorthand
+for -xuastc_no_stripes -xuastc_no_model_priming) to write files v2.5 transcoders
+can decode (.ktx2 output is recommended so v2.5 also honors DeblockFilterID).
 
  -ldr_4x4-12x12 or -astc_ldr_4x4-12x12: Enable ASTC LDR 4x4-12x12 mode
 
- -ldr_4x4i-12x12 or -xuastc_ldr_4x4-12x12: Enable XUASTC LDR 4x4-12x12 mode
+ -ldr_4x4i-12x12, -xuastc_4x4-12x12, or -xuastc_ldr_4x4-12x12: Enable XUASTC
+  LDR 4x4-12x12 mode
 
- -quality X: Enables lossy weight grid DCT and sets DCT quality level [1,100]
-  (defaults to no DCT). Higher=better quality, but higher bitrate. Good values
-  to try are 30-90. Default is no weight grid DCT.
+ -quality X: Enable lossy weight-grid DCT (Discrete Cosine Transform) and set
+  DCT quality [1,100] (defaults to no DCT or quality=100). Higher=better
+  quality, but higher bitrate. Good values to try are 30-90.
 
- -effort X: Set encoder effort level [1,10]: Encoding speed tradeoff,        
+ -effort X: Set encoder effort level [0,10]: Encoding speed tradeoff,
   higher=slower but potentially higher overall quality. Default=3, 10=Insane.
-  
- -xuastc_arith, -xuastc_hybrid, -xuastc_zstd: Set transcoding speed vs.
-  compression ratio tradeoff by selecting the output profile/syntax. Default
-  is -xuastc_zstd (fastest, lowest ratio). ZStd is fastest/lowest ratio, arith
-  is slowest/highest ratio (3-15% better vs. ZStd).
 
- -xy: Enables lossy supercompression using windowed/bounded RDO for extra
-  compression (default is lossless supercompression of the XUASTC texture data
-  unless DCT is enabled)
+ -xuastc_arith, -xuastc_hybrid, -xuastc_zstd: Select output profile/syntax for
+  transcoding speed vs. compression ratio. Default is -xuastc_zstd (fastest,
+  lowest ratio); -xuastc_hybrid is balanced; -xuastc_arith is slowest/highest
+  ratio (3-15% better vs. Zstd).
 
- -xyd: Disables lossy supercompression (default, but automatically enabled
-  if -quality less than 100 is specified )
+ -xy, -xyd: No longer used (the windowed RDO pass was removed); accepted and
+  ignored with a warning so old scripts still run.
+
+ -lrdo X: The LRDO level [0,100] (see -help general; larger=smaller files,
+  lower quality): lossy RDO supercompression (XUASTC LDR, all profiles), or
+  LZ-RDO (plain ASTC LDR: smaller files after Zstd).
 
  -xs: Force disable 2-3 subset usage in all effort levels (lower quality but
   faster compression and faster transcoding to BC7 at certain block sizes)
@@ -370,217 +522,525 @@ sizes are supported (see the list below).
  -xp: Force disable RGB dual plane usage in all effort levels (lower quality
   but faster compression and faster transcoding to BC7 at certain block sizes)
 
- -ts: Use LDR sRGB ASTC decoding profile - the default. This parameter should
-  match how the developer will decode or sample the ASTC texture data. Inverse
-  of -tl. Same as -srgb.
+ -xsu, -xpu: Inverses of -xs/-xp - force-enable 2-3 subset usage / RGB dual
+  plane, respectively.
 
- -tl: Use LDR Linear ASTC decoding profile. Inverse of -ts. Same as -linear.
+ -ts: Alias of -srgb. Also selects the sRGB ASTC decoding profile (default),
+  which should match how the developer decodes or samples the ASTC texture.
 
- -weights X Y Z W: Set unsigned integer channel error weights. Defaults are
-  1,1,1,1. Useful to favor certain channels during compression.
+ -tl: Alias of -linear. Also selects the linear LDR ASTC decoding profile.
 
- -ls_min_psnr X, -ls_min_alpha_psnr X, -ls_thresh_psnr X, -ls_thresh_alpha_psnr
-  X, -ls_thresh_edge_psnr X, -ls_thresh_edge_alpha_psnr X: Windowed/bounded RDO
-  settings (Lossy supercompression must be enabled, or -xy.)
+ -weights X Y Z W (alias -xuastc_weights): Set unsigned integer channel error
+  weights, 1-256 each (values outside are clamped). Default is 9,11,1,11
+  (sRGB); -linear or -normal_map reset to 1,1,1,1 (pass -weights after them).
+  Used by ASTC/XUASTC LDR, XUBC7, and bc7e_scalar with -linear.
 
  -xuastc_blurring: Experimental - enable blurred block candidates (MUCH slower
   compression, higher quality).
 
+ -xuastc_sharpen X: Enable pre-compression linear-luminance unsharp-mask
+  sharpening with amount X [0,10] (higher=sharper, more artifacts; default off,
+  API default 1.5, CLI requires X; 0 or -xuastc_no_sharpen disables).
+
+ -xuastc_sharpen_sigma X: Set Gaussian blur sigma in pixels [0.1,16.0] for
+  -xuastc_sharpen (default 1.5).
+
+ -xuastc_heavy_subset_usage, -xuastc_no_heavy_subset_usage: Enable/disable
+  heavier 2-3 subset usage (experimental, much slower, higher quality; disabled
+  by default).
+
+ -xuastc_max_stripes X: Split large levels into up to X [2,16] stripes for
+  parallel decoding across all profiles (default 8; 0/1 disables; small levels
+  stay unsplit). Also caps stripe count for plain ASTC LDR -lrdo.
+
+ -xuastc_force_stripes X: Force up to X [1,16] stripes per level (0=auto,
+  1=unsplit; tiny levels may get fewer). Ignored if striping is disabled.
+
+ -xuastc_no_stripes: Disable striping (same as -xuastc_max_stripes 0; needed
+  for v2.5 transcoder compatibility).
+
+ -xuastc_no_model_priming: Disable arithmetic model priming for -xuastc_arith
+  and -xuastc_hybrid (slightly larger files; needed with -xuastc_no_stripes
+  for v2.5 transcoders; Zstd profile is never primed).
+
+ -xuastc_25_compatible: Alias for -xuastc_no_stripes -xuastc_no_model_priming.
+  Disables v3.0 striping and arithmetic model priming so v2.5 transcoders can
+  decode the output (works with -xuastc_zstd, -xuastc_hybrid, -xuastc_arith).
+
+Encode-time deblocking (XUASTC LDR and ASTC LDR): control SCD (extra encoder
+passes that reduce block-edge visibility) and the post-decode deblocking
+filter assumed during compression. When the filter is assumed, the file
+(.basis or .ktx2) gets a DeblockFilterID key, and by default the transcoder
+deblocks files with that key (see -transcode_no_deblocking). Default is
+-xuastc_deblocking_largest.
+
+ -xuastc_no_deblocking: Disable both SCD and filtering.
+
+ -xuastc_deblocking_largest: Use SCD and filtering on block sizes of 10x8 and
+  larger, and also on 8x5, 8x6, 10x5, 10x6 and 8x8 when -lrdo is above 20 or
+  XUASTC LDR -quality is 1-59 (-lrdo: XUASTC/ASTC LDR; -quality: XUASTC only).
+
+ -xuastc_deblocking_all: Use SCD and filtering on all block sizes.
+
+ -xuastc_deblocking_scd_no_filtering: Use SCD only, no filtering.
+
+ -xuastc_deblocking_no_scd_filtering_largest: No SCD, filter 10x8 and larger.
+
+ -xuastc_deblocking_no_scd_filtering_all: No SCD, filter all block sizes.
+
+ -xuastc_deblocking_num_passes X: Set number of deblocking filter passes
+  [2,256].
+
+Internal ASTC encoder selection (advanced/experimental):
+ -xuastc_use_auto_comp: Auto selection (default, same as -xuastc_use_astcg).
+ -xuastc_use_astcg: Use the astcg encoder (default 4-wide path matches
+  across SSE4.1, NEON, WASM SIMD128, and scalar/-no_simd; pass
+  -allow_non_deterministic to permit faster non-bit-exact AVX2/scalar_1x).
+ -xuastc_use_astcf: Use the astcf encoder.
+ -xuastc_use_basisu: Use the built-in basisu ASTC encoder.
+ -xuastc_use_astcf_astcg: Try astcf + astcg, keep best per block (no basisu).
+ -xuastc_use_auto_basisu_astcf: Legacy auto (basisu/astcf by effort/size/alpha,
+  never uses astcg).
+ -xuastc_merge_astcf: Try basisu + astcf, keep best result per block.
+ -xuastc_merge_astcg: Try basisu + astcg, keep best result per block.
+ -xuastc_merge_all: Try astcg + astcf + basisu, keep best result per block.
+
 These modes support all the standard ASTC block sizes. The larger the block
 size, the lower the bitrate on disk and in memory, but the more noticeable the
-artifacts. Some block sizes (4x4, 6x6, and 8x6) have specially optimized direct
-transcoding paths to BC7. For faster direct BC7 transcoding at these block
-sizes, disable RGB dual plane (-xp) and subset usage (-xs).
+artifacts. Some block sizes (4x4, 6x6, 8x6, 8x8, and 12x12) have specially
+optimized direct transcoding paths to BC7 (only used when not deblocking;
+12x12 is deblocked by default). For faster direct BC7 transcoding
+at these block sizes, disable RGB dual plane (-xp) and subset usage (-xs).
 
-  Block Size 	Base/Memory Size
-  1. 4x4    	8.00 bpp
-  2. 5x4    	6.40 bpp
-  3. 5x5    	5.12 bpp
-  4. 6x5    	4.27 bpp
-  5. 6x6    	3.56 bpp
-  6. 8x5    	3.20 bpp
-  7. 8x6    	2.67 bpp
-  8. 10x5   	2.56 bpp
-  9. 10x6   	2.13 bpp
- 10. 8x8    	2.00 bpp
- 11. 10x8   	1.60 bpp
- 12. 10x10  	1.28 bpp
- 13. 12x10  	1.07 bpp
- 14. 12x12  	0.89 bpp
+  Block Size   Base/Memory Size
+   1. 4x4      8.00 bpp
+   2. 5x4      6.40 bpp
+   3. 5x5      5.12 bpp
+   4. 6x5      4.27 bpp
+   5. 6x6      3.56 bpp
+   6. 8x5      3.20 bpp
+   7. 8x6      2.67 bpp
+   8. 10x5     2.56 bpp
+   9. 10x6     2.13 bpp
+  10. 8x8      2.00 bpp
+  11. 10x8     1.60 bpp
+  12. 10x10    1.28 bpp
+  13. 12x10    1.07 bpp
+  14. 12x12    0.89 bpp
 
---- More options:
+@@TOPIC hdr | UASTC HDR 4x4, ASTC/UASTC HDR 6x6, SDR->HDR upconversion | hdr4x4,hdr6x6,uastc_hdr,exr
 
- -test: Run an automated LDR ETC1S/UASTC LDR 4x4 encoding and transcoding test.
-  Returns EXIT_FAILURE on any failures.
+--- UASTC HDR 4x4-Specific Options (-hdr or -hdr_4x4; HDR default):
 
- -test_hdr_4x4/-test_hdr_6x6/-test_hdr_6x6i: Run automated UASTC HDR encoding
-  and transcoding tests. Returns EXIT_FAILURE on any failures.
+ -hdr, -hdr_4x4, or -uastc_hdr_4x4: Enable UASTC HDR 4x4 mode.
 
- -test_xuastc: Run an automated XUASTC LDR encoding and transcoding test.
-  Returns EXIT_FAILURE on any failures.
+ -quality X and -effort X: Set quality (1-100) and effort (0-10) levels.
 
- -test_dir: Optional directory of test files. Defaults to "../test_files".
+ -uastc_level X: Set low-level UASTC HDR 4x4 effort [0,4] (higher=slower,
+  higher quality; HDR default 1). 0=fastest/lowest quality, 3=highest
+  practical, 4=exhaustive.
 
- -y_flip: Flip input images vertically before compression
+ -hdr_uber_mode: Vary CEM 11 (ASTC Color Endpoint Mode 11) selectors more for
+  slightly higher ASTC quality (slower; may reduce BC6H quality).
 
- -normal_map: Tunes codec parameters for better quality on normal maps (linear
-  colorspace metrics, linear mipmap filtering, no selector RDO, no sRGB)
+ -hdr_ultra_quant: Search harder for better quantized CEM 7/11 endpoints
+  (slower).
 
- -no_alpha: Always output non-alpha basis files, even if one or more inputs has
-  alpha
+ -hdr_favor_astc: Favor ASTC HDR 4x4 quality over BC6H (by default the
+  dual-target encoder balances both or slightly favors BC6H).
 
- -force_alpha: Always output alpha basis files, even if no inputs has alpha
+--- ASTC/UASTC HDR 6x6-Specific Options (-hdr_6x6 or -hdr_6x6i):
 
- -separate_rg_to_color_alpha: Separate input R and G channels to RGB and A (for
-  tangent space XY normal maps)
+Both modes share one compressor that writes either standard ASTC HDR 6x6 (with
+optional RDO) or supercompressed UASTC HDR 6x6i.
 
- -swizzle rgba: Specify swizzle for the 4 input color channels using r, g, b
-  and a (the -separate_rg_to_color_alpha flag is equivalent to rrrg)
+ -hdr_6x6 or -astc_hdr_6x6: Enable standard ASTC HDR 6x6 mode (optional RDO).
 
- -renorm: Renormalize each input image before any further
-  processing/compression
+ -hdr_6x6i, -uastc_hdr_6x6, or -uastc_hdr_6x6i: Enable UASTC HDR 6x6
+  intermediate mode.
 
- -no_multithreading: Disable multithreading
+ -quality X and -effort X: Set quality (1-100) and effort (0-10) levels.
 
- -max_threads X: Use at most X threads total when multithreading is enabled
-  (this includes the main thread)
+ -lambda X: Enable rate-distortion optimization (RDO) and directly set the HDR
+  6x6 lambda (higher=smaller file, lower quality). Try 100-20000 (or higher;
+  upconverted SDR tolerates much higher lambda than true HDR).
 
- -wasi_threads: Set number of threads to use in WASI threading builds
-  (default=8, only used in WASI threading builds)
+ -hdr_6x6_level X: Enable 6x6 HDR mode (same as -hdr_6x6) and set speed vs.
+  max quality [0,12] (default 2; higher=better/slower; > 10 is extremely slow).
 
- -no_ktx: Disable KTX writing when unpacking (faster, less output files)
+ -hdr_6x6i_level X: Enable 6x6 HDR intermediate mode (same as -hdr_6x6i) and
+  set speed vs. max quality [0,12] (default 2).
 
- -ktx_only: Only write KTX files when unpacking (faster, less output files)
+ -rec_2020: Mark input gamut as Rec. 2020 instead of Rec. 709 for accurate
+  colorspace error metrics; also recorded in the KTX2 Data Format Descriptor
+  (DFD).
 
- -write_out: Write 3dfx OUT files when unpacking FXT1 textures
+ -hdr_6x6_jnd X, -hdr_6x6_extra_pats, -hdr_6x6_brute_force_pats,
+  -hdr_6x6_comp_levels X Y, or -hdr_6x6i_comp_levels X Y: Low-level encoder
+  configuration controls.
 
- -format_only: Only unpack the specified format, by its numeric code.
+ -hdr_6x6i_16_compatibility: Write basisu v1.6 UASTC HDR 6x6i files (default).
 
- -etc1_only: Only unpack to ETC1, skipping the other texture formats
-  during -unpack
+ -hdr_6x6i_20_compatibility: Write basisu v2.0 UASTC HDR 6x6i files (slightly
+  lower bitrate; requires v2.0+ transcoders).
 
- -disable_hierarchical_endpoint_codebooks: Disable hierarchical endpoint
-  codebook usage, slower but higher quality on some compression levels
+--- SDR/LDR -> HDR Upconversion Options:
 
- -compare_ssim: Compute and display SSIM of image comparison (slow)
+Applies only when encoding an LDR/SDR source image to an HDR format.
 
- -compare_plot: Display histogram plots in -compare mode
+ -hdr_ldr_no_srgb_to_linear: Skip sRGB-to-linear conversion during SDR->HDR
+  upconversion before compressing as HDR.
 
- -bench: UASTC benchmark mode, for development only
+ -hdr_ldr_upconversion_nit_multiplier X: Set peak brightness in nits
+  (candelas/sq. meter) after linear conversion (default 100; typical 80-100;
+  older builds used 1).
 
- -resample X Y: Resample all input textures to XxY pixels using a box filter
+ -hdr_ldr_upconversion_black_bias X: Add black bias [0,1] during SDR->HDR
+  upconversion (default 0).
 
- -resample_factor X: Resample all input textures by scale factor X using a box
-  filter
-
- -no_sse: Forbid all SSE instruction set usage
-
- -validate_etc1s: Validate internal ETC1S compressor's data structures during
-  compression (slower, intended for development).
-
- -ktx2_animdata_duration X: Set KTX2animData duration field to integer value X
-  (only valid/useful for -tex_type video, default is 1)
-
- -ktx2_animdata_timescale X: Set KTX2animData timescale field to integer value
-  X (only valid/useful for -tex_type video, default is 15)
-
- -ktx2_animdata_loopcount X: Set KTX2animData loopcount field to integer value
-  X (only valid/useful for -tex_type video, default is 0)
-
- -framerate X: Set framerate in .basis header to X/frames sec.
-
- -ktx2_no_zstandard: Don't compress UASTC texture data using Zstandard -- store
-  it uncompressed instead.
-
- -ktx2_zstandard_level X: Set ZStandard compression level to X (see Zstandard
-  documentation, default level is 6)
-
- -tonemap_dither: Dither tonemapper's 8-bit/component output by adding a small
-  amount of white noise, only used with -tonemap mode
+@@TOPIC mipmap | Mipmap generation, resampling, divisible-by-4 alignment | mipmaps,resample,resize,div4
 
 --- Mipmap Generator Options:
 
 By default, SDR textures will be converted from sRGB to linear light before
 mipmap filtering, then back to sRGB (for the RGB color channels) unless -linear
 is specified. You can override this behavior with -mip_srgb/-mip_linear.
+The -mip_* options only affect generated mipmaps, not -resample,
+-resample_factor or -ensure_divisible_by_4_resize (see -resample_filter).
 
  -mipmap: Generate mipmaps for each source image
 
- -mip_srgb: Convert image to linear before filtering, then back to sRGB.
-  (This is set automatically by default, unless you override it.)
+ -mip_srgb: Convert image to linear before filtering, then back to sRGB
+  (default unless -linear is set).
 
- -mip_linear: Keep image in linear light during mipmap filtering (i.e. do not
-  convert to/from sRGB for filtering purposes). (This is set automatically by
-  default, unless you override it.)
+ -mip_linear: Filter image values directly without sRGB conversion (default
+  when -linear is set).
 
- -mip_scale X: Set mipmap filter kernel's scale, lower=sharper, higher=more
-  blurry, default is 1.0 (quite conservative).
+ -mip_scale X: Set mipmap filter kernel's scale, 0.000125-4 (out of range is
+  an error), lower=sharper, higher=more blurry, default is 1.0 (quite
+  conservative).
 
  -mip_filter X: Set mipmap filter kernel, default is kaiser. Supported filters:
   box, tent, bell, b-spline, mitchell, blackman, lanczos3, lanczos4, lanczos6,
   lanczos12, kaiser, gaussian, catmullrom, quadratic_interp, quadratic_approx,
-  quadratic_mix
+  quadratic_mix (names are case sensitive; checked even without -mipmap)
 
  -mip_renorm: Renormalize normal map to unit length vectors after filtering
+  (with a swizzle, the swizzled RGB of the mips is renormalized: a warning)
 
- -mip_clamp: Use clamp addressing on borders, instead of wrapping
+ -mip_clamp / -mip_wrap: Border addressing for mipmap filtering (default clamp;
+  use -mip_wrap for tiling textures; last wins). Also applies to resampling
+  passes when -ensure_divisible_by_4_resize is enabled.
 
  -mip_fast: Use faster mipmap generation (resample from previous mip, not
   always first/largest mip level). The default.
 
  -mip_slow: Always resample each mipmap level starting from the largest mipmap.
-  Higher quality, but slower. Opposite of -mip_fast. 
+  Higher quality, but slower. Opposite of -mip_fast.
 
- -mip_smallest X: Set smallest pixel dimension for generated mipmaps, default
-  is 1 pixel 
+ -mip_smallest X: Set smallest pixel dimension for generated mipmaps (1-16384),
+  default is 1 pixel
+
+--- Resampling & Divisible-by-4 Alignment Options:
+
+ -resample X Y: Resample input textures to XxY pixels (1-16384) using
+  -resample_filter (default tent; HDR always uses tent). Clamps edges unless
+  combined with -ensure_divisible_by_4_resize + -mip_wrap.
+
+ -resample_factor X: Resample input textures by scale factor X (0.00125-100).
+  Cannot be combined with pre-mipmapped inputs (e.g. .dds with mips).
+
+ -resample_filter X: Filter for -resample/-resample_factor/
+  -ensure_divisible_by_4_resize (default tent; same filter names as
+  -mip_filter, case-sensitive; HDR always uses tent).
+
+ -resample_filter_scale X: Resample filter kernel scale [0.000125,4] (default
+  1.0; lower=sharper, higher=blurrier; also applies to HDR).
+
+ -ensure_divisible_by_4_replicate: Pad each input image's right/bottom edges by
+  replicating edge pixels so width and height are multiples of 4 (for D3D BC
+  alignment; not for tiling textures or cubemaps).
+
+ -ensure_divisible_by_4_resize: Resample each input image up to the next
+  multiple-of-4 width/height using -resample_filter/-resample_filter_scale
+  (follows -mip_clamp/-mip_wrap; suitable for tiling textures with -mip_wrap).
+
+ -ensure_divisible_by_4_point: Enlarge each input image to multiple-of-4 size
+  via nearest-neighbor point sampling (LDR/HDR, no blur/ringing).
+
+Note: All three -ensure_divisible_by_4_* options are mutually exclusive, off
+by default, leave aligned images untouched, and skip pre-mipmapped inputs.
+
+@@TOPIC dds | Create .dds from images (-dds), transcode .ktx2 (-export_dds/ktx) | export,ktx,ktx1
+
+--- Creating / Encoding a .dds File from Source Image(s) (-dds):
+
+Use -dds with -dds_format <FMT> to compress/encode source image(s)
+(PNG/TGA/JPG/QOI/WEBP/EXR/HDR) directly into a DX10 .dds file (no .ktx2 step).
+Examples:
+  basisu -dds -dds_format BC7 -mipmap image.png
+  basisu -dds -dds_format BC5 -normal_map -mipmap -output_file n.dds norm.png
+  basisu -dds -dds_format BC6H sky.exr
+(For packing single-format .ktx2/.ktx/.astc/.dds files including ASTC/ETC/
+PVRTC1, see the dedicated companion tool basisu_pack.)
+
+ -dds: Enable direct source-image -> DX10 .dds encoding mode (one input per
+  array layer or cubemap face). Writes <first_input>.dds by default
+  (-output_file/-output_path override). Honors -mipmap, -cubemap, -tex_type
+  2darray, -srgb/-linear, -normal_map, -swizzle, -y_flip, -resample, etc.
+  (not -alpha_file). HDR output requires -dds_format BC6H; all other formats
+  are LDR.
+
+ -dds_format <FMT>: GPU format for -dds encoding (default BC7).
+  Compressed: BC1 BC2 BC3 BC4 BC5 BC7, BC6H (HDR, unsigned UF16).
+  Uncompressed: A8R8G8B8 A8B8G8R8 R8 R8G8 R5G6B5 A1R5G5B5 A4R4G4B4 B5G6R5
+  R4G4B4A4. Uses sRGB DXGI formats for BC1/BC2/BC3/BC7/A8R8G8B8/A8B8G8R8
+  unless -linear is set (no texel conversion).
+
+ -dds_bc7f / -dds_bc7e_scalar (alias -dds_bc7e): BC7 packer for -dds: bc7f =
+  fast real-time (default), bc7e_scalar = higher-quality, slower scalar
+  encoder. bc7e_scalar uses perceptual error with -srgb (default; ignores
+  -weights) or linear error with -linear (uses -weights; see -help xuastc).
+
+ -dds_bc7f_level <0-2>: bc7f quality: 0=analytical, 1=partial (default), 2=best.
+
+ -dds_bc7e_scalar_level <0-6> (alias -dds_bc7e_level): bc7e_scalar quality
+  (0-6, default 2); implies bc7e.
+
+ -bc7_exact_opaque_alpha: For -dds BC7 only: opaque 4x4 blocks decode alpha 255
+  exactly (default off: mode 6 may decode 254 for slightly higher RGB quality).
+
+--- Transcoding an Existing .ktx2 to .dds or KTX1 (-export_dds / -export_ktx):
+
+Use -export_dds or -export_ktx when you already have a .ktx2 file and want to
+transcode it into a .dds or KTX1 (.ktx) file (preserving all mips, array
+layers, and cubemap faces):
+
+ -export_dds <FORMAT>: Transcode each input .ktx2 to a .dds file. FORMAT:
+  BC1 BC3 BC4 BC5 BC6H BC7 RGBA32. Output is <base>_<FORMAT>.dds;
+  -output_file/-output_path override the name/dir. BC4/BC5 channels: see
+  -transcode_channels.
+
+ -export_ktx <FORMAT>: Transcode each input .ktx2 to a compressed KTX1 (.ktx)
+  file as <base>_<FORMAT>.ktx. FORMAT: BC1 BC3 BC4 BC5 BC6H BC7 ETC1 ETC2_RGB
+  ETC2_RGBA ETC2 (=ETC2_RGBA) EAC_R11 EAC_RG11 PVRTC1 PVRTC2 ASTC ASTC_<WxH>
+  ASTC_HDR_<WxH> (other HDR sizes copy matching ASTC HDR sources). BC4/BC5/EAC
+  R11/RG11 channels: see -transcode_channels.
+
+--- Inspecting .dds / .KTX1 Headers (-tinydds_info / -ktx_info):
+
+ -tinydds_info: Print header info (dimensions, type, mips, array slices, format)
+  for each input .dds file, via the tinydds parser. Header only -- no decode.
+  (-info also prints DDS header info, via the dds_transcoder.)
+
+ -ktx_info: Print KTX1 (.ktx) header fields (GL type/format/internalFormat,
+  dimensions, array elements, faces, mip levels) for each input file. Header
+  only -- no key/value or image data parsing.
+
+--- Using an Existing .dds as an Input File:
+
+For .dds COMPRESSION SOURCE files (compressing a .dds as an input image):
+mipmapped or plain 2D textures (not cubemaps) are supported, and only
+uncompressed 32-bit RGBA/BGRA, half float RGBA, or float RGBA .dds files.
+In -tex_array mode, if a .dds file is specified, all source files must be
+.dds. (To UNPACK a compressed .dds -- BC1-7, BC6H, cubemaps, arrays, etc. --
+use -unpack, which has no such restrictions.)
+
+@@TOPIC transcode | -unpack, -validate, -info, decode flags, deblocking, channels | unpack,validate,decode,info
+
+--- Unpack, Info & Validate Modes:
+
+ -unpack: Unpack a .basis/.ktx2/.dds file to decoded PNG/EXR images, raw .astc
+  files, and transcoded GPU files (.ktx, plus .dds for BC1-7). Use -no_ktx to
+  skip GPU files, -ktx_only to skip PNG/EXR/.astc files, and -format_only N /
+  -etc1_only to limit targets. A bare .dds defaults to a compress source (pass
+  -unpack to unpack it); HDR inputs (including BC6H .dds) write .exr images.
+  Invalid block data warns per image, writes remaining files, then exits 1.
+  Pass -stats with -unpack on LDR .ktx2 files to print per-format PSNR stats
+  (RGB/RGBA/A/Y and R/RG) vs. RGBA32.
+  BC4/BC5/EAC R11/RG11 channels: see -transcode_channels.
+
+ -info: Display high-level information about a .basis/.ktx2/.dds/.ktx/.png
+  file. Each input is detected by content, so mixed types on one command line
+  are fine (.png prints dimensions only; .ktx prints its KTX1 header; .dds
+  prints the transcoder's view/closest-matching format -- use -tinydds_info
+  for the raw DDS physical pixel layout).
+
+ -validate: Validate and display information about a .basis/.ktx2/.dds file
+  (decodes/transcodes every image to exercise the codecs, and round-trips the
+  transcoded block data back to pixels; writes nothing). Fails (exit 1) on the
+  first image that doesn't transcode or unpack. -format_only N / -etc1_only
+  restrict it to that one format, like -unpack. Pass -stats on LDR .ktx2 files
+  to print per-format PSNR metrics vs. RGBA32.
+
+ -fuzz_testing: Use with -validate: Disables CRC16 validation of file contents
+  before transcoding
+
+ -no_ktx (alias -no_dds): When unpacking, skip the transcoded GPU files (both
+  flags skip the same .ktx, and .dds for BC1-7, output) and write only decoded
+  images (PNG/EXR, plus raw .astc; faster, fewer files).
+
+ -ktx_only (alias -dds_only): When unpacking, write only the transcoded GPU
+  files (.ktx for all formats, plus .dds for BC1-7 only) and skip the decoded
+  PNGs/EXRs and raw .astc files.
+
+ -write_out: Write 3dfx OUT files when unpacking FXT1 textures
+
+ -format_only N: Restrict -unpack/-validate to transcoder format numeric code N
+  (e.g. 0=ETC1, 6=BC7, 13=RGBA32, 24-26=HDR uncompressed; errors if unsupported
+  for the input file).
+ -etc1_only: Same as -format_only 0 (ETC1_RGB only; errors on HDR inputs).
 
 --- Transcoding Options (used while unpacking, validating after compression):
 
 These settings control the "decode flags" used while transcoding:
 
- -higher_quality_transcoding: Enable higher quality, but slower, transcoding
+ -higher_quality_transcoding: Higher quality, slower transcoding (non-direct
+  BC7, higher-quality ETC2/EAC, 2-subset BC6H from ASTC HDR; not ETC1S).
 
- -no_deblocking: Always disable adaptive deblocking filter on all block sizes
-  (XUASTC/ASTC LDR 4x4-12x12 only). By default only block sizes >8x6 are
-  deblocked while transcoding. (No deblocking ever occurs when transcoding to
-  ASTC: only when re-encoding ASTC to another format, to lower artifacts.)
+ -etc1s_hq_chroma_filtering / -no_etc1s_hq_chroma_filtering: Enable or disable
+  (default) adaptive ETC1S chroma filtering for BC1/BC3/BC7, opaque ASTC 4x4,
+  ETC2 (unless -no_full_etc2_transcoding), and RGBA32.
 
- -force_deblocking: Always use adaptive deblocking filter, even for block sizes
-  <= 8x6 (XUASTC/ASTC LDR 4x4-12x12 only)
+ -transcode_no_deblocking (alias -transcode_disable_deblocking): Always disable
+  XUASTC/ASTC LDR CPU deblocking (overrides the file's DeblockFilterID key).
 
- -stronger_deblocking: Use stronger adaptive deblocking filtering (XUASTC/ASTC
-  LDR 4x4-12x12 only)
+ -transcode_force_deblocking: Always enable XUASTC/ASTC LDR CPU deblocking
+  (even without DeblockFilterID; never affects native ASTC passthrough).
 
- -no_etc1s_chroma_filtering: Disable adaptive ETC1S transcode chroma filter,
-  for faster transcoding to BC7.
+ -fast_xuastc_ldr_bc7_transcoding / -no_fast_xuastc_ldr_bc7_transcoding: Enable
+  (default) or disable fast direct XUASTC LDR -> BC7 paths (4x4/6x6/8x6/8x8/
+  12x12; unused when deblocking).
 
- -fast_xuastc_ldr_bc7_transcoding: Use much faster, but lower quality, XUASTC
-  LDR 4x4/6x6/8x6 direct BC7 transcoders (the default)
+ -full_etc2_transcoding / -no_full_etc2_transcoding: Use full ETC2 RGB modes
+  (default) or plain ETC1 color (faster, lower quality; disables ETC1S->ETC2
+  chroma filtering).
 
- -no_fast_xuastc_ldr_bc7_transcoding: Disable much faster, but slightly lower
-  quality, XUASTC LDR 4x4/6x6/8x6 direct BC7 transcoders
+ -bc7_exact_opaque_alpha_transcoding: Opaque BC7 blocks from UASTC/XUASTC/ASTC
+  LDR or DDS/KTX2 decode alpha 255 exactly (disables fast XUASTC->BC7 paths).
 
---- Low-Level ETC1S backend endpoint/selector RDO codec options:
+ -transcode_channels <c0> <c1>: Source channels (0-3=R,G,B,A; -1=auto/default)
+  for BC4/EAC R11 (c0) and BC5/EAC RG11 (c0, c1) across -unpack/-validate/
+  -export_dds/-export_ktx (LDR only). Auto: R, and R,A (if alpha) or R,G.
 
- -no_selector_rdo: Disable backend's selector rate distortion optimizations
-  (slightly faster, less noisy output, but lower quality per output bit)
+@@TOPIC tools | Image utilities (-compare, -extract_*, -tonemap, -dump_*) & tests | util,utils,image,compare,test,extract,dev
 
- -selector_rdo_thresh X: Set selector RDO quality threshold, default is 1.25,
-  lower is higher quality but less quality per output bit (try 1.0-3.0)
+--- Image Utilities & Inspection Modes:
 
- -no_endpoint_rdo: Disable backend's endpoint rate distortion optimizations
-  (slightly faster, less noisy output, but lower quality per output bit)
+ -compare: Compare two LDR PNG/BMP/TGA/JPG/QOI/WEBP images specified with
+  -file and output PSNR/SSIM statistics and RGB/A delta images (written to
+  -output_path if given, else the current directory).
 
- -endpoint_rdo_thresh X: Set endpoint RDO quality threshold, default is 1.5,
-  lower is higher quality but less quality per output bit (try 1.0-3.0)
+ -compare_hdr (alias -hdr_compare): Compare two HDR .exr/.hdr images specified
+  with -file and output PSNR statistics and RGB delta images.
 
---- Set various low-level fields in the Basis file header:
+ -compare_hvs: Compare two LDR .png images specified with -file and print
+  standard metrics plus PSNR-HVS / PSNR-HVS-M.
 
- -userdata0 X: Set 32-bit userdata0 field in Basis file header to X (X is a
-  signed 32-bit int)
+ -compare_ssim: Compute and display SSIM during image comparison (slow).
 
- -userdata1 X: Set 32-bit userdata1 field in Basis file header to X (X is a
-  signed 32-bit int)
+ -compare_plot: Display histogram plots in -compare mode.
+
+ -dump_image_stats: Print reference-free per-channel RGBA statistics (min/max/
+  mean/variance/std dev/unique count) for each LDR/8-bit image given with
+  -file, plus flags for common issues (constant/dropped channel, all-opaque or
+  all-zero alpha, possibly-premultiplied alpha, R==G==B grayscale).
+ -dump_image_stats <x> <y> <w> <h>: As above, but restrict the stats to the
+  given rectangle (must lie fully inside the image).
+
+ -dump_pixel <x> <y>: Print the exact RGBA value of texel (x,y) of each -file
+  image (LDR only). Can be combined with -dump_image_stats / -dump_block.
+
+ -dump_block <bx> <by>: Print the 4x4 texel block at block coords (bx,by) (i.e.
+  source texels [bx*4..bx*4+3] x [by*4..by*4+3]) of each -file image (LDR only).
+  Can be combined with -dump_image_stats / -dump_pixel.
+
+ -tonemap: Tonemap an HDR or EXR image to PNG at multiple exposures (specify
+  input with -file).
+
+ -tonemap_dither: Dither tonemapper's 8-bit/component output by adding a small
+  amount of white noise (only used with -tonemap).
+
+ -split: Split the -file input image into split_rgb.png plus per-channel
+  grayscale split_R/G/B/A.png files
+
+ -combine: Combine two -file images: RGB from the first plus the second's
+  green channel as alpha, written to combined.png (or -output_file) in
+  -output_path if given
+
+ -extract_channel <c> <out.png> [x y w h]: Write one channel (c = r/g/b/a or
+  0..3) of the -file image as a grayscale PNG. Optionally restrict to the given
+  rectangle (must lie fully inside the image). LDR only.
+
+ -extract_swizzle <swizzle> <out.png> [x y w h]: Write an RGBA PNG whose R,G,B,A
+  come from the source channels named by <swizzle>, a list of 1..4 comma-
+  separated channels (each r/g/b/a or 0..3), e.g. "0,1,2,3" (identity),
+  "2,1,0" (swap R/B), "a,a,a,a" (broadcast alpha). Output channels not listed
+  pass through unchanged. Optional rectangle as with -extract_channel. LDR only.
+
+ -extract_region <out.png> <x> <y> <w> <h>: Write the given rectangle of the
+  -file image (full RGBA) to a PNG. The rectangle must lie fully inside the
+  image. LDR only.
+
+ -extract_to_linear / -extract_to_srgb: Optional transforms applied by the
+  -extract_* commands above: convert the output from sRGB to linear, or from
+  linear to sRGB. Applied to RGB only by default (alpha passes through).
+ -extract_xform_alpha: Also apply the -extract_to_linear/-extract_to_srgb
+  transform to the alpha channel (off by default).
+
+ -peek_astc (alias -peek): Read an .astc file and print statistics (dev/test).
+
+--- Testing & Development Options:
+
+All -test* suites below return EXIT_FAILURE on any failure.
+
+ -test_all: Run all 7 built-in test suites (-test_metrics, -test, -test_xuastc,
+  -test_hdr_4x4/6x6/6x6i, -test_codecs).
+
+ -test_metrics [seed]: Self-validate fast LDR PSNR and PSNR-HVS/HVS-M metrics
+  (Fast Scalar + every enabled SIMD backend; ST and MT, or ST-only under
+  -no_multithreading / -max_threads 1) against the original reference oracle
+  on synthetic test images (no external test files required).
+
+ -test_determinism: Run the zero-external-file cross-OS/cross-ISA bit-exact
+  determinism self-test (FP env, primitives, all LDR/HDR codecs, transcoder
+  formats across all mips, and cDecodeFlags*), comparing SHA-256 hashes against
+  basisu_determinism_goldens.inl. Works with both default SIMD and -no_simd.
+  Add -verbose (or use -test_determinism_verbose) for clean per-case output
+  without encoder -debug spam.
+
+ -test_determinism_verbose: Shorthand for -test_determinism -verbose (prints
+  every tested primitive, codec, transcoder case, invariant, and SHA-256 hash).
+
+ -test_determinism_regen [outfile.inl]: Regenerate the golden hash table
+  (basisu_determinism_goldens.inl) for the active SIMD/Scalar mode (run once
+  with default SIMD, then once with -no_simd to record Scalar-vs-SIMD diffs).
+
+ -test: Run an automated LDR ETC1S/UASTC LDR 4x4 encoding and transcoding test.
+
+ -test_hdr_4x4/-test_hdr_6x6/-test_hdr_6x6i: Run automated UASTC HDR encoding
+  and transcoding tests.
+
+ -test_xuastc: Run an automated XUASTC LDR encoding and transcoding test.
+
+ -test_codecs [codec]: Sweep all LDR+HDR codecs across quality 10/25/50/75/100
+  and effort 0/3/6, comparing size and RGB/RGBA (LDR) or RGB (HDR) PSNRs vs. the
+  golden table in basisu_tool_test_codecs.inl. Optional codec name filter, e.g.
+  -test_codecs ETC1S | XUASTC | ASTC | XUBC7 | HDR. Defaults test dir to
+  "test_files".
+
+ -test_codecs_gen [outfile.inl] [codec]: (Re)generate the golden table for
+  -test_codecs by running the same sweep and writing the measured results.
+  Defaults to basisu_tool_test_codecs.inl. Use after a codec changes.
+
+ -test_dir <dir>: Optional directory of test files (default "../test_files").
+
+ -bench: UASTC benchmark mode, for development only
+
+ -gen_random_astc <prefix_or_file.astc>: Generate deterministic valid random
+  ASTC/XUASTC test .astc files.
+
+@@TOPIC examples | Full command-line examples for all codecs | ex
 
 --- Example LDR ETC1S/UASTC LDR 4x4 command lines:
 
@@ -589,24 +1049,25 @@ These settings control the "decode flags" used while transcoding:
    output files)
 
  - basisu -basis x.qoi : Compress sRGB image x.qoi to x.basis (supports 24-bit
-   or 32-bit .QOI files)
+   or 32-bit .qoi files)
 
- - basisu x.ktx2 : Unpack x.basis to PNG/KTX files (multiple filenames OK)
+ - basisu x.ktx2 : Unpack x.ktx2 to PNG/KTX files (multiple filenames OK; add
+   -stats for LDR per-format PSNR stats vs. RGBA32)
 
  - basisu x.basis : Unpack x.basis to PNG/KTX files (multiple filenames OK)
 
  - basisu -uastc x.png -uastc_rdo_l 2.0 -ktx2 -stats : Compress to a
-   UASTC .KTX2 file with RDO (rate distortion optimization) to reduce .KTX2
+   UASTC .ktx2 file with RDO (rate distortion optimization) to reduce .ktx2
    compressed file size
 
  - basisu -file x.png -mipmap -y_flip : Compress a mipmapped x.ktx2 file from
    an sRGB image named x.png, Y flip each source image
 
  - basisu -validate -file x.basis : Validate x.basis (check header, check file
-   CRC's, attempt to transcode all slices)
+   CRCs, attempt to transcode all slices)
 
  - basisu -unpack -file x.basis : Validates, transcodes and unpacks x.basis to
-   mipmapped .KTX and RGB/A .PNG files (transcodes to all supported GPU texture
+   mipmapped .ktx and RGB/A .png files (transcodes to all supported GPU texture
    formats)
 
  - basisu -q 255 -file x.png -mipmap -debug -stats : Compress sRGB x.png to
@@ -618,32 +1079,32 @@ These settings control the "decode flags" used while transcoding:
 
  - basisu -basis -comp_level 2 -max_selectors 8192 -max_endpoints
    8192 -tex_type video -framerate 20 -multifile_printf
-   "x%02u.png" -multifile_first 1 -multifile_num 20 : Compress a 20 sRGB source
-   image video sequence (x01.png, x02.png, x03.png, etc.) to x01.basis
+   "x%02u.png" -multifile_first 1 -multifile_num 20 : Compress a 20-frame sRGB
+   video sequence (x01.png, x02.png, x03.png, etc.) to x01.basis
 
 --- Example UASTC HDR 4x4 command lines:
 
- - basisu x.exr : Compress a HDR .EXR (or .HDR) image to a UASTC HDR 4x4 .KTX2
+ - basisu x.exr : Compress an HDR .exr (or .hdr) image to a UASTC HDR 4x4 .ktx2
   file. LDR/SDR images will be upconverted to linear light HDR before
-  compression. See HDR upconversion options, above.
+  compression (see -help hdr for HDR upconversion options).
 
- - basisu -hdr_4x4 x.exr : Compress a HDR .EXR image to a UASTC HDR 4x4 .KTX2
+ - basisu -hdr_4x4 x.exr : Compress an HDR .exr image to a UASTC HDR 4x4 .ktx2
   file.
 
- - basisu x.hdr -uastc_level 0 : Compress a HDR .hdr image to a UASTC HDR
-  4x4 .KTX2 file, fastest encoding but lowest quality
+ - basisu x.hdr -uastc_level 0 : Compress an HDR .hdr image to a UASTC HDR
+  4x4 .ktx2 file, fastest encoding but lowest quality
 
- - basisu -hdr x.png : Compress a LDR .PNG image to UASTC HDR 4x4 (image is
+ - basisu -hdr x.png : Compress an LDR .png image to UASTC HDR 4x4 (image is
   converted from sRGB to linear light first, use -hdr_ldr_no_srgb_to_linear to
   disable)
 
- - basisu x.hdr -uastc_level 3 : Compress a HDR .hdr image to UASTC HDR 4x4 at
+ - basisu x.hdr -uastc_level 3 : Compress an HDR .hdr image to UASTC HDR 4x4 at
   higher quality (-uastc_level 4 is highest quality, but very slow encoding)
 
  - basisu x.hdr -uastc_level 3 -mipmap -basis -stats -debug -debug_images :
-  Compress a HDR .hdr image to UASTC HDR 4x4, .basis output file, at higher
+  Compress an HDR .hdr image to UASTC HDR 4x4, .basis output file, at higher
   quality, generate mipmaps, output statistics and debug information, and write
-  tone mapped debug images
+  tonemapped debug images
 
  - basisu x.hdr -stats -hdr_favor_astc -hdr_uber_mode -uastc_level 4 : Highest
   achievable ASTC HDR 4x4 quality (very slow encoding, BC6H quality is traded
@@ -651,63 +1112,70 @@ These settings control the "decode flags" used while transcoding:
 
 --- Example RDO ASTC/UASTC HDR 6x6 command lines:
 
- - basisu -hdr_6x6 x.exr : Compress a HDR .EXR (or .HDR) image to a UASTC HDR
-  6x6 .KTX2 file. LDR/SDR images will be upconverted to linear light HDR before
-  compression. See HDR upconversion options, above.
+ - basisu -hdr_6x6 x.exr : Compress an HDR .exr (or .hdr) image to a standard
+  ASTC HDR 6x6 .ktx2 file. LDR/SDR images will be upconverted to linear light
+  HDR before compression (see -help hdr for HDR upconversion options).
 
- - basisu -lambda 1000 -hdr_6x6 x.exr : Compress a HDR .EXR (or .HDR) image to
-  a UASTC HDR 6x6 .KTX2 file with rate-distortion optimization (RDO), at lambda
-  level 1000.
+ - basisu -lambda 1000 -hdr_6x6 x.exr : Compress an HDR .exr (or .hdr) image to
+  a standard ASTC HDR 6x6 .ktx2 file with rate-distortion optimization (RDO),
+  at lambda level 1000.
 
- - basisu -hdr_6x6i x.exr : Compress a HDR .EXR image to a compressed
-  intermediate format UASTC HDR 6x6 .KTX2 file.
+ - basisu -hdr_6x6i x.exr : Compress an HDR .exr image to a compressed
+  intermediate format UASTC HDR 6x6 .ktx2 file.
 
- - basisu -lambda 1000 -hdr_6x6i x.exr : Compress a HDR .EXR image to a
-  compressed intermediate format UASTC HDR 6x6 .KTX2 file with rate-distortion
+ - basisu -lambda 1000 -hdr_6x6i x.exr : Compress an HDR .exr image to a
+  compressed intermediate format UASTC HDR 6x6 .ktx2 file with rate-distortion
   optimization (RDO), at lambda level 1000.
+
+ - basisu -uastc_hdr_6x6 -quality 75 -effort 4 x.exr : Compress x.exr to
+  UASTC HDR 6x6i .ktx2 using the unified -quality/-effort controls.
+
+ - basisu -astc_hdr_6x6 -quality 75 -effort 4 x.exr : Compress x.exr to
+  RDO standard ASTC HDR 6x6 .ktx2 using unified -quality/-effort controls.
 
 --- Example ASTC/XUASTC LDR 4x4-12x12 command lines:
 
- - basisu -ldr_6x6i -q 75 -xuastc_arith test.png : Compress test.png to XUASTC
-  LDR 6x6 using weight grid DCT with setting 75 and the arith profile for
-  higher compression.
+ - basisu -ldr_6x6i -quality 75 -xuastc_arith test.png : Compress test.png
+  to XUASTC LDR 6x6 using weight grid DCT with setting 75 and the arith
+  profile for higher compression.
 
- - basisu -ldr_4x4 test.png : Compress test.png to ASTC LDR 4x4
+ - basisu -ldr_4x4 -effort 5 test.png : Compress test.png to ASTC LDR 4x4
 
  - basisu -mipmap -ldr_10x5i test.png : Compress test.png to XUASTC LDR 10x5,
-  using lossless ZStd supercompression, with mipmaps
+  using lossless Zstd supercompression, with mipmaps
 
---- ETC1S Texture Video Notes: Use -comp_level 2 or higher for better codebook
-generation, specify very large codebooks using -max_endpoints
-and -max_selectors, and reduce the default endpoint RDO threshold
-(-endpoint_rdo_thresh) to around 1.25. Videos may have mipmaps and alpha
-channels. Videos must always be played back by the transcoder in first to last
-image order. Video files currently use I-Frames on the first image, and
-P-Frames using conditional replenishment on subsequent frames.
+ - basisu -xuastc_6x6 -lrdo 40 -effort 4 -mipmap test.png : Compress test.png
+  to XUASTC LDR 6x6 .ktx2 using v3.0 lossy RDO (-lrdo), parallel striping,
+  and mipmaps.
 
---- Low-level ETC1S compression (Effort) Level (-comp_level X) Details 
+ - basisu -xuastc_6x6 -quality 75 -lrdo 30 -xuastc_arith test.png : Combine
+  weight-grid DCT (-quality), lossy RDO (-lrdo), and the arith profile for
+  high compression ratio.
 
-This setting controls the ETC1S speed vs. quality tradeoff. (Use -q to control
-the quality vs. compressed size tradeoff.):
+ - basisu -astc_ldr_6x6 -lrdo 40 -effort 4 -mipmap test.png : Compress
+  test.png to standard ASTC LDR 6x6 .ktx2 with v3.0 ASTC LZ-RDO (-lrdo) for
+  smaller Zstd-compressed files.
 
- - Level 0: Fastest, but has marginal quality and can be brittle on complex
-images. Avg. Y dB: 35.45
+ - basisu -xuastc_6x6 -xuastc_25_compatible -xuastc_arith test.png : Produce
+  a v2.5-transcoder-compatible XUASTC LDR .ktx2 file (shorthand for
+  -xuastc_no_stripes -xuastc_no_model_priming).
 
- - Level 1: Hierarchical codebook searching, faster ETC1S encoding. 36.87 dB,
-~1.4x slower vs. level 0. (This is the default setting.)
+--- Example XUBC7, Direct .dds Creation, and .ktx2 Export command lines:
 
- - Level 2: Use this or higher for video. Hierarchical codebook searching.
-36.87 dB, ~1.4x slower vs. level 0. (This is the v1.12's default setting.)
+ - basisu -xubc7 -lrdo 40 -effort 4 -mipmap x.png : Compress x.png to
+  supercompressed BC7 (XUBC7) .ktx2 with lossy RDO (-lrdo) and mipmaps.
 
- - Level 3: Full codebook searching. 37.13 dB, ~1.8x slower vs. level 0.
-(Equivalent to the initial release's default settings.)
+ - basisu -xubc7 -xubc7_bc7e_scalar -effort 5 x.png : Compress x.png to
+  lossless XUBC7 using the higher-quality bc7e_scalar base encoder.
 
- - Level 4: Hierarchical codebook searching, codebook k-means iterations. 37.15
-dB, ~4x slower vs. level 0
+ - basisu -dds -dds_format BC7 -mipmap x.png : Create (encode) a mipmapped
+  BC7 DX10 .dds directly from source image x.png.
 
- - Level 5: Full codebook searching, codebook k-means iterations. 37.41 dB,
-~5.5x slower vs. level 0.
+ - basisu -dds -dds_format BC6H sky.exr : Create (encode) a BC6H HDR DX10
+  .dds directly from source image sky.exr.
 
- - Level 6: Full codebook searching, twice as many codebook k-means iterations,
-best ETC1 endpoint opt. 37.43 dB, ~12x slower vs. level 0
+ - basisu -export_dds BC7 x.ktx2 : Transcode an existing x.ktx2 to a BC7 .dds
+  file (preserving all mipmaps, array layers, and cubemap faces).
 
+ - basisu -export_ktx ASTC_6x6 x.ktx2 : Transcode an existing x.ktx2 to a
+  compressed ASTC 6x6 KTX1 (.ktx) file.

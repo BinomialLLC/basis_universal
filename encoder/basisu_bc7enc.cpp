@@ -14,7 +14,7 @@
 // limitations under the License.
 #include "basisu_bc7enc.h"
 
-#ifdef _DEBUG
+#if BASISU_DEBUG_CHECKS
 #define BC7ENC_CHECK_OVERALL_ERROR 1
 #else
 #define BC7ENC_CHECK_OVERALL_ERROR 0
@@ -108,7 +108,7 @@ static void astc_init()
 		for (uint32_t i = 0; i < levels; i++)
 			vals[i] = (unquant_astc_endpoint_val(i, range) << 8) | i;
 
-		std::sort(vals, vals + levels);
+		basisu::sort(vals, vals + levels);
 
 		for (uint32_t i = 0; i < levels; i++)
 		{
@@ -432,14 +432,15 @@ static void compute_least_squares_endpoints_rgba(uint32_t N, const uint8_t *pSel
 	iz10 = -z10 * det;
 	iz11 = z00 * det;
 
-	pXl->m_c[0] = (float)(iz00 * q00_r + iz01 * q10_r); pXh->m_c[0] = (float)(iz10 * q00_r + iz11 * q10_r);
-	pXl->m_c[1] = (float)(iz00 * q00_g + iz01 * q10_g); pXh->m_c[1] = (float)(iz10 * q00_g + iz11 * q10_g);
-	pXl->m_c[2] = (float)(iz00 * q00_b + iz01 * q10_b); pXh->m_c[2] = (float)(iz10 * q00_b + iz11 * q10_b);
-	pXl->m_c[3] = (float)(iz00 * q00_a + iz01 * q10_a); pXh->m_c[3] = (float)(iz10 * q00_a + iz11 * q10_a);
+	// Row 0 (z00 = sum(w^2), q00 = sum(w*c)) solves for pXh (w = 1); row 1 solves for pXl (w = 0).
+	pXh->m_c[0] = (float)(iz00 * q00_r + iz01 * q10_r); pXl->m_c[0] = (float)(iz10 * q00_r + iz11 * q10_r);
+	pXh->m_c[1] = (float)(iz00 * q00_g + iz01 * q10_g); pXl->m_c[1] = (float)(iz10 * q00_g + iz11 * q10_g);
+	pXh->m_c[2] = (float)(iz00 * q00_b + iz01 * q10_b); pXl->m_c[2] = (float)(iz10 * q00_b + iz11 * q10_b);
+	pXh->m_c[3] = (float)(iz00 * q00_a + iz01 * q10_a); pXl->m_c[3] = (float)(iz10 * q00_a + iz11 * q10_a);
 
 	for (uint32_t c = 0; c < 4; c++)
 	{
-		if ((pXl->m_c[c] < 0.0f) || (pXh->m_c[c] > 255.0f))
+		if ((pXl->m_c[c] < 0.0f) || (pXl->m_c[c] > 255.0f) || (pXh->m_c[c] < 0.0f) || (pXh->m_c[c] > 255.0f))
 		{
 			uint32_t lo_v = UINT32_MAX, hi_v = 0;
 			for (uint32_t i = 0; i < N; i++)
@@ -492,14 +493,15 @@ static void compute_least_squares_endpoints_rgb(uint32_t N, const uint8_t *pSele
 	iz10 = -z10 * det;
 	iz11 = z00 * det;
 
-	pXl->m_c[0] = (float)(iz00 * q00_r + iz01 * q10_r); pXh->m_c[0] = (float)(iz10 * q00_r + iz11 * q10_r);
-	pXl->m_c[1] = (float)(iz00 * q00_g + iz01 * q10_g); pXh->m_c[1] = (float)(iz10 * q00_g + iz11 * q10_g);
-	pXl->m_c[2] = (float)(iz00 * q00_b + iz01 * q10_b); pXh->m_c[2] = (float)(iz10 * q00_b + iz11 * q10_b);
+	// Row 0 (z00 = sum(w^2), q00 = sum(w*c)) solves for pXh (w = 1); row 1 solves for pXl (w = 0).
+	pXh->m_c[0] = (float)(iz00 * q00_r + iz01 * q10_r); pXl->m_c[0] = (float)(iz10 * q00_r + iz11 * q10_r);
+	pXh->m_c[1] = (float)(iz00 * q00_g + iz01 * q10_g); pXl->m_c[1] = (float)(iz10 * q00_g + iz11 * q10_g);
+	pXh->m_c[2] = (float)(iz00 * q00_b + iz01 * q10_b); pXl->m_c[2] = (float)(iz10 * q00_b + iz11 * q10_b);
 	pXl->m_c[3] = 255.0f; pXh->m_c[3] = 255.0f;
 
 	for (uint32_t c = 0; c < 3; c++)
 	{
-		if ((pXl->m_c[c] < 0.0f) || (pXh->m_c[c] > 255.0f))
+		if ((pXl->m_c[c] < 0.0f) || (pXl->m_c[c] > 255.0f) || (pXh->m_c[c] < 0.0f) || (pXh->m_c[c] > 255.0f))
 		{
 			uint32_t lo_v = UINT32_MAX, hi_v = 0;
 			for (uint32_t i = 0; i < N; i++)
@@ -1038,7 +1040,7 @@ static bool areDegenerateEndpoints(color_quad_u8* pTrialMinColor, color_quad_u8*
 	{
 		if (pTrialMinColor->m_c[i] == pTrialMaxColor->m_c[i])
 		{
-			if (fabs(pXl->m_c[i] - pXh->m_c[i]) > 0.0f)
+			if (fabsf(pXl->m_c[i] - pXh->m_c[i]) > 0.0f)
 				return true;
 		}
 	}
@@ -1054,7 +1056,7 @@ static void fixDegenerateEndpoints(uint32_t mode, color_quad_u8 *pTrialMinColor,
 		{
 			if (pTrialMinColor->m_c[i] == pTrialMaxColor->m_c[i])
 			{
-				if (fabs(pXl->m_c[i] - pXh->m_c[i]) > 0.000125f)
+				if (fabsf(pXl->m_c[i] - pXh->m_c[i]) > 0.000125f)
 				{
 					if (flags & 1)
 					{
@@ -1077,7 +1079,7 @@ static void fixDegenerateEndpoints(uint32_t mode, color_quad_u8 *pTrialMinColor,
 		{
 			if (pTrialMinColor->m_c[i] == pTrialMaxColor->m_c[i])
 			{
-				if (fabs(pXl->m_c[i] - pXh->m_c[i]) > 0.000125f)
+				if (fabsf(pXl->m_c[i] - pXh->m_c[i]) > 0.000125f)
 				{
 					if (pTrialMinColor->m_c[i] > (iscale >> 1))
 					{
@@ -1302,7 +1304,7 @@ void check_best_overall_error(const color_cell_compressor_params *pParams, color
 		for (uint32_t c = 0; c < 4; c++)
 			colors[i].m_c[c] = (uint8_t)astc_interpolate_linear(colors[0].m_c[c], colors[n - 1].m_c[c], pParams->m_pSelector_weights[i]);
 
-#ifdef _DEBUG
+#if BASISU_DEBUG_CHECKS
 	uint64_t total_err = 0;
 	for (uint32_t p = 0; p < pParams->m_num_pixels; p++)
 	{
@@ -1368,6 +1370,9 @@ uint64_t color_cell_compression(uint32_t mode, const color_cell_compressor_param
 		assert((mode == 6) || (!pParams->m_has_alpha));
 	}
 	assert(pParams->m_num_selector_weights >= 1 && pParams->m_num_selector_weights <= 32);
+	// Debug-only: 0 pixels would make the mean color below 0 * (1/0) = NaN (UB when later converted to int) and read m_pPixels[0]. Every
+	// in-tree caller passes 16 pixels or a non-empty partition subset.
+	BASISU_ASSERT((pParams->m_num_pixels >= 1) && (pParams->m_num_pixels <= 16));
 	assert(pParams->m_pSelector_weights[0] == 0);
 	assert(pParams->m_pSelector_weights[pParams->m_num_selector_weights - 1] == 64);
 
@@ -1569,20 +1574,24 @@ uint64_t color_cell_compression(uint32_t mode, const color_cell_compressor_param
 		// In uber level 1, try varying the selectors a little, somewhat like cluster fit would. First try incrementing the minimum selectors,
 		// then try decrementing the selectrors, then try both.
 		uint8_t selectors_temp[16], selectors_temp1[16];
-		memcpy(selectors_temp, pResults->m_pSelectors, pParams->m_num_pixels);
+		// Clamped local count (a free min, once per call): lets gcc see the 16 entry bound (gcc 15 -m32 -Wstringop-overflow), and keeps
+		// selectors_temp/selectors_temp1 in bounds whatever m_num_pixels is.
+		assert(pParams->m_num_pixels <= 16);
+		const uint32_t num_pixels = minimumu(pParams->m_num_pixels, 16);
+		memcpy(selectors_temp, pResults->m_pSelectors, num_pixels);
 
 		const int max_selector = pParams->m_num_selector_weights - 1;
 
 		uint32_t min_sel = 256;
 		uint32_t max_sel = 0;
-		for (uint32_t i = 0; i < pParams->m_num_pixels; i++)
+		for (uint32_t i = 0; i < num_pixels; i++)
 		{
 			uint32_t sel = selectors_temp[i];
 			min_sel = minimumu(min_sel, sel);
 			max_sel = maximumu(max_sel, sel);
 		}
 
-		for (uint32_t i = 0; i < pParams->m_num_pixels; i++)
+		for (uint32_t i = 0; i < num_pixels; i++)
 		{
 			uint32_t sel = selectors_temp[i];
 			if ((sel == min_sel) && (sel < (pParams->m_num_selector_weights - 1)))
@@ -1594,9 +1603,9 @@ uint64_t color_cell_compression(uint32_t mode, const color_cell_compressor_param
 		vec4F_set_scalar(&xl, 0.0f);
 		vec4F_set_scalar(&xh, 0.0f);
 		if (pParams->m_has_alpha)
-			compute_least_squares_endpoints_rgba(pParams->m_num_pixels, selectors_temp1, pParams->m_pSelector_weightsx, &xl, &xh, pParams->m_pPixels);
+			compute_least_squares_endpoints_rgba(num_pixels, selectors_temp1, pParams->m_pSelector_weightsx, &xl, &xh, pParams->m_pPixels);
 		else
-			compute_least_squares_endpoints_rgb(pParams->m_num_pixels, selectors_temp1, pParams->m_pSelector_weightsx, &xl, &xh, pParams->m_pPixels);
+			compute_least_squares_endpoints_rgb(num_pixels, selectors_temp1, pParams->m_pSelector_weightsx, &xl, &xh, pParams->m_pPixels);
 
 		xl = vec4F_mul(&xl, (1.0f / 255.0f));
 		xh = vec4F_mul(&xh, (1.0f / 255.0f));
@@ -1604,7 +1613,7 @@ uint64_t color_cell_compression(uint32_t mode, const color_cell_compressor_param
 		if (!find_optimal_solution(mode, xl, xh, pParams, pResults))
 			return 0;
 
-		for (uint32_t i = 0; i < pParams->m_num_pixels; i++)
+		for (uint32_t i = 0; i < num_pixels; i++)
 		{
 			uint32_t sel = selectors_temp[i];
 			if ((sel == max_sel) && (sel > 0))
@@ -1613,9 +1622,9 @@ uint64_t color_cell_compression(uint32_t mode, const color_cell_compressor_param
 		}
 
 		if (pParams->m_has_alpha)
-			compute_least_squares_endpoints_rgba(pParams->m_num_pixels, selectors_temp1, pParams->m_pSelector_weightsx, &xl, &xh, pParams->m_pPixels);
+			compute_least_squares_endpoints_rgba(num_pixels, selectors_temp1, pParams->m_pSelector_weightsx, &xl, &xh, pParams->m_pPixels);
 		else
-			compute_least_squares_endpoints_rgb(pParams->m_num_pixels, selectors_temp1, pParams->m_pSelector_weightsx, &xl, &xh, pParams->m_pPixels);
+			compute_least_squares_endpoints_rgb(num_pixels, selectors_temp1, pParams->m_pSelector_weightsx, &xl, &xh, pParams->m_pPixels);
 
 		xl = vec4F_mul(&xl, (1.0f / 255.0f));
 		xh = vec4F_mul(&xh, (1.0f / 255.0f));
@@ -1623,7 +1632,7 @@ uint64_t color_cell_compression(uint32_t mode, const color_cell_compressor_param
 		if (!find_optimal_solution(mode, xl, xh, pParams, pResults))
 			return 0;
 
-		for (uint32_t i = 0; i < pParams->m_num_pixels; i++)
+		for (uint32_t i = 0; i < num_pixels; i++)
 		{
 			uint32_t sel = selectors_temp[i];
 			if ((sel == min_sel) && (sel < (pParams->m_num_selector_weights - 1)))
@@ -1634,9 +1643,9 @@ uint64_t color_cell_compression(uint32_t mode, const color_cell_compressor_param
 		}
 
 		if (pParams->m_has_alpha)
-			compute_least_squares_endpoints_rgba(pParams->m_num_pixels, selectors_temp1, pParams->m_pSelector_weightsx, &xl, &xh, pParams->m_pPixels);
+			compute_least_squares_endpoints_rgba(num_pixels, selectors_temp1, pParams->m_pSelector_weightsx, &xl, &xh, pParams->m_pPixels);
 		else
-			compute_least_squares_endpoints_rgb(pParams->m_num_pixels, selectors_temp1, pParams->m_pSelector_weightsx, &xl, &xh, pParams->m_pPixels);
+			compute_least_squares_endpoints_rgb(num_pixels, selectors_temp1, pParams->m_pSelector_weightsx, &xl, &xh, pParams->m_pPixels);
 
 		xl = vec4F_mul(&xl, (1.0f / 255.0f));
 		xh = vec4F_mul(&xh, (1.0f / 255.0f));
@@ -1645,7 +1654,7 @@ uint64_t color_cell_compression(uint32_t mode, const color_cell_compressor_param
 			return 0;
 
 		// In uber levels 2+, try taking more advantage of endpoint extrapolation by scaling the selectors in one direction or another.
-		const uint32_t uber_err_thresh = (pParams->m_num_pixels * 56) >> 4;
+		const uint32_t uber_err_thresh = (num_pixels * 56) >> 4;
 		if ((pComp_params->m_uber_level >= 2) && (pResults->m_best_overall_err > uber_err_thresh))
 		{
 			const int Q = (pComp_params->m_uber_level >= 4) ? (pComp_params->m_uber_level - 2) : 1;
@@ -1656,16 +1665,21 @@ uint64_t color_cell_compression(uint32_t mode, const color_cell_compressor_param
 					if ((ly == 0) && (hy == max_selector))
 						continue;
 
-					for (uint32_t i = 0; i < pParams->m_num_pixels; i++)
+					// With 2 or 3 selector weights (max_selector <= 2) hy can equal ly, which would divide by zero below (and 0/0 gives NaN, which
+					// is UB to convert to uint8_t). Such a trial collapses all selectors to one side anyway, so skip it.
+					if (hy == ly)
+						continue;
+
+					for (uint32_t i = 0; i < num_pixels; i++)
 						selectors_temp1[i] = (uint8_t)clampf(floorf((float)max_selector * ((float)selectors_temp[i] - (float)ly) / ((float)hy - (float)ly) + .5f), 0, (float)max_selector);
 
 					//bc7enc_vec4F xl, xh;
 					vec4F_set_scalar(&xl, 0.0f);
 					vec4F_set_scalar(&xh, 0.0f);
 					if (pParams->m_has_alpha)
-						compute_least_squares_endpoints_rgba(pParams->m_num_pixels, selectors_temp1, pParams->m_pSelector_weightsx, &xl, &xh, pParams->m_pPixels);
+						compute_least_squares_endpoints_rgba(num_pixels, selectors_temp1, pParams->m_pSelector_weightsx, &xl, &xh, pParams->m_pPixels);
 					else
-						compute_least_squares_endpoints_rgb(pParams->m_num_pixels, selectors_temp1, pParams->m_pSelector_weightsx, &xl, &xh, pParams->m_pPixels);
+						compute_least_squares_endpoints_rgb(num_pixels, selectors_temp1, pParams->m_pSelector_weightsx, &xl, &xh, pParams->m_pPixels);
 
 					xl = vec4F_mul(&xl, (1.0f / 255.0f));
 					xh = vec4F_mul(&xh, (1.0f / 255.0f));
@@ -1769,6 +1783,10 @@ uint64_t color_cell_compression_est_astc(
 	assert(num_comps == 3 || num_comps == 4);
 	assert(num_weights >= 1 && num_weights <= 32);
 	assert(pWeight_table[0] == 0 && pWeight_table[num_weights - 1] == 64);
+
+	// Clamp the count (free, once per call): lets gcc see dots[] is written before thresh[] reads it (gcc 12 -Wmaybe-uninitialized),
+	// and keeps weightedColors[]/dots[]/thresh[] in bounds whatever num_weights is.
+	num_weights = clamp<uint32_t>(num_weights, 1, 32);
 
 	// Find RGB bounds as an approximation of the block's principle axis
 	uint32_t lr = 255, lg = 255, lb = 255, la = 255;

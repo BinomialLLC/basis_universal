@@ -28,6 +28,12 @@ print("Single-threaded WASM instantiated OK")
 # --- Exports ---
 exports = instance.exports(store)
 
+# --- WASI reactor: run the C++ global constructors, exactly once, before any other export ---
+if "_initialize" in exports:
+    exports["_initialize"](store)
+elif "_start" in exports:
+    print("WARNING: old WASI command-style module (exports _start, not _initialize): C++ globals won't be initialized")
+
 get_version = exports["bu_get_version"]
 alloc       = exports["bu_alloc"]
 free        = exports["bu_free"]

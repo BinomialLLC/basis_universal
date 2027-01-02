@@ -37,7 +37,7 @@ namespace basisu
 
 		struct Contrib_List
 		{
-			uint16_t n;
+			uint32_t n;
 			Contrib *p;
 		};
 
@@ -86,6 +86,9 @@ namespace basisu
 		// NULL if no scanlines are currently available (give the resampler more scanlines!)
 		const Sample *get_line();
 
+		// Check this after construction, before using the Resampler. Construction fails with STATUS_BAD_FILTER_NAME for an unknown filter,
+		// and with STATUS_OUT_OF_MEMORY on allocation failure OR when the kernel scale (filter_x/y_scale < 1.0 narrows the kernel) is so small
+		// that no source sample gets a non-zero weight for this resize (see make_clist()). A failed Resampler has no contributor lists.
 		Status status() const
 		{
 			return m_status;
@@ -115,13 +118,15 @@ namespace basisu
 
 		static void free_clist(Contrib_List* p) { if (p) { free(p->p); free(p); } }
 
+		static int reflect(const int j, const int src_x, const Boundary_Op boundary_op);
+
 	private:
 		Resampler();
 		Resampler(const Resampler &o);
 		Resampler &operator=(const Resampler &o);
 
-#ifdef BASISU_RESAMPLER_DEBUG_OPS
-		int total_ops;
+#if BASISU_RESAMPLER_DEBUG_OPS
+		int64_t total_ops;
 #endif
 
 		int m_intermediate_x;
@@ -172,14 +177,12 @@ namespace basisu
 		void clamp(Sample *Pdst, int n);
 		void resample_y(Sample *Pdst);
 
-		static int reflect(const int j, const int src_x, const Boundary_Op boundary_op);
-
-		inline int count_ops(Contrib_List *Pclist, int k)
+		static inline int64_t count_ops(const Contrib_List *Pclist, int k)
 		{
-			int i, t = 0;
-			for (i = 0; i < k; i++)
-				t += Pclist[i].n;
-			return (t);
+			int64_t t = 0;
+			for (int i = 0; i < k; i++)
+				t += (int64_t)Pclist[i].n;
+			return t;
 		}
 
 		Resample_Real m_lo;
@@ -187,10 +190,11 @@ namespace basisu
 
 		inline Resample_Real clamp_sample(Resample_Real f) const
 		{
-			if (f < m_lo)
-				f = m_lo;
-			else if (f > m_hi)
-				f = m_hi;
+			// Note: !(f >= m_lo) clamps NaN to m_lo while preserving -0.0f when m_lo == 0.0f.
+			if (!(f >= m_lo))
+				return m_lo;
+			if (f > m_hi)
+				return m_hi;
 			return f;
 		}
 	};
